@@ -144,6 +144,7 @@ wasm_cc_library(
         ":wire_trace_reader",
         "//plugin/xprof/protobuf:trace_data_response_proto_cc",
         "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:any_invocable",

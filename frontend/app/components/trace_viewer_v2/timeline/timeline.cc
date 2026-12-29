@@ -3579,6 +3579,8 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   }
   matching_event_indices_.release();
   selected_event_indices_.release();
+  // The box-selected counter points are indices into the released samples.
+  selected_counter_points_.clear();
 }
 
 int Timeline::ReconcileSearchResultsAndSelection(
@@ -4316,6 +4318,7 @@ void Timeline::MarkCurrentDataAsFullOverview(
   }
   overview_fetched_data_time_range_ = fetched_data_time_range_;
   overview_data_time_range_ = data_time_range_;
+  SaveOverviewRequestRange();
   overview_full_trace_loaded_ = full_trace_loaded_;
   overview_is_compacted_ = is_compacted_;
   overview_window_at_full_resolution_ = window_at_full_resolution_;
@@ -4386,13 +4389,13 @@ bool Timeline::RestoreSavedFullOverview() {
       promote_full_fidelity_flags();
       ClearLoadedActiveTracks();
       // Park `pending_counter_reveal_` across restore so
-      // `InitializeLastFetchRequestRange` / `set_is_incremental_loading(false)`
+      // `RecordOverviewRequestRange` / `set_is_incremental_loading(false)`
       // do not resolve prematurely and synchronous `kCancelFetchData` cannot
       // clear it via `CancelPendingRefetch()`.
       std::optional<PendingCounterReveal> deferred_counter_reveal =
           std::move(pending_counter_reveal_);
       pending_counter_reveal_.reset();
-      InitializeLastFetchRequestRange(data_time_range_);
+      RecordOverviewRequestRange();
       set_is_incremental_loading(false);
       if (had_in_flight_refetch) {
         last_refetch_cancelled_by_overview_restore_ = true;
@@ -4478,7 +4481,7 @@ bool Timeline::RestoreSavedFullOverview() {
   stash_full_overview_on_next_update_ = false;
   // Park `pending_counter_reveal_` across the restore body so intermediate
   // state resets (ClearCounterSelection, group_index_to_scroll_to_ = -1,
-  // InitializeLastFetchRequestRange) finish first and synchronous
+  // RecordOverviewRequestRange) finish first and synchronous
   // kCancelFetchData callbacks cannot clear it via CancelPendingRefetch().
   std::optional<PendingCounterReveal> deferred_counter_reveal =
       std::move(pending_counter_reveal_);
@@ -4500,6 +4503,7 @@ bool Timeline::RestoreSavedFullOverview() {
     event_index_to_scroll_to_ = -1;
     group_index_to_scroll_to_ = -1;
     selected_event_indices_.clear();
+    selected_counter_points_.clear();
     matching_event_indices_.clear();
     if (had_dependencies) {
       EmitSelectedEventDependencies();
@@ -4513,7 +4517,7 @@ bool Timeline::RestoreSavedFullOverview() {
       }
     }
     if (data_time_range_.duration() > 0) {
-      InitializeLastFetchRequestRange(data_time_range_);
+      RecordOverviewRequestRange();
     } else {
       ClearRefetchTrackingState();
     }
@@ -4664,6 +4668,8 @@ void Timeline::ResetForNewDataset() {
   fetched_data_time_range_ = TimeRange::Zero();
   data_time_range_ = TimeRange::Zero();
   last_fetch_request_range_ = TimeRange::Zero();
+  last_fetch_request_range_is_from_request_ = false;
+  loaded_request_visible_range_.reset();
   initial_auto_visible_range_.reset();
   minimap_dragging_ = false;
   minimap_streaming_active_ = false;
@@ -7760,6 +7766,12 @@ void Timeline::DrawEventsForLevel(int group_index,
   }
 }
 
+Pixel Timeline::CounterLastBarEndX(Pixel x_last, const ImVec2& pos,
+                                   double px_per_time_unit_val) const {
+  return std::max(x_last + 1.0f,
+                  TimeToScreenX(LoadedDataEnd(), pos.x, px_per_time_unit_val));
+}
+
 void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
                                   double px_per_time_unit_val,
                                   const ImVec2& pos, Pixel height,
@@ -7778,47 +7790,53 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
   auto it = std::upper_bound(data.timestamps.begin(), data.timestamps.end(),
                              mouse_time);
 
-  // Ensure we are not before the first timestamp.
-  if (it != data.timestamps.begin()) {
+  // Ensure we are on a bar, as drawn in DrawCounterTrack: not before the first
+  // timestamp, nor after the bar of the last sample, which ends at the end of
+  // the loaded data. The value of the counter is not known elsewhere.
+  bool is_on_bar = it != data.timestamps.begin();
+  if (is_on_bar && it == data.timestamps.end()) {
+    const Pixel x_last =
+        TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
+    is_on_bar =
+        mouse_pos.x < CounterLastBarEndX(x_last, pos, px_per_time_unit_val);
+  }
+
+  if (is_on_bar) {
     size_t index = std::distance(data.timestamps.begin(), std::prev(it));
-    double val = data.values[index];
+    // Sample-and-hold interpolation to match the bars drawn in
+    // DrawCounterTrack.
+    const double val = data.values[index];
 
     const Pixel y_base = pos.y + height;
     const CounterTrackColors* const colors = GetCounterTrackColors(group_index);
 
-    if (index + 1 < data.timestamps.size()) {
-      const double t1 = data.timestamps[index];
-      const double t2 = data.timestamps[index + 1];
-      const double v1 = data.values[index];
+    const Pixel y =
+        ComputeCounterValueY(val, data.min_value, pos.y, height, y_ratio);
 
-      // Sample-and-hold interpolation to match the bars drawn in
-      // DrawCounterTrack.
-      val = v1;
-
-      // Highlight the entire bar under hover.
-      const Pixel x1 = TimeToScreenX(t1, pos.x, px_per_time_unit_val);
-      const Pixel x2 = TimeToScreenX(t2, pos.x, px_per_time_unit_val);
-      const Pixel y =
-          ComputeCounterValueY(v1, data.min_value, pos.y, height, y_ratio);
-      if (colors != nullptr) {
-        // Tint the bar with its own color and frame it with the outline, so
-        // the highlight reads on every palette. The top matches the bar drawn
-        // by CounterBarPainter.
-        const Pixel bar_top = SnapCounterBarTop(y, y_base);
-        draw_list->AddRectFilled(
-            ImVec2(x1, bar_top), ImVec2(x2, y_base),
-            WithOpacity(colors->stroke, kCounterHoverFillOpacity));
-        draw_list->AddRect(ImVec2(x1, bar_top), ImVec2(x2, y_base),
-                           colors->stroke, 0.0f, 0, kCounterStrokeThickness);
-      } else {
-        draw_list->AddRect(ImVec2(x1, y), ImVec2(x2, y_base),
-                           kCounterHoverColor, 0.0f, 0, kCounterHoverThickness);
-      }
+    // Highlight the entire bar under hover. It ends at the next sample or, for
+    // the last sample, at the end of the loaded data.
+    const Pixel x1 =
+        TimeToScreenX(data.timestamps[index], pos.x, px_per_time_unit_val);
+    const Pixel x2 = index + 1 < data.timestamps.size()
+                         ? TimeToScreenX(data.timestamps[index + 1], pos.x,
+                                         px_per_time_unit_val)
+                         : CounterLastBarEndX(x1, pos, px_per_time_unit_val);
+    if (colors != nullptr) {
+      // Tint the bar with its own color and frame it with the outline, so
+      // the highlight reads on every palette. The top matches the bar drawn
+      // by CounterBarPainter.
+      const Pixel bar_top = SnapCounterBarTop(y, y_base);
+      draw_list->AddRectFilled(
+          ImVec2(x1, bar_top), ImVec2(x2, y_base),
+          WithOpacity(colors->stroke, kCounterHoverFillOpacity));
+      draw_list->AddRect(ImVec2(x1, bar_top), ImVec2(x2, y_base),
+                         colors->stroke, 0.0f, 0, kCounterStrokeThickness);
+    } else {
+      draw_list->AddRect(ImVec2(x1, y), ImVec2(x2, y_base), kCounterHoverColor,
+                         0.0f, 0, kCounterHoverThickness);
     }
 
     const Pixel x = mouse_pos.x;
-    const Pixel y =
-        ComputeCounterValueY(val, data.min_value, pos.y, height, y_ratio);
 
     // Draw circle
     if (colors != nullptr) {
@@ -7887,11 +7905,87 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
   }
 }
 
+void Timeline::DrawCounterBars(const CounterData& data,
+                               double px_per_time_unit_val, const ImVec2& pos,
+                               Pixel height, float y_ratio,
+                               const CounterTrackColors* absl_nullable colors,
+                               Pixel x_last, Pixel x_hold_end,
+                               ImDrawList* absl_nonnull draw_list) const {
+  const Pixel y_base = pos.y + height;
+  CounterBarPainter painter(draw_list, colors, y_base, height);
+
+  // Bars outside of the clip rect are not visible, so they are skipped.
+  const Pixel clip_left = draw_list->GetClipRectMin().x;
+  const Pixel clip_right = draw_list->GetClipRectMax().x;
+
+  const Microseconds vis_start = visible_range().start();
+  const Microseconds vis_end = visible_range().end();
+
+  const std::vector<Microseconds>::const_iterator it_start =
+      absl::c_lower_bound(data.timestamps, vis_start);
+  const size_t start_idx =
+      (it_start == data.timestamps.begin())
+          ? 0
+          : static_cast<size_t>(it_start - data.timestamps.begin() - 1);
+
+  const std::vector<Microseconds>::const_iterator it_end =
+      absl::c_upper_bound(data.timestamps, vis_end);
+  const size_t end_idx =
+      std::min(static_cast<size_t>(it_end - data.timestamps.begin()) + 1,
+               data.timestamps.size() - 1);
+
+  constexpr Pixel kCounterMinBarWidthPx = 1.0f;
+  Pixel pending_x1 = 0.0f;
+  Pixel pending_x2 = 0.0f;
+  Pixel pending_min_y = y_base;
+  bool has_pending = false;
+
+  for (size_t i = start_idx; i < end_idx; ++i) {
+    Pixel x1 = TimeToScreenX(data.timestamps[i], pos.x, px_per_time_unit_val);
+    Pixel x2 =
+        TimeToScreenX(data.timestamps[i + 1], pos.x, px_per_time_unit_val);
+    if (x2 < clip_left) continue;
+    if (x1 > clip_right) break;
+    const Pixel y = ComputeCounterValueY(data.values[i], data.min_value, pos.y,
+                                         height, y_ratio);
+
+    if (x2 - x1 < kCounterMinBarWidthPx) {
+      if (has_pending && x1 < pending_x1 + kCounterMinBarWidthPx) {
+        pending_x2 = std::max(pending_x2, x2);
+        pending_min_y = std::min(pending_min_y, y);
+      } else {
+        if (has_pending) {
+          painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+        }
+        pending_x1 = x1;
+        pending_x2 = x1 + kCounterMinBarWidthPx;
+        pending_min_y = y;
+        has_pending = true;
+      }
+      continue;
+    }
+
+    if (has_pending) {
+      painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+      has_pending = false;
+    }
+
+    painter.DrawBar(x1, x2, y);
+  }
+  if (has_pending) {
+    painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+  }
+
+  // Draw the value of the last sample until the end of the loaded data.
+  painter.DrawBar(x_last, x_hold_end,
+                  ComputeCounterValueY(data.values.back(), data.min_value,
+                                       pos.y, height, y_ratio));
+}
+
 void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
                                 double px_per_time_unit_val, const ImVec2& pos,
                                 Pixel height) {
-  // At least two timestamps are required to draw a line segment.
-  if (data.timestamps.size() < 2) return;
+  if (data.timestamps.empty()) return;
 
   ImDrawList* const draw_list = ImGui::GetWindowDrawList();
 
@@ -7910,92 +8004,32 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
   // draw solid bars in the default counter color.
   const CounterTrackColors* const colors = GetCounterTrackColors(group_index);
 
-  const float y_ratio = value_range > 0.0 ? (height / value_range) : 0.0f;
+  // A counter holds its value until its next sample, so the value of the last
+  // sample is drawn until the end of the loaded data. This also draws a track
+  // that has a single sample, e.g. when the visible range is within one
+  // long-held value.
+  const Pixel x_last =
+      TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
+  const Pixel x_hold_end =
+      CounterLastBarEndX(x_last, pos, px_per_time_unit_val);
 
-  // If all counter values are the same, draw a 1px thin rectangle at the base
-  // instead of bars, while still allowing selection dots and tooltip clicks.
+  // The height of a bar per unit of value. If all counter values are the same,
+  // there is no range of values to scale the bars with, and 0 places every
+  // value at the base of the track.
+  const float y_ratio =
+      value_range > 0 ? static_cast<float>(height / value_range) : 0.0f;
+
   if (value_range == 0) {
+    // Draw a 1px thin rectangle at the base instead of bars.
     const Pixel y = y_base - 1.0f;
     const Pixel x_start =
         TimeToScreenX(data.timestamps.front(), pos.x, px_per_time_unit_val);
-    const Pixel x_end =
-        TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
     draw_list->AddRectFilled(
-        ImVec2(x_start, y), ImVec2(x_end, y_base),
+        ImVec2(x_start, y), ImVec2(x_hold_end, y_base),
         colors != nullptr ? colors->stroke : kCounterTrackColor);
   } else {
-    CounterBarPainter painter(draw_list, colors, y_base, height);
-
-    // Bars outside of the clip rect are not visible, so they are skipped.
-    const Pixel clip_left = draw_list->GetClipRectMin().x;
-    const Pixel clip_right = draw_list->GetClipRectMax().x;
-
-    const Microseconds vis_start = visible_range().start();
-    const Microseconds vis_end = visible_range().end();
-
-    const std::vector<Microseconds>::const_iterator it_start =
-        absl::c_lower_bound(data.timestamps, vis_start);
-    const size_t start_idx =
-        (it_start == data.timestamps.begin())
-            ? 0
-            : static_cast<size_t>(it_start - data.timestamps.begin() - 1);
-
-    const std::vector<Microseconds>::const_iterator it_end =
-        absl::c_upper_bound(data.timestamps, vis_end);
-    const size_t end_idx =
-        std::min(static_cast<size_t>(it_end - data.timestamps.begin()) + 1,
-                 data.timestamps.size() - 1);
-
-    constexpr Pixel kCounterMinBarWidthPx = 1.0f;
-    Pixel pending_x1 = 0.0f;
-    Pixel pending_x2 = 0.0f;
-    Pixel pending_min_y = y_base;
-    bool has_pending = false;
-
-    for (size_t i = start_idx; i < end_idx; ++i) {
-      Pixel x1 = TimeToScreenX(data.timestamps[i], pos.x, px_per_time_unit_val);
-      Pixel x2 =
-          TimeToScreenX(data.timestamps[i + 1], pos.x, px_per_time_unit_val);
-      if (x2 < clip_left) continue;
-      if (x1 > clip_right) break;
-      const Pixel y = ComputeCounterValueY(data.values[i], data.min_value,
-                                           pos.y, height, y_ratio);
-
-      if (x2 - x1 < kCounterMinBarWidthPx) {
-        if (has_pending && x1 < pending_x1 + kCounterMinBarWidthPx) {
-          pending_x2 = std::max(pending_x2, x2);
-          pending_min_y = std::min(pending_min_y, y);
-        } else {
-          if (has_pending) {
-            painter.DrawBar(pending_x1, pending_x2, pending_min_y);
-          }
-          pending_x1 = x1;
-          pending_x2 = x1 + kCounterMinBarWidthPx;
-          pending_min_y = y;
-          has_pending = true;
-        }
-        continue;
-      }
-
-      if (has_pending) {
-        painter.DrawBar(pending_x1, pending_x2, pending_min_y);
-        has_pending = false;
-      }
-
-      painter.DrawBar(x1, x2, y);
-    }
-    if (has_pending) {
-      painter.DrawBar(pending_x1, pending_x2, pending_min_y);
-    }
-
-    // For the last point, draw a 1px wide bar to show its value.
-    if (!data.timestamps.empty()) {
-      Pixel x =
-          TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
-      const Pixel y = ComputeCounterValueY(data.values.back(), data.min_value,
-                                           pos.y, height, y_ratio);
-      painter.DrawBar(x, x + 1.0f, y);
-    }
+    DrawCounterBars(data, px_per_time_unit_val, pos, height, y_ratio, colors,
+                    x_last, x_hold_end, draw_list);
   }
 
   // Draw selected points from rectangle selection.
@@ -10970,7 +11004,45 @@ TimeRange Timeline::ComputeFetchRange(const TimeRange& visible_range) const {
 }
 
 void Timeline::InitializeLastFetchRequestRange(const TimeRange& visible_range) {
-  last_fetch_request_range_ = ComputeFetchRange(visible_range);
+  RecordFetchRequestRange(ComputeFetchRange(visible_range));
+  ClearRefetchTrackingState();
+  MaybeResolvePendingCounterReveal();
+}
+
+void Timeline::SetLoadedRequestRange(const TimeRange& request) {
+  // The request is not shifted into the trace, as ConstrainTimeRange() does
+  // for a visible range: the data of the part of the request that is outside
+  // the trace is not that of another part of the trace.
+  const TimeRange loaded = request.Intersect(data_time_range_);
+  // Also true for a duration that is not a number, which is that of a request
+  // whose bounds are the same infinity.
+  if (!(loaded.duration() > 0)) return;
+  RecordFetchRequestRange(loaded);
+  loaded_request_visible_range_ = visible_range_target();
+  if (is_full_overview_data_) {
+    SaveOverviewRequestRange();
+  }
+  ClearRefetchTrackingState();
+  MaybeResolvePendingCounterReveal();
+}
+
+void Timeline::SaveOverviewRequestRange() {
+  // A whole-trace overview follows the trace bounds even if they grow later.
+  // Only a partial request limits which fetches the overview can replace.
+  if (last_fetch_request_range_is_from_request_ &&
+      !last_fetch_request_range_.Contains(data_time_range_)) {
+    overview_request_range_ = last_fetch_request_range_;
+  } else {
+    overview_request_range_.reset();
+  }
+}
+
+void Timeline::RecordOverviewRequestRange() {
+  if (!overview_request_range_.has_value()) {
+    InitializeLastFetchRequestRange(data_time_range_);
+    return;
+  }
+  RecordFetchRequestRange(*overview_request_range_);
   ClearRefetchTrackingState();
   MaybeResolvePendingCounterReveal();
 }
@@ -11170,20 +11242,26 @@ bool Timeline::CanRestoreSavedFullOverview() const {
          data_time_range_.duration() > 0;
 }
 
+bool Timeline::ShouldRestoreSavedFullOverviewFor(const TimeRange& fetch) const {
+  // A time-filtered first load can become the overview. Restoring it outside
+  // its range would cancel a wider request or discard its result, causing the
+  // next frame to request the same data again.
+  return CanRestoreSavedFullOverview() &&
+         fetch.duration() >= 0.9 * data_time_range_.duration() &&
+         (!overview_request_range_.has_value() ||
+          overview_request_range_->Contains(fetch));
+}
+
 bool Timeline::ShouldRestoreSavedFullOverviewForTarget() const {
-  if (!CanRestoreSavedFullOverview()) {
-    return false;
-  }
-  const TimeRange fetch = ComputeFetchRange(visible_range_target());
-  return fetch.duration() >= 0.9 * data_time_range_.duration();
+  return ShouldRestoreSavedFullOverviewFor(
+      ComputeFetchRange(visible_range_target()));
 }
 
 void Timeline::MaybeRequestData() {
   const TimeRange current_visible = visible_range_target();
   const TimeRange fetch = ComputeFetchRange(current_visible);
 
-  if (CanRestoreSavedFullOverview() &&
-      fetch.duration() >= 0.9 * data_time_range_.duration()) {
+  if (ShouldRestoreSavedFullOverviewFor(fetch)) {
     RestoreSavedFullOverview();
     return;
   }
@@ -11219,6 +11297,17 @@ void Timeline::MaybeRequestData() {
     }
     initial_auto_visible_range_.reset();
   }
+
+  // Until the first pan or zoom, don't widen a time filter just to fill the
+  // viewport buffer. A compacted load can still trigger an immediate request
+  // for full resolution if the fetch window (normally 3x the visible range)
+  // covers at most 85% of the trace. Missing tracks can also trigger a fetch.
+  if (loaded_request_visible_range_.has_value() &&
+      current_visible != *loaded_request_visible_range_) {
+    loaded_request_visible_range_.reset();
+  }
+  const bool is_visible_range_of_loaded_request =
+      loaded_request_visible_range_.has_value();
 
   // We have several ranges of interest for incremental loading:
   //
@@ -11256,9 +11345,12 @@ void Timeline::MaybeRequestData() {
   // EXCEPT IF `zoomed_in_too_much` is true: in that case, even if we have the
   // range, the data density might be too low, so we MUST refetch to get
   // higher-resolution data.
+  //
+  // Only the buffer coverage check is deferred for the initial viewport.
   if (!zoomed_in_too_much && !needs_full_resolution_window &&
       !has_unloaded_visible_tracks &&
-      last_fetch_request_range_.Contains(preserve)) {
+      (is_visible_range_of_loaded_request ||
+       last_fetch_request_range_.Contains(preserve))) {
     return;
   }
 
@@ -11277,7 +11369,7 @@ void Timeline::MaybeRequestData() {
   // invoking event_callback_ so synchronous callbacks that call
   // SetTimelineData / set_fetched_data_time_range / set_is_incremental_loading
   // are not overwritten afterward.
-  last_fetch_request_range_ = fetch;
+  RecordFetchRequestRange(fetch);
   is_incremental_loading_ = true;
   is_refetch_in_flight_ = true;
 
@@ -12495,6 +12587,9 @@ void Timeline::SnapshotPreRefetchState() {
   if (!pending_refetch_state_.has_value()) {
     pending_refetch_state_ = PendingRefetchState{
         .last_fetch_request_range = last_fetch_request_range_,
+        .last_fetch_request_range_is_from_request =
+            last_fetch_request_range_is_from_request_,
+        .loaded_request_visible_range = loaded_request_visible_range_,
         .stash_full_overview_on_next_update =
             stash_full_overview_on_next_update_,
         .full_trace_loaded = full_trace_loaded_,
@@ -12513,6 +12608,9 @@ void Timeline::RestorePreRefetchState() {
   }
   PendingRefetchState& state = *pending_refetch_state_;
   last_fetch_request_range_ = state.last_fetch_request_range;
+  last_fetch_request_range_is_from_request_ =
+      state.last_fetch_request_range_is_from_request;
+  loaded_request_visible_range_ = state.loaded_request_visible_range;
   stash_full_overview_on_next_update_ =
       state.stash_full_overview_on_next_update;
   full_trace_loaded_ = state.full_trace_loaded;
@@ -12521,6 +12619,41 @@ void Timeline::RestorePreRefetchState() {
   has_active_track_filter_ = state.has_active_track_filter;
   loaded_active_tracks_ = std::move(state.loaded_active_tracks);
   pending_refetch_state_.reset();
+}
+
+Microseconds Timeline::LoadedDataEnd() const {
+  // While a refetch is pending, `last_fetch_request_range_` is already the
+  // requested range, whose data has not arrived. The loaded data is that of
+  // the fetch request that it replaced.
+  const bool is_refetch_pending = pending_refetch_state_.has_value();
+  const TimeRange& committed_fetch_range =
+      is_refetch_pending ? pending_refetch_state_->last_fetch_request_range
+                         : last_fetch_request_range_;
+  const bool is_from_request =
+      is_refetch_pending
+          ? pending_refetch_state_->last_fetch_request_range_is_from_request
+          : last_fetch_request_range_is_from_request_;
+  // The loaded data stops at the end of the range only if the range is that of
+  // a fetch request that ends before the end of the trace. A host that does
+  // not fetch time ranges always loads the whole trace.
+  if (incremental_fetch_enabled_ && is_from_request &&
+      committed_fetch_range.end() < data_time_range_.end()) {
+    return committed_fetch_range.end();
+  }
+  return std::max(fetched_data_time_range_.end(), committed_fetch_range.end());
+}
+
+std::optional<double> Timeline::CounterValueAt(const CounterData& data,
+                                               Microseconds time) const {
+  if (data.timestamps.empty() || time < data.timestamps.front() ||
+      time > std::max(data.timestamps.back(), LoadedDataEnd())) {
+    return std::nullopt;
+  }
+  // The sample that sets the value at `time` is the last one that is not after
+  // it. There is one, as `time` is not before the first sample.
+  const auto next_sample =
+      std::upper_bound(data.timestamps.begin(), data.timestamps.end(), time);
+  return data.values[(next_sample - data.timestamps.begin()) - 1];
 }
 
 }  // namespace traceviewer

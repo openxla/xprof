@@ -449,6 +449,15 @@ inline void FinalizeCounterTrack(ProcessId pid, absl::string_view name,
   ++current_level;
 }
 
+// Adds to `data` the track of the counter `name`, whose samples are those of
+// `events`, one after the other.
+//
+// `events` must be in the order of their first samples, and their time ranges
+// must not overlap, so that the samples of the track are in the order of their
+// timestamps: the timeline searches them by time, and holds the value of the
+// last one. The producer of a trace sorts the samples of a counter before it
+// splits them into series, and a time range gets each sample once, so the
+// events of a counter are consecutive parts of its samples.
 inline void PopulateCounterTrack(ProcessId pid, absl::string_view name,
                                  absl::Span<const CounterEvent* const> events,
                                  int& current_level,

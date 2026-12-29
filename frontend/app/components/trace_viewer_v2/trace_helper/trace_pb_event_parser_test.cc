@@ -2096,6 +2096,381 @@ TEST(TracePbEventParserIncrementalTest,
               ::testing::ElementsAre("op_f0"));
 }
 
+namespace {
+
+// Returns a copy of the data of the counter track `name` in `timeline`, or
+// empty data if there is no such track.
+CounterData GetCounterData(const Timeline& timeline, absl::string_view name) {
+  const FlameChartTimelineData& data = timeline.timeline_data();
+  for (size_t i = 0; i < data.groups.size(); ++i) {
+    const Group& group = data.groups[i];
+    if (group.type != Group::Type::kCounter || group.name != name) {
+      continue;
+    }
+    if (const auto it =
+            data.counter_data_by_group_index.find(static_cast<int>(i));
+        it != data.counter_data_by_group_index.end()) {
+      return it->second;
+    }
+  }
+  return CounterData();
+}
+
+}  // namespace
+
+TEST(TracePbEventParserIncrementalTest,
+     CachedRefetchKeepsCounterValueHeldIntoWindow) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  xprof::TraceDataResponse frame0;
+  frame0.add_interned_strings("");
+  frame0.add_interned_strings("sync_op");
+  frame0.add_interned_strings("state");
+  frame0.set_full_timespan_start_ps(0ULL);
+  frame0.set_full_timespan_end_ps(100000000000ULL);  // 100 ms
+
+  xprof::Process* process = frame0.mutable_metadata()->add_processes();
+  process->set_id(1);
+  process->set_name("host:0 /device:TPU:0");
+  xprof::Thread* thread = process->add_threads();
+  thread->set_id(10);
+  thread->set_name("XLA Ops");
+
+  // Complete events every 0.15 ms until 6 ms: enough events to exceed
+  // max_uncompacted_overview_entries (16) so the initial load caches the block
+  // store.
+  xprof::TraceEventSeries* sync_series = frame0.add_complete_events();
+  sync_series->mutable_metadata()->set_process_id(1);
+  sync_series->mutable_metadata()->set_thread_id(10);
+  for (int i = 0; i < 40; ++i) {
+    sync_series->add_deltas(150000000ULL);
+    sync_series->add_durations(50000000ULL);
+    sync_series->add_name_refs(1);
+    sync_series->add_event_metadata();
+  }
+
+  // The "state" counter is split across the two frames: points at 1 ms and
+  // 2 ms (values 10.0 and 20.0) in frame 0, at 2.5 ms and 90 ms (values 25.0
+  // and 30.0) in frame 1.
+  xprof::TraceEventSeries* counter_series0 = frame0.add_counter_events();
+  counter_series0->mutable_metadata()->set_process_id(1);
+  counter_series0->mutable_metadata()->set_name_ref(2);
+  counter_series0->add_deltas(1000000000ULL);
+  counter_series0->add_event_metadata()->set_counter_value_double(10.0);
+  counter_series0->add_deltas(1000000000ULL);
+  counter_series0->add_event_metadata()->set_counter_value_double(20.0);
+
+  xprof::TraceDataResponse frame1;
+  xprof::TraceEventSeries* counter_series1 = frame1.add_counter_events();
+  counter_series1->mutable_metadata()->set_process_id(1);
+  counter_series1->mutable_metadata()->set_name_ref(2);
+  counter_series1->add_deltas(2500000000ULL);
+  counter_series1->add_event_metadata()->set_counter_value_double(25.0);
+  counter_series1->add_deltas(87500000000ULL);
+  counter_series1->add_event_metadata()->set_counter_value_double(30.0);
+
+  const absl::StatusOr<std::string> compressed0 =
+      CompressTraceDataResponse(frame0);
+  ASSERT_TRUE(compressed0.ok()) << compressed0.status();
+  const absl::StatusOr<std::string> compressed1 =
+      CompressTraceDataResponse(frame1);
+  ASSERT_TRUE(compressed1.ok()) << compressed1.status();
+
+  timeline.set_max_uncompacted_overview_entries_for_test(16);
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed0->data()), compressed0->size());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed1->data()), compressed1->size());
+  while (StepIncrementalTraceEvents(20000, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Runs a zoomed cached refetch over [start_ms, end_ms] and returns the data
+  // of the counter track.
+  const auto refetch_counter = [&](Milliseconds start_ms,
+                                   Milliseconds end_ms) -> CounterData {
+    BeginIncrementalTraceEvents(std::make_pair(start_ms, end_ms), data_provider,
+                                timeline);
+    while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+    }
+    FinishIncrementalTraceEvents(data_provider, timeline);
+    return GetCounterData(timeline, "state");
+  };
+
+  // 1. [3.0, 5.0] ms has no counter points. The counter holds the value of its
+  // last point before the window, so that value is kept, at the start of the
+  // window. Both frames have points before the window, and only the latest one
+  // is kept.
+  EXPECT_THAT(
+      refetch_counter(3.0, 5.0),
+      AllOf(Field("timestamps", &CounterData::timestamps, ElementsAre(3000.0)),
+            Field("values", &CounterData::values, ElementsAre(25.0))));
+  // The point that set the value is before the window, where no data is
+  // loaded, so it does not extend the time range of the loaded data.
+  EXPECT_GE(timeline.fetched_data_time_range().start(), 3000.0);
+
+  // 2. [2.2, 3.0] ms has the point at 2.5 ms. The last point before the window
+  // is in the other frame.
+  EXPECT_THAT(
+      refetch_counter(2.2, 3.0),
+      AllOf(Field("timestamps", &CounterData::timestamps,
+                  ElementsAre(2200.0, 2500.0)),
+            Field("values", &CounterData::values, ElementsAre(20.0, 25.0))));
+  EXPECT_GE(timeline.fetched_data_time_range().start(), 2200.0);
+
+  // 3. [2.5, 5.0] ms starts at a point, which gives the value at the start of
+  // the window, so no point before the window is kept.
+  EXPECT_THAT(
+      refetch_counter(2.5, 5.0),
+      AllOf(Field("timestamps", &CounterData::timestamps, ElementsAre(2500.0)),
+            Field("values", &CounterData::values, ElementsAre(25.0))));
+}
+
+namespace {
+
+// A point of a counter.
+struct CounterPoint {
+  uint64_t time_us;
+  double value;
+};
+
+// The events of the response to a refetch.
+enum class WindowEvents {
+  kCompleteEventsAndCounter,
+  kCounterOnly,
+};
+
+// Loads a trace of complete events into `timeline`, then refetches
+// [3.0, 5.0] ms with a response that has `window_events`. Its "state" counter
+// has its points split across `counter_series`, in that order.
+absl::Status RefetchWindow(
+    const std::vector<std::vector<CounterPoint>>& counter_series,
+    WindowEvents window_events, DataProvider& data_provider,
+    Timeline& timeline) {
+  // Complete events every 1 ms from 1 ms to 10 ms.
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");
+  response.add_interned_strings("op");
+  response.add_interned_strings("state");
+  response.set_full_timespan_start_ps(0ULL);
+  response.set_full_timespan_end_ps(20'000'000'000ULL);  // 20 ms
+  xprof::Process* process = response.mutable_metadata()->add_processes();
+  process->set_id(1);
+  process->set_name("host:0 /device:TPU:0");
+  AddCompleteEventTrack(response, *process, /*tid=*/10, "XLA Ops",
+                        /*num_events=*/10);
+  const absl::StatusOr<std::string> compressed_trace =
+      CompressTraceDataResponse(response);
+  if (!compressed_trace.ok()) {
+    return compressed_trace.status();
+  }
+
+  if (window_events == WindowEvents::kCounterOnly) {
+    response.clear_complete_events();
+  }
+  for (const std::vector<CounterPoint>& points : counter_series) {
+    xprof::TraceEventSeries* series = response.add_counter_events();
+    series->mutable_metadata()->set_process_id(1);
+    series->mutable_metadata()->set_name_ref(2);
+    uint64_t previous_time_ps = 0;
+    for (const CounterPoint& point : points) {
+      const uint64_t time_ps = point.time_us * 1'000'000;
+      series->add_deltas(time_ps - previous_time_ps);
+      series->add_event_metadata()->set_counter_value_double(point.value);
+      previous_time_ps = time_ps;
+    }
+  }
+  const absl::StatusOr<std::string> compressed_window =
+      CompressTraceDataResponse(response);
+  if (!compressed_window.ok()) {
+    return compressed_window.status();
+  }
+
+  // The initial load does not cache the events, so that the refetch reads them
+  // from its own response.
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(compressed_trace->data()),
+      compressed_trace->size(), std::nullopt, data_provider, timeline);
+  if (HasCachedTraceEventsIncremental()) {
+    return absl::FailedPreconditionError("The initial load cached the events");
+  }
+  BeginIncrementalTraceEvents(std::make_pair(3.0, 5.0), data_provider,
+                              timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed_window->data()),
+      compressed_window->size());
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  return absl::OkStatus();
+}
+
+// As RefetchWindow(), with a response that also has complete events in the
+// window.
+absl::Status RefetchWindowWithCounterSeries(
+    const std::vector<std::vector<CounterPoint>>& counter_series,
+    DataProvider& data_provider, Timeline& timeline) {
+  return RefetchWindow(counter_series, WindowEvents::kCompleteEventsAndCounter,
+                       data_provider, timeline);
+}
+
+}  // namespace
+
+TEST(TracePbEventParserIncrementalTest,
+     FilteredRefetchHoldsCounterValueInWindowWithoutOtherEvent) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // The response has a single point, before the window, and no other event.
+  const absl::Status status =
+      RefetchWindow({{{.time_us = 2500, .value = 25.0}}},
+                    WindowEvents::kCounterOnly, data_provider, timeline);
+  ASSERT_TRUE(status.ok()) << status;
+
+  // The value that the counter holds when the window begins is the only event
+  // of the window.
+  EXPECT_THAT(
+      GetCounterData(timeline, "state"),
+      AllOf(Field("timestamps", &CounterData::timestamps, ElementsAre(3000.0)),
+            Field("values", &CounterData::values, ElementsAre(25.0))));
+  EXPECT_GE(timeline.fetched_data_time_range().start(), 3000.0);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FilteredRefetchHoldsCounterValueAtWindowStart) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // The response has points before the window, in two series.
+  const absl::Status status = RefetchWindowWithCounterSeries(
+      {{{.time_us = 1000, .value = 10.0}, {.time_us = 2000, .value = 20.0}},
+       {{.time_us = 2500, .value = 25.0}, {.time_us = 4000, .value = 30.0}}},
+      data_provider, timeline);
+  ASSERT_TRUE(status.ok()) << status;
+
+  // The latest point before the window sets the value that the counter holds
+  // when the window begins. Only that value is kept, at the start of the
+  // window, and the other points before the window do not count for the range
+  // of the values.
+  EXPECT_THAT(
+      GetCounterData(timeline, "state"),
+      AllOf(Field("timestamps", &CounterData::timestamps,
+                  ElementsAre(3000.0, 4000.0)),
+            Field("values", &CounterData::values, ElementsAre(25.0, 30.0)),
+            Field("min_value", &CounterData::min_value, 25.0),
+            Field("max_value", &CounterData::max_value, 30.0)));
+  // The point that set that value is before the window, where no data is
+  // loaded, so it does not extend the time range of the loaded data.
+  EXPECT_GE(timeline.fetched_data_time_range().start(), 3000.0);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FilteredRefetchDropsCounterPointsAfterWindow) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // The response has points after the window, as when it is read from cached
+  // frames: in a series that also has points in the window, the last one at
+  // the end of the window, and in a series of its own.
+  const absl::Status status =
+      RefetchWindowWithCounterSeries({{{.time_us = 4000, .value = 20.0},
+                                       {.time_us = 5000, .value = 25.0},
+                                       {.time_us = 9000, .value = 90.0}},
+                                      {{.time_us = 9500, .value = 95.0}}},
+                                     data_provider, timeline);
+  ASSERT_TRUE(status.ok()) << status;
+
+  // Only the points in the window are kept, and the other ones do not count
+  // for the range of the values.
+  EXPECT_THAT(
+      GetCounterData(timeline, "state"),
+      AllOf(Field("timestamps", &CounterData::timestamps,
+                  ElementsAre(4000.0, 5000.0)),
+            Field("values", &CounterData::values, ElementsAre(20.0, 25.0)),
+            Field("min_value", &CounterData::min_value, 20.0),
+            Field("max_value", &CounterData::max_value, 25.0)));
+  // The points after the window are where no other data is loaded, so they do
+  // not extend the time range of the loaded data. The last value of a counter
+  // is held until the end of that range.
+  EXPECT_LT(timeline.fetched_data_time_range().end(), 9000.0);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FilteredRefetchHoldsLatestCounterValueOfSeriesOutOfOrder) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // The series that has the latest point before the window comes first.
+  const absl::Status status =
+      RefetchWindowWithCounterSeries({{{.time_us = 2500, .value = 25.0}},
+                                      {{.time_us = 1000, .value = 10.0},
+                                       {.time_us = 4000, .value = 20.0},
+                                       {.time_us = 9000, .value = 30.0}}},
+                                     data_provider, timeline);
+  ASSERT_TRUE(status.ok()) << status;
+
+  // The point after the window is dropped.
+  EXPECT_THAT(
+      GetCounterData(timeline, "state"),
+      AllOf(Field("timestamps", &CounterData::timestamps,
+                  ElementsAre(3000.0, 4000.0)),
+            Field("values", &CounterData::values, ElementsAre(25.0, 20.0))));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FilteredRefetchKeepsCounterPointAtWindowStart) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // A later series has a point at the start of the window.
+  const absl::Status status = RefetchWindowWithCounterSeries(
+      {{{.time_us = 1000, .value = 10.0}},
+       {{.time_us = 3000, .value = 15.0}, {.time_us = 4000, .value = 20.0}}},
+      data_provider, timeline);
+  ASSERT_TRUE(status.ok()) << status;
+
+  // That point sets the value at the start of the window, so the point before
+  // the window is dropped.
+  EXPECT_THAT(
+      GetCounterData(timeline, "state"),
+      AllOf(Field("timestamps", &CounterData::timestamps,
+                  ElementsAre(3000.0, 4000.0)),
+            Field("values", &CounterData::values, ElementsAre(15.0, 20.0))));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FilteredRefetchDropsCounterWithoutPointUntilEndOfWindow) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // The points of the counter are all after the window.
+  const absl::Status status = RefetchWindowWithCounterSeries(
+      {{{.time_us = 9000, .value = 90.0}}}, data_provider, timeline);
+  ASSERT_TRUE(status.ok()) << status;
+
+  // The counter has no value in the window, so it is not a counter of the
+  // loaded data: it gets no track.
+  EXPECT_THAT(timeline.timeline_data().groups,
+              Not(Contains(Field("name", &Group::name, "state"))));
+}
+
 #ifdef __EMSCRIPTEN__
 class TracePbEventParserTest : public ::testing::Test {
  protected:
@@ -6173,6 +6548,7 @@ TEST(TracePbEventParserIncrementalTest,
   f0.add_interned_strings("HBM");
   f0.add_interned_strings("op_mid");
   f0.add_interned_strings("op_late");
+  f0.add_interned_strings("async_op");
   xprof::Process* proc = f0.mutable_metadata()->add_processes();
   proc->set_id(1);
   proc->set_name("device:TPU:0");
@@ -6194,13 +6570,19 @@ TEST(TracePbEventParserIncrementalTest,
   s1->add_durations(20'000'000'000ULL);
   s1->add_name_refs(2);
 
-  // Frame 2: counter "HBM" continues at 1400 ms.
+  // Frame 2: counter "HBM" continues at 1400 ms, and an async span at
+  // [1400, 1410] ms.
   xprof::TraceDataResponse f2;
   xprof::TraceEventSeries* c2 = f2.add_counter_events();
   c2->mutable_metadata()->set_process_id(1);
   c2->mutable_metadata()->set_name_ref(1);
   c2->add_deltas(1'400'000'000'000ULL);
   c2->add_event_metadata()->set_counter_value_double(25.0);
+  xprof::TraceEventSeries* a2 = f2.add_async_events();
+  a2->mutable_metadata()->set_process_id(1);
+  a2->mutable_metadata()->set_name_ref(4);
+  a2->add_deltas(1'400'000'000'000ULL);
+  a2->add_durations(10'000'000'000ULL);
 
   // Frame 3: late complete event at [2000, 2050] ms.
   xprof::TraceDataResponse f3;
@@ -6223,10 +6605,11 @@ TEST(TracePbEventParserIncrementalTest,
         reinterpret_cast<uintptr_t>(c.data()), c.size());
   }
   EXPECT_TRUE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_THAT(GetEntryNames(timeline.timeline_data()), Contains("async_op"));
 
   // Zoomed refetch strictly between the two "HBM" samples ([1150, 1250] ms):
-  // Frame 0 and Frame 2 must both be kept so the [1000, 1400) ms step segment
-  // renders, while Frame 3 at 2000 ms is skipped.
+  // Frame 0 and Frame 2 are both kept as the frames of the [1000, 1400) ms
+  // step segment, while Frame 3 at 2000 ms is skipped.
   BeginIncrementalTraceEvents(std::make_pair(1150.0, 1250.0), data_provider,
                               timeline);
   EXPECT_TRUE(ShouldEnqueueCompressedFrameIncremental());  // Frame 0 kept
@@ -6241,17 +6624,23 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());  // Frame 3 skipped
   FinishIncrementalTraceEvents(data_provider, timeline);
 
-  const FlameChartTimelineData& td = timeline.timeline_data();
-  bool found_hbm_with_two_samples = false;
-  for (const auto& [group_idx, ctr_data] : td.counter_data_by_group_index) {
-    if (td.groups[group_idx].name == "HBM") {
-      found_hbm_with_two_samples = (ctr_data.timestamps.size() == 2u);
-    }
-  }
-  EXPECT_TRUE(found_hbm_with_two_samples);
+  // The window gets the value that "HBM" holds when it begins, that of the
+  // sample at 1000 ms, as a sample at the start of the window. The sample at
+  // 1400 ms is after the window, so it is dropped.
+  EXPECT_THAT(GetCounterData(timeline, "HBM"),
+              AllOf(Field("timestamps", &CounterData::timestamps,
+                          ElementsAre(1'150'000.0)),
+                    Field("values", &CounterData::values, ElementsAre(10.0))));
+  // The async span of Frame 2 is all after the window, where no other data is
+  // loaded, so it is dropped although its frame is kept.
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
+              Not(Contains("async_op")));
+  EXPECT_LE(timeline.fetched_data_time_range().end(), 1'250'000.0);
 
-  // Zoomed refetch for [2000, 2050] ms: skips Frames 0, 1, and 2 (proving
-  // counter frames are NOT marked `always_process`).
+  // Zoomed refetch for [2000, 2050] ms: skips Frames 0, 1 and 2 (proving
+  // counter frames are NOT marked `always_process`). Frame 2 has the last
+  // "HBM" sample, whose value is held until the end of the trace, and the
+  // window gets that value without its frame.
   BeginIncrementalTraceEvents(std::make_pair(2000.0, 2050.0), data_provider,
                               timeline);
   EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());  // Frame 0 skipped
@@ -6261,6 +6650,18 @@ TEST(TracePbEventParserIncrementalTest,
   AppendCompressedTraceEventsIncremental(
       reinterpret_cast<uintptr_t>(c3_z->data()), c3_z->size());
   FinishIncrementalTraceEvents(data_provider, timeline);
+
+  // The window has the value that "HBM" holds when it begins, as a sample at
+  // the start of the window.
+  EXPECT_THAT(GetCounterData(timeline, "HBM"),
+              AllOf(Field("timestamps", &CounterData::timestamps,
+                          ElementsAre(2'000'000.0)),
+                    Field("values", &CounterData::values, ElementsAre(25.0))));
+  // No event of the skipped frames is loaded: the loaded data starts with the
+  // window.
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
+              Not(Contains("async_op")));
+  EXPECT_GE(timeline.fetched_data_time_range().start(), 2'000'000.0);
 }
 
 TEST(TracePbEventParserIncrementalTest, CachedBlockMasksBit63FromDurations) {

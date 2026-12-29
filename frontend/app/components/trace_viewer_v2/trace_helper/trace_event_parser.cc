@@ -553,6 +553,20 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
       .function("setSearchQuery", &traceviewer::Application::SetSearchQuery)
       .function("setMouseMode", &traceviewer::Application::SetMouseMode)
       .function("setVisibleRange", &traceviewer::Application::SetVisibleRange)
+      // Records that the loaded data is that of a request for
+      // [start_us, end_us] of the trace. A bound that the request does not
+      // have is infinite.
+      .function("setLoadedRequestRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  if (!app.IsInitialized() || std::isnan(start_us) ||
+                      std::isnan(end_us)) {
+                    return;
+                  }
+                  app.timeline().SetLoadedRequestRange({start_us, end_us});
+                  app.RequestRedraw();
+                }))
       .function(
           "getDataTimeRange",
           emscripten::optional_override([](traceviewer::Application& app) {

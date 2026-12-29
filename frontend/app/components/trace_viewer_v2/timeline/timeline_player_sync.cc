@@ -1,12 +1,12 @@
-#include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
-
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "imgui.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 
 namespace traceviewer {
 
@@ -97,24 +97,12 @@ void Timeline::DrawTimelinePlayerSync() {
     std::vector<EventData> active_counters;
     for (const auto& [idx, counter] :
          timeline_data_.counter_data_by_group_index) {
-      if (counter.timestamps.empty()) continue;
-
       // Ensure playhead intersects the valid drawn bounding area of the counter
-      // chart.
-      if (current_play_time_ < counter.timestamps.front() ||
-          current_play_time_ > counter.timestamps.back()) {
-        continue;
-      }
-
-      double val = 0.0;
-      auto it = std::upper_bound(counter.timestamps.begin(),
-                                 counter.timestamps.end(), current_play_time_);
-      if (it != counter.timestamps.begin()) {
-        size_t index = std::distance(counter.timestamps.begin(), it) - 1;
-        val = counter.values[index];
-      } else {
-        val = counter.values.front();
-      }
+      // chart, which ends where the bar of its last sample does.
+      const std::optional<double> value_at_play_time =
+          CounterValueAt(counter, current_play_time_);
+      if (!value_at_play_time.has_value()) continue;
+      const double val = *value_at_play_time;
 
       if (should_broadcast) {
         EventData c_data;

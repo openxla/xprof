@@ -34,13 +34,27 @@
 namespace traceviewer {
 namespace {
 
+using ::testing::AllOf;
 using ::testing::DoubleEq;
 using ::testing::ElementsAre;
+using ::testing::Field;
+using ::testing::Matcher;
 using ::testing::Pair;
 using ::testing::SizeIs;
 
 constexpr uint64_t kBeginBit = 1ULL << 61;
 constexpr uint64_t kEndBit = 1ULL << 62;
+
+// Matches an event of the counter `name` whose only sample is `value` at
+// `timestamp_us`.
+Matcher<const CounterEvent&> IsSingleSampleOfCounter(const std::string& name,
+                                                     Microseconds timestamp_us,
+                                                     double value) {
+  return AllOf(
+      Field("name", &CounterEvent::name, name),
+      Field("timestamps", &CounterEvent::timestamps, ElementsAre(timestamp_us)),
+      Field("values", &CounterEvent::values, ElementsAre(value)));
+}
 
 absl::StatusOr<std::string> CompressTraceDataResponse(
     const xprof::TraceDataResponse& response) {
@@ -2910,6 +2924,54 @@ TEST(
   // Frame 3's distinct "MXU" counter remains tightly bounded at 2000 ms.
   EXPECT_EQ(res.frame_summaries[3].min_start_ps, 2'000'000'000'000ULL);
   EXPECT_EQ(res.frame_summaries[3].max_end_ps, 2'000'000'000'000ULL);
+
+  // The last sample of each counter is reported, for the time ranges after it,
+  // which need not overlap the frame of the sample.
+  EXPECT_THAT(res.last_counter_samples,
+              ElementsAre(IsSingleSampleOfCounter("HBM", 1'500'000.0, 30.0),
+                          IsSingleSampleOfCounter("MXU", 2'000'000.0, 50.0)));
+}
+
+TEST(PackedXchnIngestorTest, CounterSeriesOutOfOrderReportLatestSampleAsLast) {
+  // Frame 0: counter "HBM" at 2500 ms.
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("HBM");
+  xprof::Process* process = f0.mutable_metadata()->add_processes();
+  process->set_id(1);
+  process->set_name("TPU:0");
+  xprof::TraceEventSeries* c0 = f0.add_counter_events();
+  c0->mutable_metadata()->set_process_id(1);
+  c0->mutable_metadata()->set_name_ref(1);
+  c0->add_deltas(2'500'000'000'000ULL);
+  c0->add_event_metadata()->set_counter_value_double(25.0);
+
+  // Frame 1: an earlier sample of "HBM", at 1000 ms.
+  xprof::TraceDataResponse f1;
+  xprof::TraceEventSeries* c1 = f1.add_counter_events();
+  c1->mutable_metadata()->set_process_id(1);
+  c1->mutable_metadata()->set_name_ref(1);
+  c1->add_deltas(1'000'000'000'000ULL);
+  c1->add_event_metadata()->set_counter_value_double(10.0);
+
+  std::string payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f0, payload).ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f1, payload).ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider dp;
+  const PackedXchnIngestor::FinishResult res = RunPackedXchnDirect(
+      payload, dp, timeline, /*step_budget=*/64, /*record_summaries=*/true);
+  ASSERT_EQ(res.frame_summaries.size(), 2u);
+
+  // Frame 0 has the last sample of the counter, although its series comes
+  // first.
+  EXPECT_THAT(res.last_counter_samples,
+              ElementsAre(IsSingleSampleOfCounter("HBM", 2'500'000.0, 25.0)));
+  // The sample of Frame 1 is held until that of Frame 0.
+  EXPECT_EQ(res.frame_summaries[1].min_start_ps, 1'000'000'000'000ULL);
+  EXPECT_EQ(res.frame_summaries[1].max_end_ps, 2'500'000'000'000ULL);
 }
 
 TEST(PackedXchnIngestorTest,

@@ -522,6 +522,12 @@ declare global {
       selectEvent(eventIndex: number): void;
       setMouseMode(mode: number): void;
       setVisibleRange?(startUs: number, endUs: number): void;
+      /**
+       * Records that the loaded data is that of a request for the time range
+       * [`startUs`, `endUs`] of the trace. A bound that the request does not
+       * have is infinite.
+       */
+      setLoadedRequestRange?(startUs: number, endUs: number): void;
       getDataTimeRange?(): [number, number] | undefined;
       setVisibleFlowCategory(categoryId: number): void;
       setVisibleFlowCategories(categoryIds: number[]): void;
@@ -1420,8 +1426,8 @@ function applyExplicitTimeFilterToViewport(
 
 /**
  * Expands the time range of the given URL using the pre-defined FETCH_RATIO,
- * with a minimum of MIN_FETCH_DURATION_MS. This must match the window that
- * `Timeline::InitializeLastFetchRequestRange` records as fetched.
+ * with a minimum of MIN_FETCH_DURATION_MS. The timeline is told of the
+ * expanded range once the trace is loaded, see `reportRequestedTimeRange`.
  */
 function expandUrlTimeRange(urlObj: URL, timeRange: [number, number]): void {
   const center = (timeRange[0] + timeRange[1]) / 2;
@@ -1435,6 +1441,24 @@ function expandUrlTimeRange(urlObj: URL, timeRange: [number, number]): void {
     String(expandedStart),
   );
   urlObj.searchParams.set(TRACE_VIEW_OPTION.END_TIME_MS, String(expandedEnd));
+}
+
+/**
+ * Tells the timeline which time range of the trace the request of `urlObj`
+ * asked for, so that it knows where the loaded data ends. Does nothing for a
+ * request of the whole trace.
+ */
+function reportRequestedTimeRange(
+  traceviewerModule: TraceViewerV2Module,
+  urlObj: URL,
+): void {
+  const timeFilter = parseExplicitTimeFilter(urlObj);
+  if (typeof timeFilter !== 'object') return;
+  const {startMs = Number.NEGATIVE_INFINITY, endMs = Number.POSITIVE_INFINITY} =
+    timeFilter;
+  traceviewerModule.application
+    .instance()
+    .setLoadedRequestRange?.(startMs * 1000, endMs * 1000);
 }
 
 /**
@@ -2324,7 +2348,16 @@ async function fetchAndProcessTraceData({
       traceviewerModule.processTraceEvents(jsonData, timeRange);
     }
 
+    // Parsing can synchronously notify a listener that replaces this load.
+    // Never report the old request's range to the replacement timeline.
     if (isAbortRequested()) return false;
+
+    if (!isRefetch && !incrementalPipelineUsed) {
+      // A trace that is loaded in one step does not tell the timeline which
+      // time range its request asked for. A refetch does: the timeline asked
+      // for its time range.
+      reportRequestedTimeRange(traceviewerModule, urlObj);
+    }
 
     performance.mark('traceProcessEnd');
     performance.measure(

@@ -1124,19 +1124,28 @@ bool PackedXchnIngestor::Step(size_t max_events_per_step,
         uint64_t ctr_end_ps = bounds->second;
         if (recording_frame_summaries_) {
           auto [it, inserted] = last_counter_sample_.try_emplace(
-              {added_counter.pid, added_counter.name},
-              LastCounterSample{.frame_idx = active_frame_index_,
-                                .ts_ps = bounds->second});
+              {added_counter.pid, added_counter.name});
+          LastCounterSample& last_sample = it->second;
           if (!inserted) {
             const uint64_t seg_start_ps =
-                std::min(it->second.ts_ps, bounds->first);
+                std::min(last_sample.ts_ps, bounds->first);
             const uint64_t seg_end_ps =
-                std::max(it->second.ts_ps, bounds->first);
-            RecordFrameBounds(it->second.frame_idx, seg_start_ps, seg_end_ps);
+                std::max(last_sample.ts_ps, bounds->first);
+            RecordFrameBounds(last_sample.frame_idx, seg_start_ps, seg_end_ps);
             ctr_start_ps = std::min(ctr_start_ps, seg_start_ps);
             ctr_end_ps = std::max(ctr_end_ps, seg_end_ps);
-            it->second = {.frame_idx = active_frame_index_,
-                          .ts_ps = bounds->second};
+          }
+          // The series of a counter can come out of the order of their
+          // samples: an earlier series does not have the last sample. The
+          // samples of a series are in the order of their timestamps.
+          if (inserted || bounds->second >= last_sample.ts_ps) {
+            last_sample.frame_idx = active_frame_index_;
+            last_sample.ts_ps = bounds->second;
+            last_sample.value = added_counter.values.back();
+            // This runs for every series, so the stats are assigned in place:
+            // that reuses the buffer of the string.
+            last_sample.event_stats = added_counter.event_stats;
+            last_sample.unit = added_counter.unit;
           }
         }
         active_frame_min_start_ps_ =
@@ -1250,14 +1259,33 @@ PackedXchnIngestor::FinishResult PackedXchnIngestor::Finish(
       Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
   const bool full_trace_loaded = timeline.full_trace_loaded();
   std::vector<XchnFrameSummary> frame_summaries;
+  std::vector<CounterEvent> last_counter_samples;
   if (recording_frame_summaries_) {
     frame_summaries = std::move(building_frame_summaries_);
+    last_counter_samples.reserve(last_counter_sample_.size());
+    for (auto& [counter, last_sample] : last_counter_sample_) {
+      CounterEvent& event = last_counter_samples.emplace_back();
+      event.pid = counter.first;
+      event.name = counter.second;
+      event.event_stats = std::move(last_sample.event_stats);
+      event.unit = last_sample.unit;
+      event.timestamps = {static_cast<Microseconds>(last_sample.ts_ps) / 1e6};
+      event.values = {last_sample.value};
+      event.min_value = last_sample.value;
+      event.max_value = last_sample.value;
+    }
+    // The order of the map is not specified.
+    absl::c_sort(last_counter_samples,
+                 [](const CounterEvent& a, const CounterEvent& b) {
+                   return std::tie(a.pid, a.name) < std::tie(b.pid, b.name);
+                 });
   }
   Reset();
   return FinishResult{
       .full_trace_loaded = full_trace_loaded,
       .cumulative_interned_strings_count = cumulative_interned_strings_count,
       .frame_summaries = std::move(frame_summaries),
+      .last_counter_samples = std::move(last_counter_samples),
       .full_timespan = final_timespan,
       .mpmd_pipeline_view = final_mpmd,
   };

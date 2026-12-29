@@ -1229,6 +1229,8 @@ class Timeline {
     // data range to prevent immediate redundant fetches upon the first update.
     if (last_fetch_request_range_.duration() == 0) {
       last_fetch_request_range_ = range;
+      // This is the range of the loaded events, not that of a fetch request.
+      last_fetch_request_range_is_from_request_ = false;
     }
   }
   const TimeRange& fetched_data_time_range() const {
@@ -1246,9 +1248,21 @@ class Timeline {
   void set_last_fetch_request_range(const TimeRange& range) {
     TimeRange clamped = range;
     ConstrainTimeRange(clamped);
-    last_fetch_request_range_ = clamped;
+    RecordFetchRequestRange(clamped);
     ClearRefetchTrackingState();
   }
+
+  // Records that the loaded data is that of a request for the time range
+  // `request` of the trace, e.g. the one that the URL of the trace asks for.
+  // `request` can be unbounded on either side. Its part outside the trace is
+  // ignored, as no data is loaded there, and nothing is recorded if it is all
+  // outside the trace.
+  //
+  // Defers fetching extra data just to fill the viewport buffer until the
+  // visible range changes. Missing tracks and higher resolution can still
+  // trigger an immediate fetch. For a compacted load, the full-resolution
+  // window (normally 3x the visible range) must fit within 85% of the trace.
+  void SetLoadedRequestRange(const TimeRange& request);
 
   void set_data_time_range(const TimeRange& range) {
     if (data_time_range_ != range) {
@@ -1369,6 +1383,7 @@ class Timeline {
     ClearLoadedActiveTracks();
     overview_fetched_data_time_range_ = TimeRange::Zero();
     overview_data_time_range_ = TimeRange::Zero();
+    overview_request_range_.reset();
     overview_full_trace_loaded_ = false;
     overview_is_compacted_ = false;
     overview_window_at_full_resolution_ = false;
@@ -1413,6 +1428,12 @@ class Timeline {
   int selected_event_index() const { return selected_event_index_; }
   int selected_group_index() const { return selected_group_index_; }
   int selected_counter_index() const { return selected_counter_index_; }
+
+  // Returns the value that the counter of `data` has at `time`, or nullopt if
+  // it is not known: before the first sample of the counter, or after the end
+  // of the loaded data, until which its last value is held.
+  std::optional<double> CounterValueAt(const CounterData& data,
+                                       Microseconds time) const;
 
   size_t GetEntryCount() const { return timeline_data_.total_events(); }
   // Returns the display name of `event_index`, or an empty view if out of
@@ -2879,6 +2900,24 @@ class Timeline {
                         double px_per_time_unit_val, const ImVec2& pos,
                         Pixel height);
 
+  // Draws the bars of a counter track whose values are not all the same: the
+  // bar of each sample until the next sample, and the bar of the last sample
+  // from `x_last` until `x_hold_end`. `y_ratio` is the height of a bar per
+  // unit of value. Without `colors`, the bars are in the default counter color.
+  void DrawCounterBars(const CounterData& counter_data,
+                       double px_per_time_unit_val, const ImVec2& pos,
+                       Pixel height, float y_ratio,
+                       const CounterTrackColors* absl_nullable colors,
+                       Pixel x_last, Pixel x_hold_end,
+                       ImDrawList* absl_nonnull draw_list) const;
+
+  // Returns the screen X at which the bar of the last sample of a counter
+  // track ends, given the screen X `x_last` of that sample. A counter holds its
+  // value until its next sample, and every sample up to `LoadedDataEnd()` is
+  // known, so the bar ends there. It is at least 1px wide.
+  Pixel CounterLastBarEndX(Pixel x_last, const ImVec2& pos,
+                           double px_per_time_unit_val) const;
+
   void DrawGroupPreview(int group_index, double px_per_time_unit_val);
   void DrawFlameGroupPreview(int start_level, int end_level,
                              double px_per_time_unit_val, const ImVec2& pos,
@@ -3619,6 +3658,8 @@ class Timeline {
   // restored if the refetch is cancelled or fails before its first flush.
   struct PendingRefetchState {
     TimeRange last_fetch_request_range = TimeRange::Zero();
+    bool last_fetch_request_range_is_from_request = false;
+    std::optional<TimeRange> loaded_request_visible_range;
     bool stash_full_overview_on_next_update = false;
     bool full_trace_loaded = false;
     bool is_compacted = false;
@@ -3645,6 +3686,33 @@ class Timeline {
     pending_refetch_state_.reset();
     last_failed_fetch_.reset();
   }
+  // Records `range` as the time range of the last fetch request.
+  void RecordFetchRequestRange(const TimeRange& range) {
+    last_fetch_request_range_ = range;
+    last_fetch_request_range_is_from_request_ = true;
+    loaded_request_visible_range_.reset();
+  }
+  // Saves a fixed request range only for a partial overview.
+  void SaveOverviewRequestRange();
+  // Restores the saved request range or uses the current whole-trace bounds.
+  void RecordOverviewRequestRange();
+  // Returns whether to restore the overview instead of fetching `fetch`.
+  // The overview must cover the entire fetch range, not just the viewport.
+  bool ShouldRestoreSavedFullOverviewFor(const TimeRange& fetch) const;
+  // Returns the time until which the data of the trace is loaded, which is the
+  // time until which the last value of a counter is held.
+  //
+  // If the loaded data is that of a fetch request that ends before the end of
+  // the trace, this is the end of that request. An event that begins in the
+  // range of a request is loaded whole, so the loaded events can end after the
+  // range, but no counter sample after it is loaded.
+  //
+  // Otherwise the whole trace is loaded, or is being loaded, and this is the
+  // end of the loaded events, or that of the fetch request if it is later.
+  //
+  // While a refetch is pending, this is still about the data that the timeline
+  // shows, not about the requested range.
+  Microseconds LoadedDataEnd() const;
   // Visits the groups a deferred process will show at its destination, without
   // viewport clipping: their final offsets are not available yet. Returns the
   // first index after the subtree, or nullopt if the visitor stopped early.
@@ -3674,6 +3742,10 @@ class Timeline {
   std::optional<FailedFetchKey> last_failed_fetch_;
   TimeRange overview_fetched_data_time_range_ = TimeRange::Zero();
   TimeRange overview_data_time_range_ = TimeRange::Zero();
+  // The time range of the request whose data is the full overview, or nullopt
+  // if it is the whole trace. A URL can ask for a part of the trace, and the
+  // data of a refetch of most of the trace becomes the overview.
+  std::optional<TimeRange> overview_request_range_;
   bool overview_full_trace_loaded_ = false;
   bool overview_is_compacted_ = false;
   bool overview_window_at_full_resolution_ = false;
@@ -3992,6 +4064,14 @@ class Timeline {
   // the returned data is empty or sparse (and thus fetched_data_time_range_
   // doesn't cover the full requested range).
   TimeRange last_fetch_request_range_ = TimeRange::Zero();
+  // Whether `last_fetch_request_range_` is the range of a fetch request. If
+  // not, it is the range of the events that were loaded first, which is the
+  // case while the first load of a whole trace is in progress.
+  bool last_fetch_request_range_is_from_request_ = false;
+  // Initial viewport reported by SetLoadedRequestRange(). While unchanged,
+  // suppresses only refetches to fill the buffer around the viewport.
+  // Cleared when the viewport changes or a new request replaces the old one.
+  std::optional<TimeRange> loaded_request_visible_range_;
 
   // See set_track_reordering_enabled().
   bool track_reordering_enabled_ = false;

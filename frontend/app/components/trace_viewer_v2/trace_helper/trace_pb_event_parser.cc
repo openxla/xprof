@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "absl/base/no_destructor.h"
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
@@ -189,6 +190,30 @@ struct CachedCompleteBlock {
   std::string packed_events;
 };
 
+// The value that a counter holds when a time range begins, as known from the
+// events of the counter that were processed so far.
+//
+// A counter holds its value until its next sample, so the value at the start
+// of a range is that of the latest sample before the range, unless the counter
+// has a sample at the start of the range. The samples of a counter can be
+// split across several events, in any order.
+struct CounterValueAtRangeStart {
+  // The time and the value of the latest sample before the range, if any.
+  std::optional<Microseconds> held_sample_timestamp_us;
+  double held_sample_value = 0.0;
+  // The stats and the unit of the event that has that sample.
+  std::string event_stats;
+  CounterUnit unit = CounterUnit::kNone;
+  // Whether the counter has a sample at the start of the range.
+  bool has_sample_at_range_start = false;
+};
+
+// By the process and the name of each counter. Ordered, so that the order of
+// the events made from it is deterministic.
+using CounterValuesAtRangeStart =
+    absl::btree_map<std::pair<ProcessId, std::string>,
+                    CounterValueAtRangeStart>;
+
 struct IncrementalParserSession {
   std::deque<std::pair<size_t, std::string>> pending_compressed_frames;
   std::vector<std::string> cumulative_interned_strings;
@@ -197,6 +222,10 @@ struct IncrementalParserSession {
 
   std::vector<std::string> cached_cumulative_interned_strings;
   std::vector<FrameSummary> cached_frame_summaries;
+  // The last sample of each counter of the cached frames, as an event with
+  // that single sample. It sets the value that the counter holds in every time
+  // range after it, whose frames need not have a sample of the counter.
+  std::vector<CounterEvent> cached_last_counter_samples;
   std::vector<FrameSummary> building_frame_summaries;
   std::optional<std::pair<Milliseconds, Milliseconds>> cached_full_timespan;
   bool cached_mpmd_pipeline_view = false;
@@ -252,6 +281,9 @@ struct IncrementalParserSession {
 
   std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url;
   std::optional<std::pair<uint64_t, uint64_t>> filter_range_ps;
+  // For the start of `filter_range_ps`, from the counter events that were
+  // unmarshaled so far.
+  CounterValuesAtRangeStart counter_values_at_range_start;
   std::optional<absl::flat_hash_set<std::pair<ProcessId, ThreadId>>>
       active_track_filter;
   std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan;
@@ -312,6 +344,7 @@ struct IncrementalParserSession {
         unpacked_open_async_events);
     visible_range_from_url = std::nullopt;
     filter_range_ps = std::nullopt;
+    counter_values_at_range_start.clear();
     active_track_filter = std::nullopt;
     full_timespan = std::nullopt;
     has_pending_full_timespan_update = false;
@@ -329,6 +362,7 @@ struct IncrementalParserSession {
   void ClearPersistentCache() {
     cached_cumulative_interned_strings.clear();
     cached_frame_summaries.clear();
+    cached_last_counter_samples.clear();
     cached_full_timespan = std::nullopt;
     cached_mpmd_pipeline_view = false;
     has_cached_trace_store = false;
@@ -1099,6 +1133,231 @@ bool ActivateNextCompressedFrame(IncrementalParserSession& session,
   return false;
 }
 
+// Sets the minimum and the maximum value of `counter` from its samples.
+void UpdateCounterValueRange(CounterEvent& counter) {
+  counter.min_value = std::numeric_limits<double>::infinity();
+  counter.max_value = -std::numeric_limits<double>::infinity();
+  for (const double value : counter.values) {
+    counter.min_value = std::min(counter.min_value, value);
+    counter.max_value = std::max(counter.max_value, value);
+  }
+}
+
+// Returns a copy of `counter` with only its samples [first_idx, last_idx).
+CounterEvent SliceCounterEvent(const CounterEvent& counter, size_t first_idx,
+                               size_t last_idx) {
+  CounterEvent sliced;
+  sliced.pid = counter.pid;
+  sliced.name = counter.name;
+  sliced.event_stats = counter.event_stats;
+  sliced.unit = counter.unit;
+  sliced.timestamps.assign(counter.timestamps.begin() + first_idx,
+                           counter.timestamps.begin() + last_idx);
+  sliced.values.assign(counter.values.begin() + first_idx,
+                       counter.values.begin() + last_idx);
+  UpdateCounterValueRange(sliced);
+  return sliced;
+}
+
+// Removes from `counter` its samples other than [first_idx, last_idx).
+void KeepCounterSamples(size_t first_idx, size_t last_idx,
+                        CounterEvent& counter) {
+  // NOMUTANTS(SBR): Skips the work when all the samples are kept; the result
+  // is the same without it.
+  if (first_idx == 0 && last_idx == counter.timestamps.size()) {
+    return;
+  }
+  // NOMUTANTS(SBR): Chooses how the samples are removed; the samples that are
+  // left are the same either way.
+  if ((last_idx - first_idx) * 2 < counter.timestamps.size()) {
+    // Most of the samples are removed. Removing them in place would keep the
+    // memory of all the samples for as long as `counter` lives, so the kept
+    // ones are copied instead.
+    counter = SliceCounterEvent(counter, first_idx, last_idx);
+    return;
+  }
+  // The samples after the kept ones are removed first, so that `first_idx` is
+  // still the index of the first kept one.
+  counter.timestamps.erase(counter.timestamps.begin() + last_idx,
+                           counter.timestamps.end());
+  counter.values.erase(counter.values.begin() + last_idx, counter.values.end());
+  counter.timestamps.erase(counter.timestamps.begin(),
+                           counter.timestamps.begin() + first_idx);
+  counter.values.erase(counter.values.begin(),
+                       counter.values.begin() + first_idx);
+  // The removed samples can have the extreme values.
+  UpdateCounterValueRange(counter);
+}
+
+// Records in `values_at_range_start` what `counter` tells of the value that its
+// counter holds at `range_start_us`, which is nothing if all its samples are
+// after `range_start_us`. Returns the number of samples of `counter` that are
+// before `range_start_us`.
+size_t RecordCounterValueAtRangeStart(
+    const CounterEvent& counter, Microseconds range_start_us,
+    CounterValuesAtRangeStart& values_at_range_start) {
+  // The samples are in the order of their timestamps.
+  if (counter.timestamps.empty() ||
+      counter.timestamps.front() > range_start_us) {
+    return 0;
+  }
+  CounterValueAtRangeStart& value_at_range_start =
+      values_at_range_start[{counter.pid, counter.name}];
+  const auto first_in_range = std::lower_bound(
+      counter.timestamps.begin(), counter.timestamps.end(), range_start_us);
+  if (first_in_range != counter.timestamps.end() &&
+      *first_in_range == range_start_us) {
+    value_at_range_start.has_sample_at_range_start = true;
+  }
+  const size_t num_before_range =
+      static_cast<size_t>(first_in_range - counter.timestamps.begin());
+  // A sample at the start of the range sets the value there, whatever the
+  // samples before it.
+  if (num_before_range == 0 || value_at_range_start.has_sample_at_range_start) {
+    return num_before_range;
+  }
+  const Microseconds timestamp_us = counter.timestamps[num_before_range - 1];
+  if (!value_at_range_start.held_sample_timestamp_us.has_value() ||
+      timestamp_us >= *value_at_range_start.held_sample_timestamp_us) {
+    value_at_range_start.held_sample_timestamp_us = timestamp_us;
+    value_at_range_start.held_sample_value =
+        counter.values[num_before_range - 1];
+    value_at_range_start.event_stats = counter.event_stats;
+    value_at_range_start.unit = counter.unit;
+  }
+  return num_before_range;
+}
+
+// The samples [first, last) of a counter event.
+struct CounterSampleRange {
+  size_t first = 0;
+  size_t last = 0;
+};
+
+// Returns the samples of `counter` that are in
+// [range_start_us, range_end_us], and records in `values_at_range_start` what
+// `counter` tells of the value that its counter holds when the range begins.
+//
+// The loads of a time range that go through an incremental session use this
+// function, so that they keep the same samples: the response of the server to
+// a refetch, a replay of cached frames and a slice of the cached trace. The
+// loads that are parsed in one step keep the counter samples as the server
+// returns them, such as the first load of a trace for a time range and the
+// loads of a JSON trace. In those, the sample that sets the value held when
+// the range begins stays at its own time, before the range.
+CounterSampleRange FindCounterSamplesInRange(
+    const CounterEvent& counter, Microseconds range_start_us,
+    Microseconds range_end_us,
+    CounterValuesAtRangeStart& values_at_range_start) {
+  const size_t first = RecordCounterValueAtRangeStart(counter, range_start_us,
+                                                      values_at_range_start);
+  const auto first_after_range =
+      std::upper_bound(counter.timestamps.begin() + first,
+                       counter.timestamps.end(), range_end_us);
+  return {.first = first,
+          .last = static_cast<size_t>(first_after_range -
+                                      counter.timestamps.begin())};
+}
+
+// Returns whether `event` is a complete span that is all outside
+// [range_start_us, range_end_us].
+bool IsCompleteEventOutsideRange(const TraceEvent& event,
+                                 Microseconds range_start_us,
+                                 Microseconds range_end_us) {
+  return event.ph == Phase::kComplete &&
+         (event.ts + event.dur < range_start_us || event.ts > range_end_us);
+}
+
+// Removes from `events[first_event_idx..]` the complete spans that are all
+// outside [range_start_us, range_end_us].
+void RemoveCompleteEventsOutsideRange(Microseconds range_start_us,
+                                      Microseconds range_end_us,
+                                      size_t first_event_idx,
+                                      std::vector<TraceEvent>& events) {
+  events.erase(std::remove_if(events.begin() + first_event_idx, events.end(),
+                              [&](const TraceEvent& event) {
+                                return IsCompleteEventOutsideRange(
+                                    event, range_start_us, range_end_us);
+                              }),
+               events.end());
+}
+
+// Appends to `out`, for each counter that holds a value from before
+// `range_start_us`, an event with that value as a sample at `range_start_us`.
+//
+// The sample is not at the time of the sample that set the value, which can be
+// long before the range: that would extend the time range of the loaded data to
+// where no other data is loaded.
+void AppendHeldCounterEvents(
+    const CounterValuesAtRangeStart& values_at_range_start,
+    Microseconds range_start_us, std::vector<CounterEvent>& out) {
+  for (const auto& [counter_key, value] : values_at_range_start) {
+    if (!value.held_sample_timestamp_us.has_value() ||
+        value.has_sample_at_range_start) {
+      continue;
+    }
+    CounterEvent& held_event = out.emplace_back();
+    held_event.pid = counter_key.first;
+    held_event.name = counter_key.second;
+    held_event.event_stats = value.event_stats;
+    held_event.unit = value.unit;
+    held_event.timestamps = {range_start_us};
+    held_event.values = {value.held_sample_value};
+    UpdateCounterValueRange(held_event);
+  }
+}
+
+// Removes from the counter events `events[first_event_idx..]` the samples that
+// are not in [range_start_us, range_end_us], and records in
+// `values_at_range_start` what the events tell of the value that each counter
+// holds when the range begins. An event that is left without samples is
+// removed, so that it does not count as an event of its counter in the range.
+//
+// The events are those of a load for a time range. The response of the server
+// for a time range also has the sample that set the value held when the range
+// begins, and a replay of cached frames has all the samples of its frames.
+void KeepCounterEventsInRange(Microseconds range_start_us,
+                              Microseconds range_end_us, size_t first_event_idx,
+                              CounterValuesAtRangeStart& values_at_range_start,
+                              std::vector<CounterEvent>& events) {
+  size_t num_kept_events = first_event_idx;
+  for (size_t i = first_event_idx; i < events.size(); ++i) {
+    CounterEvent& counter = events[i];
+    const CounterSampleRange in_range = FindCounterSamplesInRange(
+        counter, range_start_us, range_end_us, values_at_range_start);
+    if (in_range.first == in_range.last) {
+      continue;
+    }
+    KeepCounterSamples(in_range.first, in_range.last, counter);
+    if (num_kept_events != i) {
+      events[num_kept_events] = std::move(counter);
+    }
+    ++num_kept_events;
+  }
+  events.erase(events.begin() + num_kept_events, events.end());
+}
+
+// Appends to `out` the samples of the cached counter events `counters` that are
+// in [min_ts_us, max_ts_us], and the value that each counter holds when the
+// range begins, as an event of its own.
+//
+// The cached events are kept for the next ranges, so their samples are copied.
+void AppendCounterEventsInRange(absl::Span<const CounterEvent> counters,
+                                Microseconds min_ts_us, Microseconds max_ts_us,
+                                std::vector<CounterEvent>& out) {
+  CounterValuesAtRangeStart values_at_range_start;
+  for (const CounterEvent& counter : counters) {
+    const CounterSampleRange in_range = FindCounterSamplesInRange(
+        counter, min_ts_us, max_ts_us, values_at_range_start);
+    if (in_range.first < in_range.last) {
+      out.push_back(SliceCounterEvent(counter, in_range.first, in_range.last));
+    }
+  }
+  // These events need not come first: the events of a counter are ordered by
+  // their first sample, and a held value is before the samples in the range.
+  AppendHeldCounterEvents(values_at_range_start, min_ts_us, out);
+}
+
 bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
                                   ProcessId pid, bool full_fidelity_mode,
                                   size_t max_events_budget,
@@ -1264,6 +1523,13 @@ bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
             session.building_async_flow_events.end(),
             batch.flow_events.begin() + before_flow, batch.flow_events.end());
       }
+      if (session.filter_range_ps.has_value()) {
+        // A replayed frame has all its async spans, also those that are all
+        // outside the time range, where no other data is loaded.
+        RemoveCompleteEventsOutsideRange(session.filter_range_ps->first / 1e6,
+                                         session.filter_range_ps->second / 1e6,
+                                         before_flame, batch.flame_events);
+      }
       response.mutable_async_events(idx)->Clear();
       const size_t added = batch.flame_events.size() - before_flame;
       events_unmarshaled += added;
@@ -1292,6 +1558,14 @@ bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
         session.building_counter_events.insert(
             session.building_counter_events.end(),
             batch.counter_events.begin() + before, batch.counter_events.end());
+      }
+      if (session.filter_range_ps.has_value()) {
+        // FinishIncrementalTraceEvents() appends the value that each counter
+        // holds when the range begins, once all its events are unmarshaled.
+        KeepCounterEventsInRange(session.filter_range_ps->first / 1e6,
+                                 session.filter_range_ps->second / 1e6, before,
+                                 session.counter_values_at_range_start,
+                                 batch.counter_events);
       }
       response.mutable_counter_events(idx)->Clear();
       const size_t added = batch.counter_events.size() - before;
@@ -1332,6 +1606,14 @@ void BeginIncrementalTraceEvents(
     const uint64_t end_ps = static_cast<uint64_t>(std::max(0.0, end_ms) * 1e9);
     if (start_ps <= end_ps) {
       session.filter_range_ps = std::make_pair(start_ps, end_ps);
+      // The frames of the cached trace that are all before the range are
+      // skipped, so the value that a counter holds since its last sample comes
+      // from that sample, which was recorded when the trace was first loaded.
+      for (const CounterEvent& last_sample :
+           session.cached_last_counter_samples) {
+        RecordCounterValueAtRangeStart(last_sample, start_ps / 1e6,
+                                       session.counter_values_at_range_start);
+      }
     }
   }
   if (session.is_initial_load) {
@@ -1541,43 +1823,19 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
         const Microseconds min_ts_us = session.filter_range_ps->first / 1e6;
         const Microseconds max_ts_us = session.filter_range_ps->second / 1e6;
         for (const TraceEvent& ev : session.cached_async_flame_events) {
-          if (ev.ph == Phase::kComplete &&
-              (ev.ts + ev.dur < min_ts_us || ev.ts > max_ts_us)) {
+          if (IsCompleteEventOutsideRange(ev, min_ts_us, max_ts_us)) {
             continue;
           }
           batch.flame_events.push_back(ev);
         }
         for (const TraceEvent& ev : session.cached_async_flow_events) {
-          if (ev.ph == Phase::kComplete &&
-              (ev.ts + ev.dur < min_ts_us || ev.ts > max_ts_us)) {
+          if (IsCompleteEventOutsideRange(ev, min_ts_us, max_ts_us)) {
             continue;
           }
           batch.flow_events.push_back(ev);
         }
-        for (const CounterEvent& counter : session.cached_counter_events) {
-          const auto first_it = std::lower_bound(
-              counter.timestamps.begin(), counter.timestamps.end(), min_ts_us);
-          const auto last_it =
-              std::upper_bound(first_it, counter.timestamps.end(), max_ts_us);
-          if (first_it == last_it) continue;
-          const size_t first_idx =
-              static_cast<size_t>(first_it - counter.timestamps.begin());
-          const size_t last_idx =
-              static_cast<size_t>(last_it - counter.timestamps.begin());
-          CounterEvent sliced;
-          sliced.pid = counter.pid;
-          sliced.name = counter.name;
-          sliced.event_stats = counter.event_stats;
-          sliced.unit = counter.unit;
-          sliced.timestamps.assign(first_it, last_it);
-          sliced.values.assign(counter.values.begin() + first_idx,
-                               counter.values.begin() + last_idx);
-          for (const double val : sliced.values) {
-            sliced.min_value = std::min(sliced.min_value, val);
-            sliced.max_value = std::max(sliced.max_value, val);
-          }
-          batch.counter_events.push_back(std::move(sliced));
-        }
+        AppendCounterEventsInRange(session.cached_counter_events, min_ts_us,
+                                   max_ts_us, batch.counter_events);
       } else {
         batch.flame_events.insert(batch.flame_events.end(),
                                   session.cached_async_flame_events.begin(),
@@ -1862,6 +2120,7 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
       session.cached_cumulative_interned_strings.assign(
           committed_pool.begin(), committed_pool.begin() + copy_count);
       session.cached_frame_summaries = std::move(res.frame_summaries);
+      session.cached_last_counter_samples = std::move(res.last_counter_samples);
       session.cached_full_timespan = res.full_timespan;
       session.cached_mpmd_pipeline_view = res.mpmd_pipeline_view;
       session.has_cached_trace_store = false;
@@ -1883,14 +2142,22 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
     return timeline.full_trace_loaded();
   }
   data_provider.MarkFinishingIncrementalLoad();
+  ParsedTraceEvents final_batch;
+  if (session.filter_range_ps.has_value()) {
+    // All the counter events of the range are unmarshaled, so the value that
+    // each counter holds when the range begins is known.
+    AppendHeldCounterEvents(session.counter_values_at_range_start,
+                            session.filter_range_ps->first / 1e6,
+                            final_batch.counter_events);
+  }
   if (!session.appended_any_batch || data_provider.HasPendingRefetchUpdate() ||
-      session.has_pending_full_timespan_update) {
-    ParsedTraceEvents empty_batch;
-    empty_batch.mpmd_pipeline_view = session.mpmd_pipeline_view;
-    empty_batch.full_timespan = session.full_timespan;
+      session.has_pending_full_timespan_update ||
+      !final_batch.counter_events.empty()) {
+    final_batch.mpmd_pipeline_view = session.mpmd_pipeline_view;
+    final_batch.full_timespan = session.full_timespan;
     session.has_pending_full_timespan_update = false;
-    empty_batch.visible_range_from_url = session.visible_range_from_url;
-    data_provider.AppendTraceEventsIncremental(std::move(empty_batch), timeline,
+    final_batch.visible_range_from_url = session.visible_range_from_url;
+    data_provider.AppendTraceEventsIncremental(std::move(final_batch), timeline,
                                                TimelineFlushMode::kAutoFlush);
   }
 

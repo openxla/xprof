@@ -51,6 +51,12 @@ class PackedXchnIngestor {
     bool full_trace_loaded = false;
     size_t cumulative_interned_strings_count = 0;
     std::vector<XchnFrameSummary> frame_summaries;
+    // The last sample of each counter, as an event with that single sample, by
+    // the process and the name of the counter. A counter holds its value until
+    // its next sample, so this is its value in every time range after the
+    // sample, whose frames need not have a sample of the counter. Empty unless
+    // frame summaries are recorded.
+    std::vector<CounterEvent> last_counter_samples;
     std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan;
     bool mpmd_pipeline_view = false;
   };
@@ -136,9 +142,14 @@ class PackedXchnIngestor {
     size_t begin_frame_idx = 0;
   };
 
+  // The latest sample of a counter in the frames that were ingested so far.
   struct LastCounterSample {
     size_t frame_idx = 0;
     uint64_t ts_ps = 0;
+    double value = 0.0;
+    // The stats and the unit of the event that has the sample.
+    std::string event_stats;
+    CounterUnit unit = CounterUnit::kNone;
   };
 
   enum class FrameActivationResult : uint8_t {

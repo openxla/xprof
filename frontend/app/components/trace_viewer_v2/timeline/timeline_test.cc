@@ -21,6 +21,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -69,6 +70,7 @@ using ::testing::Lt;
 using ::testing::Not;
 using ::testing::Pair;
 using ::testing::Return;
+using ::testing::SizeIs;
 using ::testing::Test;
 using ::testing::TestParamInfo;
 using ::testing::TestWithParam;
@@ -9020,6 +9022,839 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_FALSE(IsTooltipShown());
 
   ImGui::EndFrame();
+}
+
+// The leftmost and rightmost x of a set of vertices.
+struct HorizontalExtent {
+  Pixel left;
+  Pixel right;
+};
+
+// Returns the horizontal extent of the vertices that `window` draws in `color`,
+// or nullopt if there are none.
+std::optional<HorizontalExtent> HorizontalExtentOfColor(
+    const ImGuiWindow& window, ImU32 color) {
+  std::optional<HorizontalExtent> extent;
+  for (const ImDrawVert& vertex : window.DrawList->VtxBuffer) {
+    if (vertex.col != color) {
+      continue;
+    }
+    if (!extent.has_value()) {
+      extent = HorizontalExtent{.left = vertex.pos.x, .right = vertex.pos.x};
+      continue;
+    }
+    extent->left = std::min(extent->left, vertex.pos.x);
+    extent->right = std::max(extent->right, vertex.pos.x);
+  }
+  return extent;
+}
+
+// Returns the height of the area of the vertices that `window` draws in
+// `color`, or 0 if there are none.
+Pixel HeightOfColor(const ImGuiWindow& window, ImU32 color) {
+  Pixel top = std::numeric_limits<Pixel>::max();
+  Pixel bottom = std::numeric_limits<Pixel>::lowest();
+  for (const ImDrawVert& vertex : window.DrawList->VtxBuffer) {
+    if (vertex.col != color) {
+      continue;
+    }
+    top = std::min(top, vertex.pos.y);
+    bottom = std::max(bottom, vertex.pos.y);
+  }
+  return std::max(0.0f, bottom - top);
+}
+
+// The name of the window of the counter track of MakeSingleCounterTrackData().
+constexpr absl::string_view kSingleCounterTrackWindowName =
+    "TimelineChild_Counter Group_0";
+
+// Returns timeline data with a single track: a counter track that has
+// `counter_data`.
+FlameChartTimelineData MakeSingleCounterTrackData(CounterData counter_data) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Counter Group",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+  return data;
+}
+
+// A counter track that must be drawn from its first sample, at 10.0, until the
+// end of the loaded data.
+struct HeldCounterTestCase {
+  std::string test_name;
+  CounterData counter_data;
+};
+
+class DrawHeldCounterTrackTest
+    : public RealTimelineImGuiFixture,
+      public ::testing::WithParamInterface<HeldCounterTestCase> {};
+
+TEST_P(DrawHeldCounterTrackTest, HoldsLastValueUntilEndOfLoadedData) {
+  timeline_.SetTimelineData(
+      MakeSingleCounterTrackData(GetParam().counter_data));
+  timeline_.set_fetched_data_time_range({0.0, 80.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+
+  const ImGuiWindow* counter_window =
+      FindWindowContaining(kSingleCounterTrackWindowName);
+  ASSERT_NE(counter_window, nullptr);
+  const std::optional<HorizontalExtent> extent =
+      HorizontalExtentOfColor(*counter_window, kCounterTrackColor);
+  ASSERT_TRUE(extent.has_value());
+  const double px_per_time_unit = timeline_.px_per_time_unit();
+  EXPECT_NEAR(
+      extent->left,
+      timeline_.TimeToScreenX(10.0, counter_window->Pos.x, px_per_time_unit),
+      0.5f);
+  EXPECT_NEAR(
+      extent->right,
+      timeline_.TimeToScreenX(80.0, counter_window->Pos.x, px_per_time_unit),
+      0.5f);
+
+  ImGui::EndFrame();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    HeldCounters, DrawHeldCounterTrackTest,
+    ::testing::Values(
+        HeldCounterTestCase{.test_name = "SeveralSamples",
+                            .counter_data = {.timestamps = {10.0, 20.0},
+                                             .values = {0.0, 10.0},
+                                             .min_value = 0.0,
+                                             .max_value = 10.0}},
+        // E.g. the loaded data is within a value that is held for a long time.
+        HeldCounterTestCase{.test_name = "SingleSample",
+                            .counter_data = {.timestamps = {10.0},
+                                             .values = {10.0},
+                                             .min_value = 0.0,
+                                             .max_value = 10.0}},
+        HeldCounterTestCase{.test_name = "SingleSampleOfConstantCounter",
+                            .counter_data = {.timestamps = {10.0},
+                                             .values = {5.0},
+                                             .min_value = 5.0,
+                                             .max_value = 5.0}}),
+    [](const TestParamInfo<HeldCounterTestCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawCounterTrackDrawsLastSampleAtLeastOnePixelWide) {
+  // The last sample is at the end of the loaded data, so its value is not held.
+  timeline_.SetTimelineData(
+      MakeSingleCounterTrackData({.timestamps = {10.0, 80.0},
+                                  .values = {0.0, 10.0},
+                                  .min_value = 0.0,
+                                  .max_value = 10.0}));
+  timeline_.set_fetched_data_time_range({0.0, 80.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+
+  const ImGuiWindow* counter_window =
+      FindWindowContaining(kSingleCounterTrackWindowName);
+  ASSERT_NE(counter_window, nullptr);
+  const std::optional<HorizontalExtent> extent =
+      HorizontalExtentOfColor(*counter_window, kCounterTrackColor);
+  ASSERT_TRUE(extent.has_value());
+  EXPECT_NEAR(extent->right,
+              timeline_.TimeToScreenX(80.0, counter_window->Pos.x,
+                                      timeline_.px_per_time_unit()) +
+                  1.0f,
+              0.25f);
+
+  ImGui::EndFrame();
+}
+
+// A visible range to which the timeline is panned while it shows the data of
+// the fetch request [200, 600], so that it requests the data of another range.
+struct RefetchPanTestCase {
+  std::string test_name;
+  TimeRange visible_range;
+};
+
+class DrawHeldCounterTrackDuringRefetchTest
+    : public RealTimelineImGuiFixture,
+      public ::testing::WithParamInterface<RefetchPanTestCase> {};
+
+TEST_P(DrawHeldCounterTrackDuringRefetchTest,
+       HoldsLastValueUntilEndOfCommittedFetchRange) {
+  timeline_.SetTimelineData(
+      MakeSingleCounterTrackData({.timestamps = {210.0, 220.0},
+                                  .values = {0.0, 10.0},
+                                  .min_value = 0.0,
+                                  .max_value = 10.0}));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_fetched_data_time_range({200.0, 280.0});
+  timeline_.set_last_fetch_request_range({200.0, 600.0});
+  timeline_.set_is_incremental_loading(false);
+  bool fetch_requested = false;
+  timeline_.set_event_callback(
+      [&fetch_requested](absl::string_view type, const EventData& detail) {
+        if (type == kFetchData) {
+          fetch_requested = true;
+        }
+      });
+
+  // The requested data never arrives, so the refetch stays in flight.
+  timeline_.SetVisibleRange(GetParam().visible_range, /*animate=*/false);
+  timeline_.MaybeRequestData();
+  ASSERT_TRUE(fetch_requested);
+  ASSERT_NE(timeline_.last_fetch_request_range().end(), 600.0);
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+
+  // The timeline still shows the data of the fetch request [200, 600], so the
+  // last value is held until 600, not until the end of the requested range.
+  const ImGuiWindow* counter_window =
+      FindWindowContaining(kSingleCounterTrackWindowName);
+  ASSERT_NE(counter_window, nullptr);
+  const std::optional<HorizontalExtent> extent =
+      HorizontalExtentOfColor(*counter_window, kCounterTrackColor);
+  ASSERT_TRUE(extent.has_value());
+  EXPECT_NEAR(extent->right,
+              timeline_.TimeToScreenX(600.0, counter_window->Pos.x,
+                                      timeline_.px_per_time_unit()),
+              0.5f);
+
+  ImGui::EndFrame();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Pans, DrawHeldCounterTrackDuringRefetchTest,
+    ::testing::Values(
+        // The requested range ends after the loaded one.
+        RefetchPanTestCase{.test_name = "PanRight",
+                           .visible_range = {500.0, 700.0}},
+        // The requested range ends before the loaded one.
+        RefetchPanTestCase{.test_name = "PanLeft",
+                           .visible_range = {100.0, 260.0}}),
+    [](const TestParamInfo<RefetchPanTestCase>& info) {
+      return info.param.test_name;
+    });
+
+// Draws a frame of `timeline`, which shows the counter track of
+// MakeSingleCounterTrackData(), and returns the time at which the bars of that
+// track end, or nullopt if the track has no bar.
+std::optional<Microseconds> DrawFrameAndFindEndOfCounterBars(
+    Timeline& timeline) {
+  ImGui::NewFrame();
+  timeline.Draw();
+  std::optional<Microseconds> end_of_bars;
+  if (const ImGuiWindow* counter_window =
+          FindWindowContaining(kSingleCounterTrackWindowName);
+      counter_window != nullptr) {
+    if (const std::optional<HorizontalExtent> extent =
+            HorizontalExtentOfColor(*counter_window, kCounterTrackColor);
+        extent.has_value()) {
+      end_of_bars = timeline.PixelToTime(extent->right - counter_window->Pos.x,
+                                         timeline.px_per_time_unit());
+    }
+  }
+  ImGui::EndFrame();
+  return end_of_bars;
+}
+
+// The counter track of the tests below. Its last sample is at 220.
+CounterData MakeCounterDataWithLastSampleAt220() {
+  return {.timestamps = {210.0, 220.0},
+          .values = {0.0, 10.0},
+          .min_value = 0.0,
+          .max_value = 10.0};
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawCounterTrackHoldsLastValueUntilEndOfFetchRequestBeforeTraceEnd) {
+  timeline_.SetTimelineData(
+      MakeSingleCounterTrackData(MakeCounterDataWithLastSampleAt220()));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  // The timeline shows the data of the fetch request [200, 600]. An event that
+  // begins in that range is loaded whole, and it ends at 650.
+  timeline_.set_fetched_data_time_range({200.0, 650.0});
+  timeline_.set_last_fetch_request_range({200.0, 600.0});
+  timeline_.SetVisibleRange({200.0, 700.0});
+
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+
+  // No counter sample after 600 is loaded, so the last value is held until
+  // 600, not until the end of the loaded events.
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 600.0, 0.5);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawCounterTrackHoldsLastValueUntilEndOfFetchRequestWhenTraceEndsLater) {
+  timeline_.SetTimelineData(
+      MakeSingleCounterTrackData(MakeCounterDataWithLastSampleAt220()));
+  // The timeline shows the data of the fetch request [200, 600], which is
+  // recorded while the trace is known to end at 600. An event that begins in
+  // that range is loaded whole, and it ends at 650.
+  timeline_.set_data_time_range({0.0, 600.0});
+  timeline_.set_fetched_data_time_range({200.0, 650.0});
+  timeline_.set_last_fetch_request_range({200.0, 600.0});
+  // The trace is then found to end at 1000.
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 700.0});
+
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+
+  // The fetch request now ends before the end of the trace, so the last value
+  // is held until 600, not until the end of the loaded events.
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 600.0, 0.5);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawCounterTrackHoldsLastValueUntilTraceEndWithoutIncrementalFetch) {
+  timeline_.SetTimelineData(
+      MakeSingleCounterTrackData(MakeCounterDataWithLastSampleAt220()));
+  // The host does not fetch time ranges, so the whole trace is loaded, whatever
+  // the range that is recorded for its load.
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.set_last_fetch_request_range({200.0, 600.0});
+  timeline_.SetVisibleRange({200.0, 1000.0});
+
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 1000.0, 0.5);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawCounterTrackHoldsLastValueUntilEndOfEventsWhileWholeTraceLoads) {
+  timeline_.SetTimelineData(
+      MakeSingleCounterTrackData(MakeCounterDataWithLastSampleAt220()));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  // The first load of the whole trace is in progress. The events that were
+  // loaded first end at 300, and the ones that are loaded so far end at 800.
+  timeline_.set_fetched_data_time_range({0.0, 300.0});
+  timeline_.set_fetched_data_time_range({0.0, 800.0});
+  timeline_.SetVisibleRange({200.0, 1000.0});
+
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+
+  // The range of the first events is not that of a fetch request, so it does
+  // not end the time for which the last value is held.
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 800.0, 0.5);
+}
+
+// Shows the counter track of MakeCounterDataWithLastSampleAt220() in a timeline
+// that has loaded the whole trace, [0, 1000], of which the events that were
+// loaded first end at 300. The timeline then requests the data of [860, 980],
+// which never arrives.
+class DrawCounterTrackOfWholeTraceDuringRefetchTest
+    : public RealTimelineImGuiFixture {
+ protected:
+  void SetUp() override {
+    RealTimelineImGuiFixture::SetUp();
+    timeline_.SetTimelineData(
+        MakeSingleCounterTrackData(MakeCounterDataWithLastSampleAt220()));
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.set_fetched_data_time_range({0.0, 300.0});
+    timeline_.set_fetched_data_time_range({0.0, 1000.0});
+    timeline_.set_is_incremental_loading(false);
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData& /*detail*/) {
+          if (type == kFetchData) {
+            ++num_fetch_requests_;
+          }
+        });
+    timeline_.SetVisibleRange({900.0, 940.0}, /*animate=*/false);
+    timeline_.MaybeRequestData();
+  }
+
+  int num_fetch_requests_ = 0;
+};
+
+TEST_F(DrawCounterTrackOfWholeTraceDuringRefetchTest,
+       HoldsLastValueUntilEndOfLoadedEvents) {
+  ASSERT_EQ(num_fetch_requests_, 1);
+  ASSERT_EQ(timeline_.last_fetch_request_range(), TimeRange(860.0, 980.0));
+
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+
+  // The timeline still shows the whole trace, so the last value is held until
+  // the end of the trace, not until the end of the requested range.
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 1000.0, 0.5);
+}
+
+TEST_F(DrawCounterTrackOfWholeTraceDuringRefetchTest,
+       HoldsLastValueUntilEndOfLoadedEventsAfterRefetchIsCancelled) {
+  ASSERT_EQ(num_fetch_requests_, 1);
+
+  timeline_.CancelPendingRefetch();
+  // Keeps the frame below from requesting the data again.
+  timeline_.set_is_incremental_loading(true);
+
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+
+  // The timeline is back to the state of the load of the whole trace.
+  ASSERT_EQ(num_fetch_requests_, 1);
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 1000.0, 0.5);
+}
+
+// Shows the counter track of MakeCounterDataWithLastSampleAt220() in a timeline
+// that has loaded the trace, [0, 1000], for the visible range [0, 250] of its
+// URL. The host requested three times that range around its center,
+// [-250, 500], whose part before the trace is not loaded.
+class DrawCounterTrackOfTraceLoadedForUrlRangeTest
+    : public RealTimelineImGuiFixture {
+ protected:
+  void SetUp() override {
+    RealTimelineImGuiFixture::SetUp();
+    timeline_.SetTimelineData(
+        MakeSingleCounterTrackData(MakeCounterDataWithLastSampleAt220()));
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.set_fetched_data_time_range({0.0, 480.0});
+    timeline_.InitializeLastFetchRequestRange({0.0, 250.0});
+    timeline_.set_is_incremental_loading(false);
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData& /*detail*/) {
+          if (type == kFetchData) {
+            ++num_fetch_requests_;
+          }
+        });
+    timeline_.SetVisibleRange({0.0, 250.0}, /*animate=*/false);
+  }
+
+  int num_fetch_requests_ = 0;
+};
+
+TEST_F(DrawCounterTrackOfTraceLoadedForUrlRangeTest,
+       HoldsLastValueUntilEndOfReportedRequest) {
+  // Without the range of the request, the timeline takes the range that it
+  // would request itself, which is shifted into the trace instead.
+  ASSERT_EQ(timeline_.last_fetch_request_range(), TimeRange(0.0, 750.0));
+
+  timeline_.SetLoadedRequestRange({-250.0, 500.0});
+
+  EXPECT_EQ(timeline_.last_fetch_request_range(), TimeRange(0.0, 500.0));
+  timeline_.SetVisibleRange({0.0, 800.0}, /*animate=*/false);
+  // Keeps the frame below from requesting the data of the new visible range.
+  timeline_.set_is_incremental_loading(true);
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 500.0, 0.5);
+}
+
+TEST_F(DrawCounterTrackOfTraceLoadedForUrlRangeTest,
+       RequestsDataWhenVisibleRangeNearsEndOfReportedRequest) {
+  timeline_.SetLoadedRequestRange({-250.0, 500.0});
+
+  // The data to keep loaded around [350, 600] is [225, 725], which is not all
+  // in the request, although it is in the range that the timeline would have
+  // requested itself.
+  timeline_.SetVisibleRange({350.0, 600.0}, /*animate=*/false);
+  timeline_.MaybeRequestData();
+
+  EXPECT_EQ(num_fetch_requests_, 1);
+  // Until the data arrives, the last value is still held until the end of the
+  // first request.
+  const std::optional<Microseconds> end_of_bars =
+      DrawFrameAndFindEndOfCounterBars(timeline_);
+  ASSERT_TRUE(end_of_bars.has_value());
+  EXPECT_NEAR(*end_of_bars, 500.0, 0.5);
+}
+
+// A request for a time range, and the range that is recorded for it in a
+// timeline whose trace is [100, 1000].
+struct LoadedRequestRangeTestCase {
+  std::string test_name;
+  TimeRange request;
+  TimeRange expected_range;
+};
+
+using SetLoadedRequestRangeTest = TestWithParam<LoadedRequestRangeTestCase>;
+
+TEST_P(SetLoadedRequestRangeTest, RecordsPartOfRequestInTrace) {
+  const LoadedRequestRangeTestCase& test_case = GetParam();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({100.0, 1000.0});
+  timeline.set_last_fetch_request_range({100.0, 1000.0});
+
+  timeline.SetLoadedRequestRange(test_case.request);
+
+  EXPECT_EQ(timeline.last_fetch_request_range(), test_case.expected_range);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Requests, SetLoadedRequestRangeTest,
+    Values(
+        LoadedRequestRangeTestCase{.test_name = "InTrace",
+                                   .request = {200.0, 600.0},
+                                   .expected_range = {200.0, 600.0}},
+        // The part of the request that is after the trace is not loaded, and
+        // the range does not start earlier to make up for it.
+        LoadedRequestRangeTestCase{.test_name = "EndsAfterTrace",
+                                   .request = {900.0, 1050.0},
+                                   .expected_range = {900.0, 1000.0}},
+        LoadedRequestRangeTestCase{
+            .test_name = "WithoutStart",
+            .request = {-std::numeric_limits<Microseconds>::infinity(), 600.0},
+            .expected_range = {100.0, 600.0}},
+        LoadedRequestRangeTestCase{
+            .test_name = "WithoutEnd",
+            .request = {200.0, std::numeric_limits<Microseconds>::infinity()},
+            .expected_range = {200.0, 1000.0}},
+        // No data is loaded for a request that is all outside the trace, so
+        // the recorded range is left as it is.
+        LoadedRequestRangeTestCase{.test_name = "AfterTrace",
+                                   .request = {1200.0, 1500.0},
+                                   .expected_range = {100.0, 1000.0}},
+        // A start time that overflows gives a request whose bounds are both
+        // infinite. Its part in the trace has no duration, not even 0.
+        LoadedRequestRangeTestCase{
+            .test_name = "AtInfinity",
+            .request = {std::numeric_limits<Microseconds>::infinity(),
+                        std::numeric_limits<Microseconds>::infinity()},
+            .expected_range = {100.0, 1000.0}}),
+    [](const TestParamInfo<LoadedRequestRangeTestCase>& info) {
+      return info.param.test_name;
+    });
+
+// A timeline whose trace is [0, 1000], and which reports the time ranges of
+// its fetch requests.
+class TimelineLoadedForTimeFilterTest : public Test {
+ protected:
+  TimelineLoadedForTimeFilterTest() : timeline_(palette_) {
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData& detail) {
+          if (type == kFetchData) {
+            fetch_requests_.emplace_back(
+                std::any_cast<double>(detail.at(std::string(kFetchDataStart))),
+                std::any_cast<double>(detail.at(std::string(kFetchDataEnd))));
+          }
+        });
+  }
+
+  // Puts `timeline_` in the state that follows the load of the trace for the
+  // time filter `filter` of its URL, in one step: only the data of `filter` is
+  // loaded, the visible range is `filter`, and the host has reported the range
+  // of its request.
+  void LoadTraceForTimeFilter(const TimeRange& filter) {
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.set_fetched_data_time_range(filter);
+    timeline_.InitializeLastFetchRequestRange(timeline_.data_time_range());
+    timeline_.set_is_incremental_loading(false);
+    timeline_.SetVisibleRange(filter, /*animate=*/false);
+    timeline_.SetLoadedRequestRange(filter);
+  }
+
+  ColorPalette palette_ = ColorPalette::Default();
+  Timeline timeline_;
+  // The start and the end of each fetch request, in the order of the requests.
+  std::vector<std::pair<Milliseconds, Milliseconds>> fetch_requests_;
+};
+
+TEST_F(TimelineLoadedForTimeFilterTest, RequestsNoDataRightAfterLoad) {
+  LoadTraceForTimeFilter({300.0, 700.0});
+
+  // The data to keep loaded around the visible range is that of [100, 900],
+  // which is not all loaded. A request for it would be for the whole trace,
+  // and would replace the filter.
+  timeline_.MaybeRequestData();
+
+  EXPECT_THAT(fetch_requests_, IsEmpty());
+  EXPECT_EQ(timeline_.last_fetch_request_range(), TimeRange(300.0, 700.0));
+}
+
+TEST_F(TimelineLoadedForTimeFilterTest, RequestsDataOnceVisibleRangeChanges) {
+  LoadTraceForTimeFilter({300.0, 700.0});
+  timeline_.MaybeRequestData();
+  ASSERT_THAT(fetch_requests_, IsEmpty());
+
+  // The user pans.
+  timeline_.SetVisibleRange({320.0, 720.0}, /*animate=*/false);
+  timeline_.MaybeRequestData();
+
+  // Three times the visible range around its center is the whole trace.
+  EXPECT_THAT(fetch_requests_,
+              ElementsAre(Pair(DoubleEq(MicrosToMillis(0.0)),
+                               DoubleEq(MicrosToMillis(1000.0)))));
+}
+
+TEST_F(TimelineLoadedForTimeFilterTest,
+       RequestsFullResolutionDataOfCompactedTraceRightAfterLoad) {
+  LoadTraceForTimeFilter({300.0, 400.0});
+  timeline_.set_is_compacted(true);
+  timeline_.set_window_at_full_resolution(false);
+
+  timeline_.MaybeRequestData();
+
+  // Only the request for the rest of the trace waits for the visible range to
+  // change. The loaded data is compacted, so the data of three times the
+  // visible range is requested at full resolution.
+  EXPECT_THAT(fetch_requests_,
+              ElementsAre(Pair(DoubleEq(MicrosToMillis(200.0)),
+                               DoubleEq(MicrosToMillis(500.0)))));
+}
+
+TEST_F(TimelineLoadedForTimeFilterTest,
+       RequestsNoDataOfRestOfTraceAfterCancelledRefetch) {
+  LoadTraceForTimeFilter({300.0, 400.0});
+  timeline_.set_is_compacted(true);
+  timeline_.set_window_at_full_resolution(false);
+  timeline_.MaybeRequestData();
+  ASSERT_THAT(fetch_requests_, SizeIs(1));
+
+  // The timeline is back to the state of the load, but for the compaction.
+  timeline_.CancelPendingRefetch();
+  timeline_.set_is_compacted(false);
+  timeline_.MaybeRequestData();
+
+  EXPECT_THAT(fetch_requests_, SizeIs(1));
+  EXPECT_EQ(timeline_.last_fetch_request_range(), TimeRange(300.0, 400.0));
+}
+
+TEST(TimelineTest, CounterValueAtIsHeldFromEachSampleUntilNextOne) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.set_fetched_data_time_range({0.0, 100.0});
+  const CounterData counter_data = {.timestamps = {10.0, 20.0, 30.0},
+                                    .values = {1.0, 2.0, 3.0},
+                                    .min_value = 1.0,
+                                    .max_value = 3.0};
+
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 9.0), std::nullopt);
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 10.0), 1.0);
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 19.0), 1.0);
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 20.0), 2.0);
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 30.0), 3.0);
+}
+
+TEST(TimelineTest, CounterValueAtIsHeldFromLastSampleUntilEndOfLoadedData) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({1000.0, 2100.0});
+  // The timeline shows the data of the fetch request [1150, 1250], whose only
+  // sample of the counter is at 1150.
+  timeline.set_fetched_data_time_range({1150.0, 1220.0});
+  timeline.set_last_fetch_request_range({1150.0, 1250.0});
+  const CounterData counter_data = {.timestamps = {1150.0},
+                                    .values = {10.0},
+                                    .min_value = 10.0,
+                                    .max_value = 10.0};
+
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 1200.0), 10.0);
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 1250.0), 10.0);
+  // No counter sample after the request is loaded.
+  EXPECT_EQ(timeline.CounterValueAt(counter_data, 1251.0), std::nullopt);
+}
+
+TEST(TimelineTest, CounterValueAtIsUnknownWithoutSample) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.set_fetched_data_time_range({0.0, 100.0});
+
+  EXPECT_EQ(timeline.CounterValueAt(CounterData(), 50.0), std::nullopt);
+}
+
+TEST(TimelineTest, SetTimelineDataClearsBoxSelectedCounterPoints) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.SetTimelineData(
+      MakeSingleCounterTrackData({.timestamps = {1.0, 2.0, 3.0, 4.0},
+                                  .values = {10.0, 20.0, 30.0, 40.0},
+                                  .min_value = 10.0,
+                                  .max_value = 40.0}));
+  // The sample at 2 is selected.
+  timeline.selected_counter_points_for_test() = {{0, 1}};
+
+  // The data of a later time range does not have that sample: the sample at
+  // the same index is another one.
+  timeline.SetTimelineData(MakeSingleCounterTrackData({.timestamps = {3.0, 4.0},
+                                                       .values = {30.0, 40.0},
+                                                       .min_value = 30.0,
+                                                       .max_value = 40.0}));
+
+  EXPECT_THAT(timeline.selected_counter_points_for_test(), IsEmpty());
+}
+
+// What a frame draws when the mouse is over a counter track.
+struct HoveredCounterFrame {
+  // The extent of the vertices in the color of the bars, if any. The highlight
+  // of the hovered bar is an outline in that color.
+  std::optional<HorizontalExtent> bar_color_extent;
+  // The height of the area of those vertices, 0 if there are none.
+  Pixel bar_color_height = 0.0f;
+  bool is_tooltip_shown = false;
+};
+
+// Draws frames of a timeline that shows a single counter track, with the mouse
+// over that track. The track has a single sample, at 20.0, and the loaded data
+// ends at 80.0, so the only bar of the track is that of its last sample,
+// [20, 80].
+class HoveredCounterTrackTest : public RealTimelineImGuiFixture {
+ protected:
+  // Shows a counter track that has `counter_data`, and lays it out to find
+  // where to hover.
+  void ShowCounterTrack(CounterData counter_data) {
+    timeline_.SetTimelineData(
+        MakeSingleCounterTrackData(std::move(counter_data)));
+    timeline_.set_fetched_data_time_range({0.0, 80.0});
+    timeline_.SetVisibleRange({0.0, 100.0});
+
+    ImGui::GetIO().MousePos = ImVec2(-1000.0f, -1000.0f);
+    ImGui::NewFrame();
+    timeline_.Draw();
+    const ImGuiWindow* counter_window =
+        FindWindowContaining(kSingleCounterTrackWindowName);
+    ASSERT_NE(counter_window, nullptr);
+    origin_x_ = counter_window->Pos.x;
+    hover_y_ = counter_window->Pos.y + counter_window->Size.y * 0.5f;
+    px_per_time_unit_ = timeline_.px_per_time_unit();
+    ImGui::EndFrame();
+  }
+
+  // Returns the screen X of `time` in the counter track.
+  Pixel ScreenX(Microseconds time) const {
+    return timeline_.TimeToScreenX(time, origin_x_, px_per_time_unit_);
+  }
+
+  // Draws the frames of a click on the counter track at `time`.
+  void ClickAt(Microseconds time) {
+    ImGui::GetIO().MousePos = ImVec2(ScreenX(time), hover_y_);
+    ImGui::GetIO().MouseDown[0] = true;
+    SimulateFrame();
+    ImGui::GetIO().MouseDown[0] = false;
+    SimulateFrame();
+  }
+
+  // Draws a frame with the mouse over the counter track at `time`.
+  HoveredCounterFrame DrawFrameHoveringAt(Microseconds time) {
+    ImGui::GetIO().MousePos = ImVec2(ScreenX(time), hover_y_);
+    ImGui::NewFrame();
+    timeline_.Draw();
+    const ImGuiWindow* window =
+        FindWindowContaining(kSingleCounterTrackWindowName);
+    HoveredCounterFrame frame = {
+        .bar_color_extent = window != nullptr ? HorizontalExtentOfColor(
+                                                    *window, kCounterTrackColor)
+                                              : std::nullopt,
+        .bar_color_height = window != nullptr
+                                ? HeightOfColor(*window, kCounterTrackColor)
+                                : 0.0f,
+        .is_tooltip_shown = IsTooltipShown(),
+    };
+    ImGui::EndFrame();
+    return frame;
+  }
+
+ private:
+  Pixel origin_x_ = 0.0f;
+  Pixel hover_y_ = 0.0f;
+  double px_per_time_unit_ = 0.0;
+};
+
+TEST_F(HoveredCounterTrackTest,
+       HoveredBarOfLastCounterSampleEndsAtEndOfLoadedData) {
+  const CounterData counter_data = {.timestamps = {20.0},
+                                    .values = {10.0},
+                                    .min_value = 0.0,
+                                    .max_value = 10.0};
+  ASSERT_NO_FATAL_FAILURE(ShowCounterTrack(counter_data));
+  const Pixel bar_left = ScreenX(20.0);
+  const Pixel bar_right = ScreenX(80.0);
+
+  // At 50, the mouse is in the bar, which is highlighted. The outline is
+  // centered on the edges of the bar, so it extends beyond them, by less than
+  // its thickness.
+  const HoveredCounterFrame frame_in_bar = DrawFrameHoveringAt(50.0);
+  EXPECT_TRUE(frame_in_bar.is_tooltip_shown);
+  ASSERT_TRUE(frame_in_bar.bar_color_extent.has_value());
+  EXPECT_THAT(
+      frame_in_bar.bar_color_extent->left,
+      AllOf(Gt(bar_left - kCounterHoverThickness), Lt(bar_left - 0.5f)));
+  EXPECT_THAT(
+      frame_in_bar.bar_color_extent->right,
+      AllOf(Gt(bar_right + 0.5f), Lt(bar_right + kCounterHoverThickness)));
+
+  // At 90, the mouse is after the bar, where the value of the counter is not
+  // loaded: no bar is highlighted and no value is shown.
+  const HoveredCounterFrame frame_after_bar = DrawFrameHoveringAt(90.0);
+  EXPECT_FALSE(frame_after_bar.is_tooltip_shown);
+  ASSERT_TRUE(frame_after_bar.bar_color_extent.has_value());
+  EXPECT_NEAR(frame_after_bar.bar_color_extent->left, bar_left, 0.5f);
+  EXPECT_NEAR(frame_after_bar.bar_color_extent->right, bar_right, 0.5f);
+}
+
+TEST_F(HoveredCounterTrackTest, ConstantCounterShowsItsValueOnHover) {
+  // E.g. a counter that has a single sample in the whole trace. Its track is a
+  // thin line, so its value is only readable in the tooltip.
+  const CounterData counter_data = {.timestamps = {20.0},
+                                    .values = {5.0},
+                                    .min_value = 5.0,
+                                    .max_value = 5.0};
+  ASSERT_NO_FATAL_FAILURE(ShowCounterTrack(counter_data));
+  const Pixel bar_left = ScreenX(20.0);
+  const Pixel bar_right = ScreenX(80.0);
+
+  // At 50, the mouse is in the bar, which is highlighted. The bar is a line
+  // of 1px, so the outline around it is a thicker line: it is as high as the
+  // outline is thick, and it does not extend beyond the ends of the bar.
+  const HoveredCounterFrame frame_in_bar = DrawFrameHoveringAt(50.0);
+  EXPECT_TRUE(frame_in_bar.is_tooltip_shown);
+  EXPECT_GE(frame_in_bar.bar_color_height, kCounterHoverThickness);
+  ASSERT_TRUE(frame_in_bar.bar_color_extent.has_value());
+  EXPECT_NEAR(frame_in_bar.bar_color_extent->left, bar_left, 0.5f);
+  EXPECT_NEAR(frame_in_bar.bar_color_extent->right, bar_right, 0.5f);
+
+  // After the bar, the value of the counter is not loaded: the bar is not
+  // highlighted and no value is shown.
+  const HoveredCounterFrame frame_after_bar = DrawFrameHoveringAt(90.0);
+  EXPECT_FALSE(frame_after_bar.is_tooltip_shown);
+  EXPECT_NEAR(frame_after_bar.bar_color_height, 1.0f, 0.1f);
+  ASSERT_TRUE(frame_after_bar.bar_color_extent.has_value());
+  EXPECT_NEAR(frame_after_bar.bar_color_extent->left, bar_left, 0.5f);
+  EXPECT_NEAR(frame_after_bar.bar_color_extent->right, bar_right, 0.5f);
+}
+
+// A counter that has a single sample in the whole trace, at 20.0.
+CounterData MakeConstantCounterData() {
+  return {.timestamps = {20.0},
+          .values = {5.0},
+          .min_value = 5.0,
+          .max_value = 5.0};
+}
+
+TEST_F(HoveredCounterTrackTest, ClickOnHeldBarOfConstantCounterSelectsSample) {
+  ASSERT_NO_FATAL_FAILURE(ShowCounterTrack(MakeConstantCounterData()));
+
+  ClickAt(50.0);
+
+  EXPECT_EQ(timeline_.selected_group_index(), 0);
+  EXPECT_EQ(timeline_.selected_counter_index(), 0);
+}
+
+TEST_F(HoveredCounterTrackTest, ClickAfterHeldBarSelectsNoCounterSample) {
+  ASSERT_NO_FATAL_FAILURE(ShowCounterTrack(MakeConstantCounterData()));
+
+  // At 90, the click is after the end of the loaded data, 80.
+  ClickAt(90.0);
+
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
 }
 
 TEST_F(RealTimelineImGuiFixture,
@@ -22974,6 +23809,278 @@ TEST(TimelineTest, MinimapKeepsOverviewOnEmptyZoomedRefetch) {
   EXPECT_EQ(restore_schedule_updates, 1);
 }
 
+// Returns the data of a track "TPU:0" that has a single event, [start, end].
+FlameChartTimelineData MakeSingleEventData(Microseconds start,
+                                           Microseconds end) {
+  return BuildMinimapTestData({{.type = Group::Type::kFlame,
+                                .name = "TPU:0",
+                                .start_level = 0,
+                                .nesting_level = 0,
+                                .expanded = true}},
+                              {{{"op", start, end - start}}});
+}
+
+// Replaces the full overview of `timeline` with the data of a refetch of
+// [700, 800], then restores the overview.
+void RefetchWindowThenRestoreFullOverview(Timeline& timeline) {
+  timeline.PrepareForFilteredRefetch();
+  timeline.set_last_fetch_request_range({700.0, 800.0});
+  timeline.SetTimelineData(MakeSingleEventData(710.0, 790.0));
+  timeline.set_is_incremental_loading(false);
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+}
+
+TEST(TimelineTest, RestoreSavedFullOverviewKeepsRangeOfRequestOfFirstLoad) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  // The trace, [0, 1000], is first loaded for [200, 600], which the host
+  // reports once the data is loaded. That data is the full overview.
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.set_fetched_data_time_range({210.0, 590.0});
+  timeline.SetTimelineData(MakeSingleEventData(210.0, 590.0));
+  timeline.set_is_incremental_loading(false);
+  timeline.MarkCurrentDataAsFullOverview();
+  timeline.SetLoadedRequestRange({200.0, 600.0});
+
+  ASSERT_NO_FATAL_FAILURE(RefetchWindowThenRestoreFullOverview(timeline));
+
+  // The overview has no data outside the range of its request.
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(200.0, 600.0));
+}
+
+TEST(TimelineTest, RestoreSavedFullOverviewKeepsRangeOfRefetchOfMostOfTrace) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  // The data of a refetch of [0, 930], most of the trace, [0, 1000], becomes
+  // the full overview.
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.set_last_fetch_request_range({0.0, 930.0});
+  timeline.set_fetched_data_time_range({10.0, 920.0});
+  timeline.SetTimelineData(MakeSingleEventData(10.0, 920.0));
+  timeline.set_is_incremental_loading(false);
+  timeline.MarkCurrentDataAsFullOverview();
+
+  ASSERT_NO_FATAL_FAILURE(RefetchWindowThenRestoreFullOverview(timeline));
+
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(0.0, 930.0));
+}
+
+TEST(TimelineTest, RestoreSavedFullOverviewOfWholeTraceRecordsWholeTrace) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.set_fetched_data_time_range({10.0, 990.0});
+  timeline.SetTimelineData(MakeSingleEventData(10.0, 990.0));
+  timeline.set_is_incremental_loading(false);
+  timeline.MarkCurrentDataAsFullOverview();
+
+  ASSERT_NO_FATAL_FAILURE(RefetchWindowThenRestoreFullOverview(timeline));
+
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(0.0, 1000.0));
+}
+
+TEST(TimelineTest, WholeTraceOverviewFollowsGrowingTraceRange) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 1000.0});
+  // Incremental and packed loads record the full range before marking the
+  // overview. It must not become a fixed time filter.
+  timeline.InitializeLastFetchRequestRange(timeline.data_time_range());
+  timeline.MarkCurrentDataAsFullOverview();
+  timeline.PrepareForFilteredRefetch();
+
+  timeline.set_data_time_range({0.0, 1200.0});
+  timeline.SetVisibleRange({0.0, 1200.0}, /*animate=*/false);
+
+  EXPECT_TRUE(timeline.ShouldRestoreSavedFullOverviewForTarget());
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(0.0, 1200.0));
+}
+
+TEST(TimelineTest, ReportedWholeTraceRangeDoesNotLimitOverviewRestore) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.MarkCurrentDataAsFullOverview();
+  // A one-step load reports its request after marking the overview.
+  timeline.SetLoadedRequestRange({0.0, 1500.0});
+  timeline.PrepareForFilteredRefetch();
+
+  timeline.set_data_time_range({0.0, 1200.0});
+  timeline.SetVisibleRange({0.0, 1200.0}, /*animate=*/false);
+
+  EXPECT_TRUE(timeline.ShouldRestoreSavedFullOverviewForTarget());
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(0.0, 1200.0));
+}
+
+// The fetch requests of a timeline and their cancellations, as its host gets
+// them.
+struct FetchRequestEvents {
+  int num_requests = 0;
+  int num_cancellations = 0;
+};
+
+// Counts in `events` the fetch requests of `timeline` and their cancellations.
+void CountFetchRequestEvents(Timeline& timeline, FetchRequestEvents& events) {
+  timeline.set_event_callback(
+      [&events](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kFetchData) {
+          ++events.num_requests;
+        } else if (type == kCancelFetchData) {
+          ++events.num_cancellations;
+        }
+      });
+}
+
+// Puts `timeline` in the state that follows the load of its trace, [0, 1000],
+// for the time filter [300, 700] of its URL, in one step: the data of the
+// filter is the full overview, and the host has reported the range of its
+// request.
+void LoadTraceForTimeFilterAsFullOverview(Timeline& timeline) {
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.set_fetched_data_time_range({310.0, 690.0});
+  timeline.SetTimelineData(MakeSingleEventData(310.0, 690.0));
+  timeline.set_is_incremental_loading(false);
+  timeline.MarkCurrentDataAsFullOverview();
+  timeline.InitializeLastFetchRequestRange(timeline.data_time_range());
+  timeline.SetVisibleRange({300.0, 700.0}, /*animate=*/false);
+  timeline.SetLoadedRequestRange({300.0, 700.0});
+}
+
+TEST(TimelineTest, MaybeRequestDataKeepsRequestForDataThatFullOverviewLacks) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FetchRequestEvents events;
+  CountFetchRequestEvents(timeline, events);
+  LoadTraceForTimeFilterAsFullOverview(timeline);
+
+  // The user zooms out to the whole trace, whose data is requested.
+  timeline.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  ASSERT_EQ(events.num_requests, 1);
+  // The host starts to load the data of the requested time range.
+  timeline.PrepareForFilteredRefetch();
+  ASSERT_TRUE(timeline.stash_full_overview_on_next_update());
+  EXPECT_FALSE(timeline.ShouldRestoreSavedFullOverviewForTarget());
+
+  // The next frames.
+  timeline.MaybeRequestData();
+  timeline.MaybeRequestData();
+
+  // The overview is still shown, but it only has the data of the filter. It is
+  // not restored in place of the request, which would cancel the request and
+  // then send it again, frame after frame.
+  EXPECT_EQ(events.num_cancellations, 0);
+  EXPECT_EQ(events.num_requests, 1);
+  EXPECT_TRUE(timeline.is_incremental_loading());
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(0.0, 1000.0));
+}
+
+TEST(TimelineTest, MaybeRequestDataKeepsLoadedDataThatSavedFullOverviewLacks) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FetchRequestEvents events;
+  CountFetchRequestEvents(timeline, events);
+  LoadTraceForTimeFilterAsFullOverview(timeline);
+
+  // The user zooms out to the whole trace. Its data is requested and loaded,
+  // and the overview is saved.
+  timeline.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  ASSERT_EQ(events.num_requests, 1);
+  timeline.PrepareForFilteredRefetch();
+  timeline.set_fetched_data_time_range({10.0, 990.0});
+  timeline.SetTimelineData(MakeSingleEventData(10.0, 990.0));
+  timeline.set_is_incremental_loading(false);
+  ASSERT_TRUE(timeline.HasSavedFullOverview());
+
+  // The next frames.
+  timeline.MaybeRequestData();
+  timeline.MaybeRequestData();
+
+  // The saved overview only has the data of the filter. It does not replace
+  // the data of the whole trace, which would then be requested again.
+  EXPECT_FALSE(timeline.is_showing_full_overview());
+  EXPECT_EQ(events.num_requests, 1);
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(0.0, 1000.0));
+}
+
+// A timeline whose trace is [0, 1000]. Its full overview is the data of a
+// refetch of [0, 950], most of the trace, and is saved: the timeline shows the
+// data of a refetch of [700, 800].
+class TimelineWithSavedOverviewOfMostOfTraceTest : public Test {
+ protected:
+  TimelineWithSavedOverviewOfMostOfTraceTest() : timeline_(palette_) {
+    CountFetchRequestEvents(timeline_, events_);
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.set_last_fetch_request_range({0.0, 950.0});
+    timeline_.set_fetched_data_time_range({10.0, 940.0});
+    timeline_.SetTimelineData(MakeSingleEventData(10.0, 940.0));
+    timeline_.set_is_incremental_loading(false);
+    timeline_.MarkCurrentDataAsFullOverview();
+
+    timeline_.PrepareForFilteredRefetch();
+    timeline_.set_last_fetch_request_range({700.0, 800.0});
+    timeline_.set_fetched_data_time_range({710.0, 790.0});
+    timeline_.SetTimelineData(MakeSingleEventData(710.0, 790.0));
+    timeline_.set_is_incremental_loading(false);
+  }
+
+  ColorPalette palette_ = ColorPalette::Default();
+  Timeline timeline_;
+  FetchRequestEvents events_;
+};
+
+TEST_F(TimelineWithSavedOverviewOfMostOfTraceTest,
+       MaybeRequestDataRestoresOverviewForRangeThatItCovers) {
+  ASSERT_TRUE(timeline_.HasSavedFullOverview());
+
+  // The data to load for this view is that of [0, 930]: three times the
+  // visible range, moved into the trace.
+  timeline_.SetVisibleRange({0.0, 310.0}, /*animate=*/false);
+  EXPECT_TRUE(timeline_.ShouldRestoreSavedFullOverviewForTarget());
+  timeline_.MaybeRequestData();
+  timeline_.MaybeRequestData();
+
+  EXPECT_TRUE(timeline_.is_showing_full_overview());
+  EXPECT_EQ(events_.num_requests, 0);
+  EXPECT_EQ(timeline_.last_fetch_request_range(), TimeRange(0.0, 950.0));
+}
+
+TEST_F(TimelineWithSavedOverviewOfMostOfTraceTest,
+       MaybeRequestDataRequestsDataThatOverviewLacks) {
+  ASSERT_TRUE(timeline_.HasSavedFullOverview());
+
+  // The overview does not have the data of the end of the trace.
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.MaybeRequestData();
+  timeline_.MaybeRequestData();
+
+  EXPECT_FALSE(timeline_.is_showing_full_overview());
+  EXPECT_EQ(events_.num_requests, 1);
+  EXPECT_EQ(timeline_.last_fetch_request_range(), TimeRange(0.0, 1000.0));
+}
+
+TEST(TimelineTest, RestoreSavedFullOverviewClearsBoxSelectedCounterPoints) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.set_fetched_data_time_range({10.0, 990.0});
+  timeline.SetTimelineData(MakeSingleEventData(10.0, 990.0));
+  timeline.set_is_incremental_loading(false);
+  timeline.MarkCurrentDataAsFullOverview();
+  timeline.PrepareForFilteredRefetch();
+  timeline.SetTimelineData(MakeSingleEventData(710.0, 790.0));
+  timeline.set_is_incremental_loading(false);
+  // A sample of the data of the refetch is selected.
+  timeline.selected_counter_points_for_test() = {{0, 1}};
+
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+
+  EXPECT_THAT(timeline.selected_counter_points_for_test(), IsEmpty());
+}
+
 TEST(TimelineTest, ShowTimeRangeEmitsViewportChangedWithoutPadding) {
   ColorPalette palette = ColorPalette::Default();
   Timeline timeline(palette);
@@ -28479,9 +29586,8 @@ TEST_F(RealTimelineImGuiFixture,
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
-  // Hover over the first counter track (constant value, zero range) as a
-  // no-crash check (since DrawCounterTrack returns early for zero-range
-  // tracks and does not reach DrawCounterTooltip).
+  // Hover over the first counter track (constant value, zero range) to verify
+  // tooltip and hover drawing safely handle a zero range.
   ImGui::NewFrame();
   timeline_.Draw();
   ImGuiWindow* window0 = nullptr;

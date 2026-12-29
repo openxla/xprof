@@ -21,6 +21,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 from typing import Any
@@ -1862,6 +1863,169 @@ class SxsDiffEngineTest(unittest.TestCase):
       empty_html = pathlib.Path(empty_path).read_text(encoding="utf-8")
       self.assertIn("NO WAYPOINTS EVALUATED", empty_html)
       self.assertIn("badge badge-fail", empty_html)
+
+  def test_approval_portal_round_trip_and_stale_diff_hash_invalidation(self):
+    """Verifies report portal approval flow and stale diff_hash re-blocking."""
+
+    def _extract_js_json(html: str, var_name: str) -> Any:
+      match = re.search(
+          rf"const {re.escape(var_name)} = (.*?);", html, flags=re.DOTALL
+      )
+      if match is None:
+        self.fail(f"Missing JS payload for {var_name}")
+      return json.loads(match.group(1))
+
+    base_img = _create_test_image((100, 100, 100))
+    cand_v1_img = _create_test_image((180, 120, 100))
+    cand_v2_img = _create_test_image((100, 180, 220))
+    base_dom = "<div>Baseline</div>"
+    cand_v1_dom = "<div>Updated v1</div>"
+    cand_v2_dom = "<div>Updated v2</div>"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      manifest_path = os.path.join(tmpdir, "approved_manifest.json")
+      report_path = os.path.join(tmpdir, "sxs_report.html")
+
+      # 1. Unapproved UI change blocks and exposes its diff_hash in the portal.
+      diff_v1 = _evaluate(
+          SxsDiffEngine(approved_manifest_path=manifest_path),
+          base_img,
+          cand_v1_img,
+          html_a=base_dom,
+          html_b=cand_v1_dom,
+          journey="triage.overview",
+          waypoint="00_overview_page",
+      )
+      self.assertEqual(diff_v1.verdict, "CHANGED")
+      self.assertFalse(diff_v1.is_approved)
+
+      generate_sxs_html_report(
+          [diff_v1],
+          report_path,
+          manifest_path=manifest_path,
+          is_ab_comparison=True,
+      )
+      report_v1 = pathlib.Path(report_path).read_text(encoding="utf-8")
+      self.assertIn("Author UI Diff Approval Portal", report_v1)
+      unapproved_v1 = _extract_js_json(report_v1, "unapprovedWaypoints")
+      self.assertEqual(
+          unapproved_v1,
+          [
+              {
+                  "key": "triage.overview:00_overview_page",
+                  "diff_hash": diff_v1.diff_hash,
+              }
+          ],
+      )
+
+      # 2. Certifying via the portal schema turns the evaluation APPROVED.
+      manifest_v1 = {
+          "approved_diffs": {
+              item["key"]: {
+                  "decision": "INTENTIONAL",
+                  "diff_hash": item["diff_hash"],
+                  "rationale": "Intentional visual refresh",
+                  "timestamp": "2026-12-18T00:00:00Z",
+              }
+              for item in unapproved_v1
+          }
+      }
+      pathlib.Path(manifest_path).write_text(
+          json.dumps(manifest_v1, indent=2) + "\n", encoding="utf-8"
+      )
+
+      approved_v1 = _evaluate(
+          SxsDiffEngine(approved_manifest_path=manifest_path),
+          base_img,
+          cand_v1_img,
+          html_a=base_dom,
+          html_b=cand_v1_dom,
+          journey="triage.overview",
+          waypoint="00_overview_page",
+      )
+      self.assertEqual(approved_v1.verdict, "APPROVED")
+      self.assertTrue(approved_v1.is_approved)
+      self.assertEqual(
+          approved_v1.approval_rationale, "Intentional visual refresh"
+      )
+
+      generate_sxs_html_report(
+          [approved_v1],
+          report_path,
+          manifest_path=manifest_path,
+          is_ab_comparison=True,
+      )
+      report_approved = pathlib.Path(report_path).read_text(encoding="utf-8")
+      self.assertIn("AUTHOR APPROVED — PENDING REVIEW", report_approved)
+      self.assertNotIn("Author UI Diff Approval Portal", report_approved)
+
+      # 3. A follow-up UI edit invalidates the stale diff_hash and re-blocks.
+      diff_v2 = _evaluate(
+          SxsDiffEngine(approved_manifest_path=manifest_path),
+          base_img,
+          cand_v2_img,
+          html_a=base_dom,
+          html_b=cand_v2_dom,
+          journey="triage.overview",
+          waypoint="00_overview_page",
+      )
+      self.assertNotEqual(diff_v2.diff_hash, diff_v1.diff_hash)
+      self.assertEqual(diff_v2.verdict, "CHANGED")
+      self.assertFalse(diff_v2.is_approved)
+      self.assertIsNone(diff_v2.approval_rationale)
+
+      generate_sxs_html_report(
+          [diff_v2],
+          report_path,
+          manifest_path=manifest_path,
+          is_ab_comparison=True,
+      )
+      report_v2 = pathlib.Path(report_path).read_text(encoding="utf-8")
+      self.assertIn("Author UI Diff Approval Portal", report_v2)
+      unapproved_v2 = _extract_js_json(report_v2, "unapprovedWaypoints")
+      self.assertEqual(
+          unapproved_v2,
+          [
+              {
+                  "key": "triage.overview:00_overview_page",
+                  "diff_hash": diff_v2.diff_hash,
+              }
+          ],
+      )
+      prior_approved = _extract_js_json(report_v2, "currentApprovedDiffs")
+      self.assertEqual(
+          prior_approved["triage.overview:00_overview_page"]["diff_hash"],
+          diff_v1.diff_hash,
+      )
+
+      # 4. Re-certifying with the updated diff_hash turns the gate green again.
+      manifest_v2 = {
+          "approved_diffs": {
+              "triage.overview:00_overview_page": {
+                  "decision": "INTENTIONAL",
+                  "diff_hash": diff_v2.diff_hash,
+                  "rationale": "Follow-up spacing tweak",
+                  "timestamp": "2026-12-18T00:05:00Z",
+              }
+          }
+      }
+      pathlib.Path(manifest_path).write_text(
+          json.dumps(manifest_v2, indent=2) + "\n", encoding="utf-8"
+      )
+      approved_v2 = _evaluate(
+          SxsDiffEngine(approved_manifest_path=manifest_path),
+          base_img,
+          cand_v2_img,
+          html_a=base_dom,
+          html_b=cand_v2_dom,
+          journey="triage.overview",
+          waypoint="00_overview_page",
+      )
+      self.assertEqual(approved_v2.verdict, "APPROVED")
+      self.assertTrue(approved_v2.is_approved)
+      self.assertEqual(
+          approved_v2.approval_rationale, "Follow-up spacing tweak"
+      )
 
 
 if __name__ == "__main__":

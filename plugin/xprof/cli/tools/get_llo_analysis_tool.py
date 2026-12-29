@@ -91,7 +91,7 @@ def get_llo_analysis(
       )
 
     serialized_xspace = client.get_serialized_xspace(
-        session_id, host, bypass_cache=bypass_cache
+        session_id, host, bypass_cache=bypass_cache, include_llo="true"
     )
 
     with tempfile.NamedTemporaryFile() as temp_file:

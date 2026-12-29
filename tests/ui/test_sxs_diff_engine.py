@@ -1863,6 +1863,36 @@ class SxsDiffEngineTest(unittest.TestCase):
       self.assertIn("NO WAYPOINTS EVALUATED", empty_html)
       self.assertIn("badge badge-fail", empty_html)
 
+  def test_large_viewport_zero_diff_fast_path_and_compacted_report(self):
+    """Verifies 1280x900 identical diff fast path and compacted SAME report."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    large_png = _create_test_image((240, 240, 245), size=(1280, 900))
+    diff = _evaluate(
+        engine,
+        large_png,
+        large_png,
+        html_a="<main><div>Large Trace</div></main>",
+        journey="full_spectrum.multimodal_endurance",
+        waypoint="00_overview_page",
+    )
+    self.assertEqual(diff.verdict, "SAME")
+    self.assertEqual(diff.visual.diff_pixels, 0)
+    self.assertEqual(diff.visual.total_pixels, 1280 * 900)
+    self.assertIsNotNone(diff.visual.heatmap_png_bytes)
+
+    compacted = dataclasses.replace(
+        diff,
+        visual=dataclasses.replace(
+            diff.visual,
+            base_png_bytes=None,
+            candidate_png_bytes=None,
+            heatmap_png_bytes=None,
+        ),
+    )
+    rendered = _render_report([compacted])
+    self.assertIn("ALL WAYPOINTS IDENTICAL", rendered)
+    self.assertNotIn("data:image/png;base64,", rendered)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -159,6 +159,9 @@ get_roofline_model_tool = _LazyModuleProxy(
     "xprof.cli.tools.get_roofline_model_tool"
 )
 get_step_trace_tool = _LazyModuleProxy("xprof.cli.tools.get_step_trace_tool")
+get_time_breakdown_tool = _LazyModuleProxy(
+    "xprof.cli.tools.get_time_breakdown_tool"
+)
 get_top_hlo_ops_tool = _LazyModuleProxy(
     "xprof.cli.tools.get_top_hlo_ops_tool"
 )
@@ -221,7 +224,7 @@ def cli_main() -> dict[str, Any]:
     A dictionary of tool names to functions.
   """
   return {
-      # 47 Core Tools (Available in every build):
+      # 48 Core Tools (Available in every build):
       # keep-sorted start
       "aggregate_xplane_events": xplane_tools.aggregate_xplane_events,
       "analyze_async_overlap": analyze_async_overlap_tool.analyze_async_overlap,
@@ -274,6 +277,7 @@ def cli_main() -> dict[str, Any]:
       "get_profile_summary": xprof_data.get_profile_summary,
       "get_roofline_model": get_roofline_model_tool.get_roofline_model,
       "get_step_trace": get_step_trace_tool.get_step_trace,
+      "get_time_breakdown": get_time_breakdown_tool.get_time_breakdown,
       "get_top_hlo_ops": get_top_hlo_ops_tool.get_top_hlo_ops,
       "get_utilization_viewer": (
           get_utilization_viewer_tool.get_utilization_viewer

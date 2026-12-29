@@ -647,6 +647,7 @@ _CLI_SUBCOMMANDS = frozenset({
     "get_peak_allocations",
     "get_profile_summary",
     "get_roofline_model",
+    "get_time_breakdown",
     "get_top_hlo_ops",
     "get_utilization_viewer",
     "get_xspace_proto",

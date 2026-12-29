@@ -39,6 +39,7 @@ py_library(
         "//plugin/xprof/cli/tools:get_perf_counters_tool",
         "//plugin/xprof/cli/tools:get_roofline_model_tool",
         "//plugin/xprof/cli/tools:get_step_trace_tool",
+        "//plugin/xprof/cli/tools:get_time_breakdown_tool",
         "//plugin/xprof/cli/tools:get_top_hlo_ops_tool",
         "//plugin/xprof/cli/tools:get_utilization_viewer_tool",
         "//plugin/xprof/cli/tools:install_skills_tool",

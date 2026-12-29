@@ -58,6 +58,12 @@ py_library(
 )
 
 py_library(
+    name = "time_breakdown",
+    srcs = ["time_breakdown.py"],
+    # type_checking = True,
+)
+
+py_library(
     name = "async_overlap_sql",
     srcs = ["async_overlap_sql.py"],
     # type_checking = True,

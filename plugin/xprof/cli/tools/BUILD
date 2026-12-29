@@ -38,6 +38,20 @@ py_library(
 )
 
 py_library(
+    name = "get_time_breakdown_tool",
+    srcs = ["get_time_breakdown_tool.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:time_breakdown",
+        "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/internal/oss:hlo_tools",
+        "//plugin/xprof/cli/internal/oss:xplane_tools",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+    ],
+)
+
+py_library(
     name = "events_db_info_tool",
     srcs = ["events_db_info_tool.py"],
     # type_checking = True,

@@ -80,6 +80,7 @@ TOOL_TRAITS: types.MappingProxyType[str, ToolTraits] = types.MappingProxyType({
             "steptime_ms_standard_deviation",
         )
     ),
+    "get_time_breakdown": ToolTraits(combine="none"),
     "get_utilization_viewer": ToolTraits(single_trace=True, host_kind="index"),
     "get_xspace_proto": ToolTraits(single_trace=True),
     "list_xplane_events": ToolTraits(combine="listed"),

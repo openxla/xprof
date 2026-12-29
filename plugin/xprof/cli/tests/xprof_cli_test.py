@@ -164,6 +164,11 @@ class XProfCliTest(parameterized.TestCase):
     self.cli.upload_trace('/path/to/trace.xplane.pb')
     mock_upload.assert_called_with('/path/to/trace.xplane.pb')
 
+  def test_get_time_breakdown_is_registered(self):
+    cli_dict = xprof_cli.cli_main()
+    self.assertIn('get_time_breakdown', cli_dict)
+    self.assertTrue(callable(cli_dict['get_time_breakdown']))
+
   @mock.patch.object(fire, 'Fire')
   def test_main(self, mock_fire):
     xprof_cli.main([])

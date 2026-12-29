@@ -68,6 +68,20 @@ py_test(
 )
 
 py_test(
+    name = "get_time_breakdown_tool_test",
+    srcs = ["get_time_breakdown_tool_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:time_breakdown",
+        "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/tools:get_time_breakdown_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
     name = "async_overlap_sql_test",
     srcs = ["async_overlap_sql_test.py"],
     # type_checking = True,

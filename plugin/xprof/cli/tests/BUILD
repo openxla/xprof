@@ -374,6 +374,7 @@ py_test(
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 
@@ -394,9 +395,11 @@ py_test(
     srcs = ["oss_hlo_tools_test.py"],
     # type_checking = True,
     deps = [
+        "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:hlo_tools",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
         "@pypi//protobuf",
     ],
 )
@@ -621,7 +624,9 @@ py_test(
     # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
+        "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:hlo_tools",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:detect_layout_mismatch_copies_tool",
         "//plugin/xprof/cli/tools:detect_unfused_reshapes_tool",
         "//plugin/xprof/cli/tools:detect_unfused_updates_tool",

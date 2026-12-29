@@ -15,7 +15,9 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 
+from xprof.cli.internal import decorators
 from xprof.cli.internal.oss import hlo_tools as oss_hlo_tools
+from xprof.cli.internal.oss import xprof_client as oss_xprof_client
 from xprof.cli.tools import detect_layout_mismatch_copies_tool
 from xprof.cli.tools import detect_unfused_reshapes_tool
 from xprof.cli.tools import detect_unfused_updates_tool
@@ -92,8 +94,8 @@ class DetectToolsE2ETest(parameterized.TestCase):
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
-    # Copy each trace to its own writable run directory, since generating the
-    # HLO protos writes next to the trace.
+    # Copy each trace to its own run directory to isolate it from the other
+    # bundled demo traces.
     cls._tmp_dir = tempfile.mkdtemp()
     cls._sessions = {}
     for trace_name, rel_path in _TRACES.items():
@@ -233,6 +235,62 @@ class DetectToolsE2ETest(parameterized.TestCase):
     for op in result["inefficient_ops"]:
       self.assertIsInstance(op["instruction"], str)
       self.assertIsInstance(op["fusion_name"], str)
+
+  def test_readonly_run_dir_with_stale_sentinel_uses_cache(self):
+    """Checks HLO extraction and viewers on a read-only dir with a sentinel."""
+    rel_path = _TRACES["tpu-training"]
+    trace_name = os.path.basename(rel_path)
+    tmp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp_dir.cleanup)
+    root = pathlib.Path(tmp_dir.name)
+    run_dir = root / "readonly_run"
+    run_dir.mkdir()
+    shutil.copy(_demo_trace_path(rel_path), run_dir / trace_name)
+    (run_dir / "NO_MODULE.hlo_proto.pb").write_bytes(b"")
+    os.chmod(run_dir, 0o555)
+    self.addCleanup(os.chmod, run_dir, 0o755)
+    if os.access(run_dir, os.W_OK):
+      self.skipTest("Running with permissions that ignore read-only dirs.")
+
+    cache_dir = root / "cli_cache"
+    cache_dir.mkdir(mode=0o700)
+    with mock.patch.object(
+        decorators, "get_cache_dir", autospec=True, return_value=cache_dir
+    ):
+      files = oss_hlo_tools.get_hlo_proto_files(str(run_dir))
+      self.assertNotEmpty(files)
+      module_name = files[0].name.removesuffix(".hlo_proto.pb")
+      content = json.loads(
+          oss_hlo_tools.get_hlo_module_content(
+              str(run_dir), module_name=module_name, max_lines=20
+          )
+      )
+      client = oss_xprof_client.get_client()
+      _, memory_data = client.fetch(
+          tool_name="memory_viewer.json",
+          session_id=str(run_dir),
+          format="json",
+          module_name=module_name,
+      )
+      _, refreshed_graph = client.fetch(
+          tool_name="graph_viewer.json",
+          session_id=str(run_dir),
+          bypass_cache=True,
+          graph_viewer_options={
+              "type": "short_txt",
+              "module_name": module_name,
+          },
+      )
+
+    self.assertEqual(files[0].parent.parent, cache_dir / "hlo_protos")
+    self.assertEqual(content["status"], "SUCCESS")
+    self.assertIn("HloModule", content["content"])
+    self.assertNotEmpty(memory_data)
+    self.assertIn(b"HloModule", refreshed_graph)
+    self.assertCountEqual(
+        [path.name for path in run_dir.iterdir()],
+        [trace_name, "NO_MODULE.hlo_proto.pb"],
+    )
 
 
 if __name__ == "__main__":

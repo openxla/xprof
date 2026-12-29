@@ -1,5 +1,6 @@
 import {
   ChangeDetectionStrategy,
+  ChangeDetectorRef,
   Component,
   HostListener,
   inject,
@@ -7,7 +8,7 @@ import {
   ViewChild,
 } from '@angular/core';
 import {MatSidenav} from '@angular/material/sidenav';
-import {Params, Router} from '@angular/router';
+import {NavigationEnd, Params, Router} from '@angular/router';
 import {Store} from '@ngrx/store';
 import {
   ALL_HOSTS,
@@ -15,6 +16,7 @@ import {
   filterUiTools,
   getToolBadge,
   KERNEL_VIEWER_QUERY_PARAMS,
+  SESSION_STORAGE_SEARCH_PARAMS_KEY,
   stripToolSuffix,
   TOOL_CATEGORIES,
   ToolCategory,
@@ -22,6 +24,12 @@ import {
 import {Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
+import {
+  getGm3QueryParamOverride,
+  GM3_QUERY_PARAM,
+  GM3_ROOT_CLASS,
+  isGm3Enabled,
+} from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import {CommunicationService} from 'org_xprof/frontend/app/services/communication_service/communication_service';
 import {
   DATA_SERVICE_INTERFACE_TOKEN,
@@ -84,6 +92,9 @@ const ALL_HOSTS_SUPPORTED_TOOLS: ReadonlySet<string> = new Set([
   selector: 'main-page',
   templateUrl: './main_page.ng.html',
   styleUrls: ['./main_page.scss'],
+  host: {
+    '[class.xprof-gm3]': 'isGm3Enabled',
+  },
 })
 export class MainPage implements OnDestroy {
   /** Handles on-destroy Subject, used to unsubscribe. */
@@ -94,6 +105,7 @@ export class MainPage implements OnDestroy {
   private readonly store: Store<{}> = inject(Store);
   private readonly communicationService = inject(CommunicationService);
   private readonly router = inject(Router);
+  private readonly cdr = inject(ChangeDetectorRef);
 
   @ViewChild(MatSidenav) sidenav?: MatSidenav;
   loading = true;
@@ -108,6 +120,8 @@ export class MainPage implements OnDestroy {
   pluginVersion = '';
 
   isNewNavEnabled = false;
+  isGm3Enabled = false;
+  private gm3QueryOverride: 'true' | 'false' | undefined;
   currentRun = '';
   currentTag = '';
   runToolsMap: RunToolsMap = {};
@@ -163,10 +177,37 @@ export class MainPage implements OnDestroy {
     const searchParams = new URLSearchParams(window.location.search);
     const newNavParam = searchParams.get('new_nav');
     this.isNewNavEnabled = newNavParam === 'true' || newNavParam === '1';
+    const startupOverride = getGm3QueryParamOverride();
+    this.applyGm3State(startupOverride);
+
+    this.router.events.pipe(takeUntil(this.destroyed)).subscribe((event) => {
+      if (!(event instanceof NavigationEnd)) {
+        return;
+      }
+      const navOverride =
+        getGm3QueryParamOverride(
+          new URL(event.urlAfterRedirects, 'http://localhost').search,
+        ) ?? getGm3QueryParamOverride();
+      if (navOverride !== undefined) {
+        this.applyGm3State(navOverride);
+        this.syncGm3SessionParam(navOverride);
+        this.cdr.markForCheck();
+      }
+    });
 
     searchParams.delete('use_pb');
+    if (searchParams.has(GM3_QUERY_PARAM)) {
+      if (startupOverride !== undefined) {
+        searchParams.set(GM3_QUERY_PARAM, startupOverride);
+      } else {
+        searchParams.delete(GM3_QUERY_PARAM);
+      }
+    }
     if (searchParams.toString()) {
-      window.sessionStorage.setItem('searchParams', searchParams.toString());
+      window.sessionStorage.setItem(
+        SESSION_STORAGE_SEARCH_PARAMS_KEY,
+        searchParams.toString(),
+      );
       this.dataService.setSearchParams(searchParams);
     }
     this.store
@@ -370,6 +411,16 @@ export class MainPage implements OnDestroy {
     if (this.isNewNavEnabled) {
       queryParams['new_nav'] = 'true';
     }
+    // The loops above already copied a live `enable_gm3` value. Only fall back
+    // to the override captured at startup when the URL no longer carries one.
+    const gm3Param: unknown = queryParams[GM3_QUERY_PARAM];
+    if (
+      gm3Param !== 'true' &&
+      gm3Param !== 'false' &&
+      this.gm3QueryOverride !== undefined
+    ) {
+      queryParams[GM3_QUERY_PARAM] = this.gm3QueryOverride;
+    }
     return queryParams;
   }
 
@@ -505,7 +556,37 @@ export class MainPage implements OnDestroy {
     };
   }
 
+  private applyGm3State(override: 'true' | 'false' | undefined): void {
+    this.gm3QueryOverride = override;
+    this.isGm3Enabled =
+      override !== undefined ? override === 'true' : isGm3Enabled();
+    document.documentElement.classList.toggle(
+      GM3_ROOT_CLASS,
+      this.isGm3Enabled,
+    );
+  }
+
+  private syncGm3SessionParam(navOverride: 'true' | 'false'): void {
+    try {
+      const storedParams = new URLSearchParams(
+        window.sessionStorage.getItem(SESSION_STORAGE_SEARCH_PARAMS_KEY) || '',
+      );
+      if (storedParams.get(GM3_QUERY_PARAM) !== navOverride) {
+        storedParams.set(GM3_QUERY_PARAM, navOverride);
+        window.sessionStorage.setItem(
+          SESSION_STORAGE_SEARCH_PARAMS_KEY,
+          storedParams.toString(),
+        );
+      }
+    } catch {
+      // Ignore sessionStorage access failures (e.g. sandboxed iframe).
+    }
+  }
+
   ngOnDestroy() {
+    if (this.isGm3Enabled) {
+      document.documentElement.classList.remove(GM3_ROOT_CLASS);
+    }
     // Unsubscribes all pending subscriptions.
     this.destroyed.next();
     this.destroyed.complete();

@@ -27,6 +27,11 @@ import {
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
 import {
+  getGm3QueryParamOverride,
+  GM3_QUERY_PARAM,
+  readParentWindowSearch,
+} from 'org_xprof/frontend/app/common/utils/gm3_flag';
+import {
   getSessionIdFromParams,
   resolveHostFromParams,
 } from 'org_xprof/frontend/app/common/utils/utils';
@@ -57,22 +62,43 @@ function normalizeRouteParamValue(
   return key === 'hosts' ? value.join(',') : (value[value.length - 1] ?? '');
 }
 
+function buildGm3SearchFromRouteValue(value: unknown): string {
+  const params = new URLSearchParams();
+  if (typeof value === 'string') {
+    params.append(GM3_QUERY_PARAM, value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        params.append(GM3_QUERY_PARAM, item);
+      }
+    }
+  }
+  return params.toString();
+}
+
+function readOuterWindowSearch(): string {
+  try {
+    return typeof window !== 'undefined' && window.parent === window
+      ? (window.location?.search ?? '')
+      : readParentWindowSearch();
+  } catch {
+    return '';
+  }
+}
+
 /** Extracts query parameters from window.parent location search. */
 export function getParentLocationParams(): Map<string, string> {
   const parentParams = new Map<string, string>();
-  try {
-    if (window.parent?.location?.search) {
-      const urlParams = new URLSearchParams(window.parent.location.search);
-      for (const [key, value] of urlParams) {
-        parentParams.set(key, value);
-      }
-      const parentHosts = urlParams.getAll('hosts');
-      if (parentHosts.length > 0) {
-        parentParams.set('hosts', parentHosts.join(','));
-      }
+  const parentSearch = readOuterWindowSearch();
+  if (parentSearch) {
+    const urlParams = new URLSearchParams(parentSearch);
+    for (const [key, value] of urlParams) {
+      parentParams.set(key, value);
     }
-  } catch {
-    // In case window.parent access is blocked by cross-origin iframe security
+    const parentHosts = urlParams.getAll('hosts');
+    if (parentHosts.length > 0) {
+      parentParams.set('hosts', parentHosts.join(','));
+    }
   }
   return parentParams;
 }
@@ -418,6 +444,29 @@ export class SideNav implements OnInit, OnDestroy {
     return params;
   }
 
+  private resolveGm3Override(searchParams?: URLSearchParams): string {
+    const urlGm3Search = searchParams
+      ? buildGm3SearchFromRouteValue(searchParams.getAll(GM3_QUERY_PARAM))
+      : '';
+    const routeGm3Search = buildGm3SearchFromRouteValue(
+      this.router.routerState?.snapshot?.root?.queryParams?.[GM3_QUERY_PARAM],
+    );
+    return (
+      getGm3QueryParamOverride(urlGm3Search) ??
+      getGm3QueryParamOverride(routeGm3Search) ??
+      getGm3QueryParamOverride(readOuterWindowSearch()) ??
+      ''
+    );
+  }
+
+  private syncGm3NavigationParam(normalizedGm3: string): void {
+    if (normalizedGm3) {
+      this.navigationParams[GM3_QUERY_PARAM] = normalizedGm3;
+    } else {
+      delete this.navigationParams[GM3_QUERY_PARAM];
+    }
+  }
+
   navigateWithUrl(url?: string) {
     const standaloneRoute = this.getStandaloneNonSidenavRoute(url);
     if (standaloneRoute) {
@@ -457,6 +506,7 @@ export class SideNav implements OnInit, OnDestroy {
       );
       this.selectedTagInternal = standaloneRoute;
       this.hasNavigated = false;
+      this.syncGm3NavigationParam(this.resolveGm3Override(searchParams));
       this.syncStandaloneRunTools({fetchIfMissing: true});
       this.communicationService.onNavigateReady({
         run: this.selectedRunInternal,
@@ -507,6 +557,7 @@ export class SideNav implements OnInit, OnDestroy {
     const newNav =
       routeParams.get('new_nav') || parentParams.get('new_nav') || '';
     const normalizedNewNav = newNav === 'true' || newNav === '1' ? 'true' : '';
+    const normalizedGm3 = this.resolveGm3Override();
 
     const isHostsEqual = this.isMultiHostsEnabled
       ? this.selectedHostsInternal.join(',') === hostsParam
@@ -542,6 +593,7 @@ export class SideNav implements OnInit, OnDestroy {
           (kernelViewerParams.get(key) || ''),
       ) &&
       (this.navigationParams['new_nav'] || '') === normalizedNewNav &&
+      (this.navigationParams[GM3_QUERY_PARAM] || '') === normalizedGm3 &&
       (this.dataService.getBaseSessionId() ?? '') === baseSessionId &&
       isHostsEqual
     ) {
@@ -583,6 +635,8 @@ export class SideNav implements OnInit, OnDestroy {
     } else {
       delete this.navigationParams['new_nav'];
     }
+    // Keep an explicit Material 3 override in every URL this component builds.
+    this.syncGm3NavigationParam(normalizedGm3);
     this.selectedRunInternal = run;
     this.selectedTagInternal = tag;
     this.selectedModuleInternal = moduleName;

@@ -25,6 +25,7 @@ xprof_ng_module(
         "@org_xprof//frontend/app/common/constants",
         "@org_xprof//frontend/app/common/interfaces",
         "@org_xprof//frontend/app/common/utils",
+        "@org_xprof//frontend/app/common/utils:gm3_flag",
         "@org_xprof//frontend/app/components/capture_kernel",
         "@org_xprof//frontend/app/components/capture_profile",
         "@org_xprof//frontend/app/components/memory_viewer/buffer_details",

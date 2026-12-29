@@ -4,6 +4,7 @@ package(default_visibility = ["//frontend:internal"])
 
 ts_library(
     name = "testing",
+    testonly = True,
     srcs = [
         "testing.ts",
     ],

@@ -55,13 +55,32 @@ $theme: mat.m2-define-light-theme(
 @include mat.slider-theme($theme);
 @include mat.tooltip-theme($theme);
 
+// Use none instead of contain to eliminate rubber-band bounce as well as
+// scroll chaining. Tradeoff: this disables two-finger horizontal trackpad
+// swipe-to-navigate back/forward.
 html, body {
   height: 100%;
+  overscroll-behavior: none;
 }
 
 body {
   margin: 0;
   font-family: 'Roboto', sans-serif;
+}
+
+// Prevent elastic bounce and scroll chaining across Material drawers and
+// overlays; the two-class selector overrides Angular Material's dynamically
+// injected dialog stylesheet without !important.
+.mat-drawer-container,
+.mat-drawer,
+.mat-drawer-inner-container,
+.mat-drawer-content,
+.mat-mdc-select-panel,
+.mat-mdc-menu-panel,
+.mat-mdc-autocomplete-panel,
+.mat-mdc-dialog-surface,
+.mat-mdc-dialog-container .mat-mdc-dialog-content {
+  overscroll-behavior: none;
 }
 
 .goog-tooltip {

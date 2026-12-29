@@ -472,6 +472,7 @@ export class TraceViewerHelpDialog extends LitElement {
     .table-container {
       flex: 1;
       overflow-y: auto;
+      overscroll-behavior: none;
       min-height: 0;
       font-family: Roboto, 'Google Sans', sans-serif;
     }

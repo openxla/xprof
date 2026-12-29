@@ -19,6 +19,68 @@ export declare interface AdjacentNodesResponse {
   consumers?: AdjacentNodeInfo[];
 }
 
+/**
+ * Keeps references to recent lookups, not a second copy of each neighbor list.
+ * B's response for A -> B -> C proves one consumer of A and one operand of C.
+ * Neither observation is a complete lookup for that neighbor.
+ */
+export class HloNeighborPreviews {
+  private readonly recent = new Map<string, AdjacentNodesResponse>();
+  private module = '';
+
+  clear(): void {
+    this.recent.clear();
+  }
+
+  remember(module: string, name: string, nodes: AdjacentNodesResponse): void {
+    if (module !== this.module) {
+      this.clear();
+      this.module = module;
+    }
+    const center = stripLeadingPercent(name);
+    this.recent.delete(center);
+    // Match the timeline's limit of eight arrows per side.
+    if (this.recent.size === 8) {
+      const oldest = this.recent.keys().next();
+      if (!oldest.done) this.recent.delete(oldest.value);
+    }
+    this.recent.set(center, nodes);
+  }
+
+  /** Reverses only known edges in the current module on a full-cache miss. */
+  get(module: string, name: string): AdjacentNodesResponse | undefined {
+    if (module !== this.module || !this.recent.size) return undefined;
+    const target = stripLeadingPercent(name);
+    const operands: AdjacentNodeInfo[] = [];
+    const consumers: AdjacentNodeInfo[] = [];
+    const preview: AdjacentNodesResponse = {
+      operand_names: [],
+      consumer_names: [],
+      operands,
+      consumers,
+    };
+    for (const [center, nodes] of this.recent) {
+      const isOperand = nodes.consumer_names.includes(target);
+      const isConsumer = nodes.operand_names.includes(target);
+      if (!isOperand && !isConsumer) continue;
+      const neighbors = isOperand ? nodes.consumers : nodes.operands;
+      if (!preview.center_node && Array.isArray(neighbors)) {
+        preview.center_node = neighbors.find((node) => node?.name === target);
+      }
+      if (isOperand) {
+        preview.operand_names.push(center);
+        if (nodes.center_node) operands.push(nodes.center_node);
+      } else {
+        preview.consumer_names.push(center);
+        if (nodes.center_node) consumers.push(nodes.center_node);
+      }
+    }
+    return preview.operand_names.length || preview.consumer_names.length
+      ? preview
+      : undefined;
+  }
+}
+
 /** Validated and normalized `adj_nodes` metadata for the one-hop mini graph. */
 export interface ValidatedMiniGraphAdjacentNodes {
   centerNode: AdjacentNodeInfo;

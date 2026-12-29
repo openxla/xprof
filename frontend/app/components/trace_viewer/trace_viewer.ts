@@ -52,6 +52,7 @@ import {
   COLOR_PALETTE_ONBOARDING_STEP_ID,
   type EntrySelectedEventDetail,
   type EventsSelectedEventDetail,
+  METRICS_TABLE_COLUMNS,
   type SelectedEvent,
   type SelectedEventProperty,
   TraceViewerContainer,
@@ -1392,13 +1393,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       if (result.isCounter) {
         this.eventDetailColumns = ['counter', 'series', 'time', 'value'];
       } else {
-        this.eventDetailColumns = [
-          'name',
-          'occurrences',
-          'wallDuration',
-          'selfTime',
-          'avgWallDuration',
-        ];
+        this.eventDetailColumns = [...METRICS_TABLE_COLUMNS];
       }
     } catch (e) {
       console.error('Failed to parse events selected data:', e);

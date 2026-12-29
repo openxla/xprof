@@ -74,6 +74,7 @@ TOOL_TRAITS: types.MappingProxyType[str, ToolTraits] = types.MappingProxyType({
     "get_llo_analysis": ToolTraits(single_trace=True),
     "get_llo_debug_string": ToolTraits(single_trace=True),
     "get_memory_profile": ToolTraits(single_trace=True),
+    "get_op_categories": ToolTraits(combine="summed"),
     "get_overview": ToolTraits(
         step_time_fields=(
             "steptime_ms_average",

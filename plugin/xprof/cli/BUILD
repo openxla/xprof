@@ -34,6 +34,7 @@ py_library(
         "//plugin/xprof/cli/tools:get_llo_analysis_tool",
         "//plugin/xprof/cli/tools:get_llo_debug_string_tool",
         "//plugin/xprof/cli/tools:get_memory_profile_tool",
+        "//plugin/xprof/cli/tools:get_op_categories_tool",
         "//plugin/xprof/cli/tools:get_overview_tool",
         "//plugin/xprof/cli/tools:get_peak_allocations_tool",
         "//plugin/xprof/cli/tools:get_perf_counters_tool",

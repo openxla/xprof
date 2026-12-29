@@ -36,6 +36,7 @@
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "xprof/convert/hierarchical_trace_viewer/htv_role_names.h"
 #include "frontend/app/components/trace_viewer_v2/color/color_generator.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
 #include "frontend/app/components/trace_viewer_v2/color/counter_colors.h"
@@ -1109,11 +1110,69 @@ ImU32 TrackIconColor(const IconButtonState& state, bool active,
       kTrackMutedTextOpacity + (1.0f - kTrackMutedTextOpacity) * emphasis);
 }
 
-// Checks if a group is one of the virtual headers (Hidden or All).
+// Checks if a group is one of the virtual headers (Hidden, Pinned, All, or a
+// role section).
 bool IsVirtualHeader(const Group* group) {
   return group->nesting_level == kHeaderNestingLevel &&
          (group->name == kHiddenHeaderName || group->name == kAllHeaderName ||
-          group->name == kPinnedHeaderName);
+          group->name == kPinnedHeaderName || !group->role.empty());
+}
+
+// Returns the accent color of the section header of a workload role, or
+// `neutral` for roles without one.
+ImU32 RoleAccentColor(absl::string_view role, ImU32 neutral) {
+  if (role == xprof::htv::kHtvRoleTrainer ||
+      role == xprof::htv::kHtvRoleTrainerAndSampler) {
+    return kBlue60;
+  }
+  if (role == xprof::htv::kHtvRoleSampler) return kHtvSamplerRoleColor;
+  if (role == xprof::htv::kHtvRoleCoordinator) return kHtvCoordinatorRoleColor;
+  if (role == xprof::htv::kHtvRolePathwaysClient) {
+    return kHtvPathwaysClientRoleColor;
+  }
+  return neutral;
+}
+
+// Draws the tinted row fill and left accent bar of a role section header.
+void DrawRoleHeaderBackground(ImDrawList* draw_list, absl::string_view role,
+                              const ImVec2& row_min, const ImVec2& row_max,
+                              ImU32 foreground_color) {
+  const ImU32 accent = RoleAccentColor(
+      role, WithOpacity(foreground_color, kTrackMutedTextOpacity));
+  draw_list->AddRectFilled(row_min, row_max,
+                           WithOpacity(accent, kRoleHeaderTintOpacity));
+  draw_list->AddRectFilled(
+      row_min, ImVec2(row_min.x + kRoleHeaderAccentWidth, row_max.y), accent);
+}
+
+// Draws the unstyled role header title and its "<N> process(es)" subtitle.
+void DrawRoleHeaderLabel(ImDrawList* draw_list, absl::string_view name,
+                         int process_count, Pixel label_x, Pixel center_y,
+                         Pixel max_x, ImU32 foreground_color,
+                         ImU32 muted_color) {
+  ImFont* const name_font = traceviewer::fonts::title_small_strong;
+  const ImVec2 name_pos(
+      label_x, std::round(center_y - FontLineHeight(name_font) * 0.5f));
+  ImGui::PushFont(name_font);
+  const char* const name_end = name.data() + name.size();
+  const ImVec2 name_size = ImGui::CalcTextSize(name.data(), name_end);
+  ImGui::PushStyleColor(ImGuiCol_Text, foreground_color);
+  ImGui::RenderTextEllipsis(draw_list, name_pos,
+                            ImVec2(max_x, name_pos.y + name_size.y), max_x,
+                            name.data(), name_end, &name_size);
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+
+  // Format into a stack buffer to avoid per-frame heap allocations.
+  char subtitle_buf[48];
+  absl::SNPrintF(subtitle_buf, sizeof(subtitle_buf), "· %d %s", process_count,
+                 process_count == 1 ? "process" : "processes");
+  ImFont* const count_font = traceviewer::fonts::label_small;
+  DrawTextWithEllipsis(
+      count_font, subtitle_buf, muted_color,
+      ImVec2(name_pos.x + name_size.x + kTrackLabelGap,
+             std::round(center_y - FontLineHeight(count_font) * 0.5f)),
+      max_x);
 }
 
 // Returns true if the event at `index` (with already-fetched `name`) matches
@@ -2177,6 +2236,9 @@ Pixel Timeline::GetGroupTop(const Group* group) const {
   if (group == &header_hidden_) return header_hidden_offset_;
   if (group == &header_all_) return header_all_offset_;
   if (group == &header_pinned_) return header_pinned_offset_;
+  if (const int role_index = RoleHeaderIndex(group); role_index >= 0) {
+    return role_header_offsets_[role_index];
+  }
 
   const int group_index = GetGroupIndex(group);
   return group_index >= 0 ? group_offsets_[group_index] : 0.0f;
@@ -2192,6 +2254,9 @@ Pixel Timeline::GetGroupBottom(const Group* group) const {
   }
   if (group == &header_pinned_) {
     return header_pinned_offset_ + HeaderRowHeight(group);
+  }
+  if (const int role_index = RoleHeaderIndex(group); role_index >= 0) {
+    return role_header_offsets_[role_index] + kRoleHeaderHeight;
   }
 
   const int group_index = GetGroupIndex(group);
@@ -2220,6 +2285,9 @@ void Timeline::BuildFlattenedGroups(const FlameChartTimelineData& data) {
   header_pinned_index_ = 0;
   header_all_index_ = 0;
   group_is_pinned_.assign(group_count, false);
+  role_headers_.clear();
+  role_header_offsets_.clear();
+  role_header_states_.clear();
 
   if (data.groups.empty()) return;
 
@@ -2272,10 +2340,70 @@ void Timeline::BuildFlattenedGroups(const FlameChartTimelineData& data) {
 
   // 5. All Processes / "All" Header
   header_all_index_ = flattened_groups_.size();
+  if (absl::c_any_of(all_groups,
+                     [](const Group* group) { return !group->role.empty(); })) {
+    // With roles, one header per role (each followed by its processes)
+    // replaces "All".
+    AppendRoleSections(all_groups);
+    return;
+  }
   flattened_groups_.push_back(&header_all_);
   // 6. All processes and their children
   flattened_groups_.insert(flattened_groups_.end(), all_groups.begin(),
                            all_groups.end());
+}
+
+void Timeline::AppendRoleSections(absl::Span<const Group* const> all_groups) {
+  // Buckets each process and its child tracks by role, keeping the display
+  // order within a role.
+  std::vector<std::vector<const Group*>> sections;
+  absl::flat_hash_map<absl::string_view, size_t> section_by_role;
+  size_t section = 0;
+  for (const Group* group : all_groups) {
+    const bool is_process = group->nesting_level == kProcessNestingLevel;
+    if (is_process || sections.empty()) {
+      const absl::string_view role =
+          group->role.empty() ? xprof::htv::kHtvRoleOther
+                              : absl::string_view(group->role);
+      const auto [it, inserted] =
+          section_by_role.try_emplace(role, sections.size());
+      if (inserted) {
+        sections.emplace_back();
+        role_headers_.push_back({.name = std::string(role),
+                                 .nesting_level = kHeaderNestingLevel,
+                                 .role = std::string(role)});
+      }
+      section = it->second;
+    }
+    sections[section].push_back(group);
+  }
+
+  role_header_offsets_.assign(role_headers_.size(), 0.0f);
+  role_header_states_.assign(role_headers_.size(), HeaderAggregateState{});
+  for (size_t i = 0; i < role_headers_.size(); ++i) {
+    flattened_groups_.push_back(&role_headers_[i]);
+    flattened_groups_.insert(flattened_groups_.end(), sections[i].begin(),
+                             sections[i].end());
+  }
+}
+
+int Timeline::RoleHeaderIndex(const Group* group) const {
+  for (size_t i = 0; i < role_headers_.size(); ++i) {
+    if (group == &role_headers_[i]) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void Timeline::ApplyHtvAutoPins(const FlameChartTimelineData& data) {
+  for (const Group& group : data.groups) {
+    if (group.nesting_level != kProcessNestingLevel || !group.htv_pinned ||
+        user_unpinned_track_names_.contains(group.name)) {
+      continue;
+    }
+    if (pinned_track_names_.insert(group.name).second) {
+      header_pinned_expanded_ = true;
+    }
+  }
 }
 
 void Timeline::CategorizeGroupsForTrackManagement(
@@ -2353,10 +2481,25 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
   bool deferred_process = false;
   header_section_states_.fill(HeaderAggregateState{});
   std::optional<HeaderSection> current_section;
+  // The index of the current role section, or -1 outside role sections.
+  int current_role = -1;
 
   for (const Group* group_ptr : flattened_groups_) {
     if (group_ptr->nesting_level == kHeaderNestingLevel) {
       deferred_process = false;
+      if (const int role_index = RoleHeaderIndex(group_ptr); role_index >= 0) {
+        current_section.reset();
+        current_role = role_index;
+        role_header_offsets_[role_index] = current_offset;
+        // The Pinned section ends at the first role header.
+        if (role_index == 0) header_all_offset_ = current_offset;
+        const auto it = role_section_expanded_.find(group_ptr->role);
+        section_collapsed = it != role_section_expanded_.end() && !it->second;
+        current_offset += kRoleHeaderHeight;
+        hidden_nesting_level = std::numeric_limits<int>::max();
+        continue;
+      }
+      current_role = -1;
       if (group_ptr->name == kAllHeaderName) {
         current_section = HeaderSection::kAll;
         header_all_offset_ = current_offset;
@@ -2393,13 +2536,16 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
         GetNextGroupStartLevel(data, group_index);
     const bool expandable =
         IsGroupExpandable(group_index, data, next_group_start_level);
-    if (group.nesting_level == kProcessNestingLevel && current_section) {
+    if (group.nesting_level == kProcessNestingLevel &&
+        (current_section.has_value() || current_role >= 0)) {
       // Defer the whole subtree, not just the process label.
       deferred_process = pending_track_moves_ &&
                          pending_track_moves_->processes.contains(group.name);
       if (!deferred_process) {
         HeaderAggregateState& state =
-            header_section_states_[static_cast<size_t>(*current_section)];
+            current_role >= 0
+                ? role_header_states_[current_role]
+                : header_section_states_[static_cast<size_t>(*current_section)];
         ++state.process_count;
         if (expandable) {
           state.any_expandable = true;
@@ -2588,8 +2734,10 @@ void Timeline::ApplyLayout(const FlameChartTimelineData& data,
                            const std::vector<bool>& group_visible,
                            const Pixel (&from_header_offsets)[3]) {
   // Only expand / collapse toggles animate, and only if the layout's shape is
-  // unchanged (a data update in between changes it and snaps instead).
+  // unchanged (a data update in between changes it and snaps instead). Role
+  // section headers do not animate, so layouts with them snap too.
   const bool animate = animate_next_layout_ && animations_enabled_ &&
+                       role_headers_.empty() &&
                        group_offsets_.size() == group_offsets.size() &&
                        group_heights_.size() == group_heights.size() &&
                        visible_level_offsets_.size() == level_offsets.size() &&
@@ -3749,6 +3897,9 @@ void Timeline::UpdateTimelineData(
   NormalizeGroupHierarchyMetadata(data);
   StabilizeCounterTracks(data);
   ApplyMonotonicGroupHeights(data);
+  if (track_management_enabled_) {
+    ApplyHtvAutoPins(data);
+  }
 
   // Pre-calculate the level positions to avoid partial state and per-frame
   // layout recalculations before saving the newly arrived timeline_data.
@@ -4656,6 +4807,8 @@ void Timeline::ResetForNewDataset() {
   // Data and layout caches.
   hidden_track_names_.clear();
   pinned_track_names_.clear();
+  user_unpinned_track_names_.clear();
+  role_section_expanded_.clear();
   header_hidden_expanded_ = false;
   header_all_expanded_ = true;
   header_pinned_expanded_ = true;
@@ -4753,6 +4906,7 @@ void Timeline::Draw() {
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
   event_clicked_this_frame_ = false;
+  deferred_prompt_hovered_this_frame_ = false;
   overlay_pill_hovered_this_frame_ = false;
   if (ImGui::IsMouseClicked(0)) {
     close_button_pressed_ = false;
@@ -5210,6 +5364,12 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
     expanded = &header_pinned_expanded_;
     section = HeaderSection::kPinned;
   }
+  const int role_index = RoleHeaderIndex(group_ptr);
+  if (role_index >= 0) {
+    header_id = kRoleHeaderIdBase + role_index;
+    expanded = &role_section_expanded_.try_emplace(group_ptr->role, true)
+                    .first->second;
+  }
   ImGui::PushID(header_id);
 
   const ImVec2 row_min(tracks_start_screen_pos.x,
@@ -5221,7 +5381,8 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
   ImDrawList* const draw_list = ImGui::GetWindowDrawList();
 
   const HeaderAggregateState& state =
-      header_section_states_[static_cast<size_t>(section)];
+      role_index >= 0 ? role_header_states_[role_index]
+                      : header_section_states_[static_cast<size_t>(section)];
   const int process_count = state.process_count;
 
   // The header row is a single hit target that toggles the section. It stops
@@ -5262,6 +5423,10 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
   if (hovered) {
     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
   }
+  if (role_index >= 0) {
+    DrawRoleHeaderBackground(draw_list, group_ptr->role, row_min, row_max,
+                             foreground_color);
+  }
   if (hover_emphasis > 0.0f) {
     DrawRowPill(
         draw_list, row_min, row_max,
@@ -5282,21 +5447,27 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
              center_y),
       ChevronOpenness(header_id, *expanded), hover_emphasis, foreground_color);
 
-  ImFont* const name_font = traceviewer::fonts::label_medium_strong;
-  const ImVec2 name_pos(
-      row_min.x + kTrackLabelPaddingLeft + kTrackChevronSlotWidth +
-          kTrackLabelGap * 0.5f,
-      std::round(center_y - FontLineHeight(name_font) * 0.5f));
-  const Pixel name_width = DrawSpacedUppercaseText(
-      draw_list, name_font, group_ptr->name, name_pos, muted_color);
-
-  // AlphaNum formats into an inline buffer, avoiding a per-frame allocation.
-  const absl::AlphaNum count_text(process_count);
-  DrawCountChip(draw_list, count_text.Piece(),
-                name_pos.x + name_width + kTrackLabelGap +
-                    CountChipWidth(count_text.Piece()),
-                center_y, WithOpacity(foreground_color, kTrackCountChipOpacity),
-                muted_color);
+  const Pixel label_x = row_min.x + kTrackLabelPaddingLeft +
+                        kTrackChevronSlotWidth + kTrackLabelGap * 0.5f;
+  if (role_index >= 0) {
+    DrawRoleHeaderLabel(draw_list, group_ptr->name, process_count, label_x,
+                        center_y, row_max.x - kSplitterOffset - trailing_width,
+                        foreground_color, muted_color);
+  } else {
+    ImFont* const name_font = traceviewer::fonts::label_medium_strong;
+    const ImVec2 name_pos(
+        label_x, std::round(center_y - FontLineHeight(name_font) * 0.5f));
+    const Pixel name_width = DrawSpacedUppercaseText(
+        draw_list, name_font, group_ptr->name, name_pos, muted_color);
+    // AlphaNum formats into an inline buffer, avoiding a per-frame allocation.
+    const absl::AlphaNum count_text(process_count);
+    DrawCountChip(draw_list, count_text.Piece(),
+                  name_pos.x + name_width + kTrackLabelGap +
+                      CountChipWidth(count_text.Piece()),
+                  center_y,
+                  WithOpacity(foreground_color, kTrackCountChipOpacity),
+                  muted_color);
+  }
 
   bool layout_changed = toggled;
   if (state.any_expandable) {
@@ -5358,9 +5529,12 @@ void Timeline::HandleCollapseExpandAllClick(const Group* header_group,
     }
   }
   SaveExpandedStates(section_processes);
-  // Keep the collapsed process list visible in All, but fold Pinned and Hidden.
+  // Keep the collapsed process list visible in All and role sections, but fold
+  // Pinned and Hidden.
+  const bool keep_section_open_on_collapse =
+      header_id == kAllHeaderId || RoleHeaderIndex(header_group) >= 0;
   if (section_expanded != target_expanded &&
-      (target_expanded || header_id != kAllHeaderId)) {
+      (target_expanded || !keep_section_open_on_collapse)) {
     BeginExpandToggleMotion(header_id, section_expanded);
     section_expanded = target_expanded;
   }
@@ -5766,6 +5940,15 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   const ImU32 name_color =
       is_process ? foreground_color
                  : WithOpacity(foreground_color, kTrackSecondaryTextOpacity);
+  // Threads that the backend pins carry a "Pinned" badge after their name.
+  if (group.htv_pinned && !is_process &&
+      text_right - CountChipWidth(kPinnedBadge) >= text_left) {
+    text_right =
+        DrawCountChip(draw_list, kPinnedBadge, text_right, first_line_center_y,
+                      WithOpacity(foreground_color, kTrackCountChipOpacity),
+                      name_color) -
+        kTrackLabelGap;
+  }
   const Pixel name_height = FontLineHeight(name_font);
   const Pixel subtitle_height =
       has_subtitle ? FontLineHeight(traceviewer::fonts::label_small) : 0.0f;
@@ -5822,6 +6005,11 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   } else {
     DrawGroup(group_index, px_per_time_unit_val, scroll_y, window_height);
   }
+  if (group.events_deferred) {
+    DrawDeferredTrackPrompt(group_index,
+                            ImVec2(splitter_x + kSplitterWidth, row_top),
+                            ImVec2(row_right, row_bottom), canvas_row_hovered);
+  }
 
   if (HandleProcessTrackHeaderClick(group_index, group, tracks_start_screen_pos,
                                     content_region_avail_width)) {
@@ -5863,22 +6051,74 @@ bool Timeline::HandleProcessTrackHeaderClick(
   }
 
   // Check for mouse click release.
-  if (ImGui::IsMouseReleased(0)) {
-    const bool is_click = IsReleaseAClick();
-    if (is_click) {
-      BeginExpandToggleMotion(group_index, group.expanded);
-      group.expanded = !group.expanded;
-      SaveExpandedStates({group_index});
-      if (cleared_multi_selection_on_press_) {
-        cleared_multi_selection_on_press_ = false;
-        CalculateAndEmitMetrics();
-      }
-      event_clicked_this_frame_ = true;
-      return true;
-    }
+  if (ConsumeTrackClick()) {
+    BeginExpandToggleMotion(group_index, group.expanded);
+    group.expanded = !group.expanded;
+    SaveExpandedStates({group_index});
+    return true;
   }
 
   return false;
+}
+
+bool Timeline::ConsumeTrackClick() {
+  if (!ImGui::IsMouseReleased(ImGuiMouseButton_Left) || !IsReleaseAClick()) {
+    return false;
+  }
+  if (cleared_multi_selection_on_press_) {
+    cleared_multi_selection_on_press_ = false;
+    CalculateAndEmitMetrics();
+  }
+  event_clicked_this_frame_ = true;
+  return true;
+}
+
+void Timeline::DrawDeferredTrackPrompt(int group_index, const ImVec2& min,
+                                       const ImVec2& max, bool hovered) {
+  // NOMUTANTS(LCR): Defensive early-out to skip drawing into an empty rect.
+  if (max.x <= min.x || max.y <= min.y) return;
+  const ImU32 foreground_color =
+      palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
+  ImFont* const font = traceviewer::fonts::label_small;
+  DrawTextWithEllipsis(
+      font, kDeferredTrackPrompt,
+      WithOpacity(foreground_color, hovered ? kTrackSecondaryTextOpacity
+                                            : kTrackMutedTextOpacity),
+      ImVec2(min.x + kTrackLabelPaddingLeft,
+             std::round(min.y + (std::min(max.y - min.y, kEventHeight) -
+                                 FontLineHeight(font)) *
+                                    0.5f)),
+      max.x);
+  // Like process header clicks, this ignores the canvas drag state that the
+  // press starts, so it checks the pointer position directly.
+  if (is_dragging_track() || is_resizing_label_column_ ||
+      !ImGui::IsMouseHoveringRect(min, max)) {
+    return;
+  }
+  deferred_prompt_hovered_this_frame_ = true;
+  ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+  // Loading the track must not clear the current event selection.
+  if (!ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeySuper &&
+      ConsumeTrackClick()) {
+    RequestHtvTrackLoad(group_index);
+  }
+}
+
+void Timeline::RequestHtvTrackLoad(int group_index) {
+  if (group_index < 0 ||
+      static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
+    return;
+  }
+  const Group& group = timeline_data_.groups[group_index];
+  if (!group.events_deferred || !event_callback_) return;
+  const TimeRange& visible = visible_range();
+  EventData event_data;
+  event_data.try_emplace(kHtvLoadTrackPid, group.pid);
+  event_data.try_emplace(kHtvLoadTrackTid, group.tid);
+  event_data.try_emplace(kHtvLoadTrackPinned, group.htv_pinned);
+  event_data.try_emplace(kFetchDataStart, MicrosToMillis(visible.start()));
+  event_data.try_emplace(kFetchDataEnd, MicrosToMillis(visible.end()));
+  event_callback_(kHtvLoadTrack, event_data);
 }
 
 EventRect Timeline::CalculateEventRect(
@@ -6490,13 +6730,24 @@ void Timeline::ExpandGroupAndAncestors(int group_index) {
   if (track_management_enabled_) {
     bool* header_expanded = &header_all_expanded_;
     if (process_group_index != -1) {
-      const std::string& process_name =
-          timeline_data_.groups[process_group_index].name;
-      if (hidden_track_names_.contains(process_name)) {
+      const Group& process = timeline_data_.groups[process_group_index];
+      if (hidden_track_names_.contains(process.name)) {
         header_expanded = &header_hidden_expanded_;
-      } else if (pinned_track_names_.contains(process_name)) {
+      } else if (pinned_track_names_.contains(process.name)) {
         header_expanded = &header_pinned_expanded_;
+      } else if (!role_headers_.empty()) {
+        const absl::string_view role = process.role.empty()
+                                           ? xprof::htv::kHtvRoleOther
+                                           : absl::string_view(process.role);
+        header_expanded =
+            &role_section_expanded_.try_emplace(std::string(role), true)
+                 .first->second;
       }
+    } else if (!role_headers_.empty()) {
+      header_expanded =
+          &role_section_expanded_
+               .try_emplace(std::string(xprof::htv::kHtvRoleOther), true)
+               .first->second;
     }
     if (!*header_expanded) {
       *header_expanded = true;
@@ -9602,11 +9853,13 @@ bool Timeline::DrawPinButton(int group_index, Pixel height, bool is_pinned,
   if (state.clicked) {
     if (is_pinned) {
       pinned_track_names_.erase(group.name);
+      user_unpinned_track_names_.insert(group.name);
     } else {
       // An empty section has no header row to toggle, so "Pinned" starts
       // expanded when it gets its first process.
       if (pinned_processes_count_ == 0) header_pinned_expanded_ = true;
       pinned_track_names_.insert(group.name);
+      user_unpinned_track_names_.erase(group.name);
     }
     toggled = true;
   }
@@ -10034,6 +10287,8 @@ bool Timeline::HandleMouse(std::optional<Pixel>& pending_press_origin_x) {
 
   if (time_range_resizing_state_.has_value()) {
     ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+  } else if (deferred_prompt_hovered_this_frame_ && !ImGui::IsMouseDown(0)) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
   } else if (is_mouse_over_timeline) {
     switch (mouse_mode_) {
       case MouseMode::kSelect:
@@ -12182,6 +12437,9 @@ void Timeline::ResetTrackOrder() {
 void Timeline::SetTrackManagementEnabled(bool enabled) {
   if (track_management_enabled_ == enabled) return;
   track_management_enabled_ = enabled;
+  if (track_management_enabled_) {
+    ApplyHtvAutoPins(timeline_data_);
+  }
   ApplyTrackOrderChange(/*animate=*/false);
 }
 

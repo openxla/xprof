@@ -1542,6 +1542,12 @@ class Timeline {
   void SetTrackManagementEnabled(bool enabled);
   bool track_management_enabled() const { return track_management_enabled_; }
 
+  // Asks the host to load the deferred events of the hierarchical trace viewer
+  // track `groups[group_index]` by emitting `kHtvLoadTrack` with its process
+  // and thread IDs, whether it is pinned, and the visible range. Does nothing
+  // if the track has no deferred events.
+  void RequestHtvTrackLoad(int group_index);
+
   // Enables reordering tracks by dragging the drag handle (three stacked lines)
   // shown at the right of a hovered track label. A track can be moved among its
   // siblings, together with its child tracks; the trace data itself is not
@@ -2017,6 +2023,16 @@ class Timeline {
   Pixel get_header_all_offset_for_test() const { return header_all_offset_; }
   size_t header_pinned_index_for_test() const { return header_pinned_index_; }
   size_t header_all_index_for_test() const { return header_all_index_; }
+  const std::vector<Group>& role_headers_for_test() const {
+    return role_headers_;
+  }
+  int role_header_process_count_for_test(size_t index) const {
+    return role_header_states_[index].process_count;
+  }
+  void set_role_section_expanded_for_test(absl::string_view role,
+                                          bool expanded) {
+    role_section_expanded_[role] = expanded;
+  }
 
   struct GpuFlameBatch {
     uint32_t first_instance = 0;
@@ -2687,6 +2703,24 @@ class Timeline {
                                     bool target_expanded,
                                     bool& section_expanded);
 
+  // Returns the index of `group` in `role_headers_`, or -1 if it is not a role
+  // section header.
+  int RoleHeaderIndex(const Group* group) const;
+
+  // Appends the processes in `all_groups` (with their child tracks) to
+  // `flattened_groups_` under one role section header per role, in the order
+  // the roles first appear. Processes without a role go to an "Other" section.
+  void AppendRoleSections(absl::Span<const Group* const> all_groups);
+
+  // Pins the processes that the backend asks to pin, unless the user unpinned
+  // them.
+  void ApplyHtvAutoPins(const FlameChartTimelineData& data);
+
+  // Draws the "Not loaded" prompt of a track with deferred events over its
+  // canvas row [`min`, `max`), and requests the events when it is clicked.
+  void DrawDeferredTrackPrompt(int group_index, const ImVec2& min,
+                               const ImVec2& max, bool hovered);
+
   // Copies a track's name to the clipboard and shows the copy notification.
   void CopyTrackName(int group_index);
 
@@ -2809,6 +2843,10 @@ class Timeline {
   bool HandleProcessTrackHeaderClick(int group_index, Group& group,
                                      const ImVec2& tracks_start_screen_pos,
                                      Pixel content_region_avail_width);
+
+  // Consumes a left-button click release on a track row, flushing any cleared
+  // multi-selection metrics and marking `event_clicked_this_frame_`.
+  bool ConsumeTrackClick();
 
   // Saves the current expansion states of the groups at `group_indices`, which
   // the user just expanded or collapsed, and reports them to
@@ -3281,6 +3319,22 @@ class Timeline {
   std::array<HeaderAggregateState, kNumHeaderSections> header_section_states_;
   size_t header_pinned_index_ = 0;
   size_t header_all_index_ = 0;
+  // Role section headers that replace `header_all_` when any process has a
+  // hierarchical trace viewer role. Rebuilt in `BuildFlattenedGroups()`, which
+  // never resizes it after `flattened_groups_` points into it.
+  std::vector<Group> role_headers_;
+  // Per role section: header offset and aggregate state.
+  std::vector<Pixel> role_header_offsets_;
+  std::vector<HeaderAggregateState> role_header_states_;
+  // Expansion states of role sections by role, kept across in-session reloads
+  // and cleared on `ResetForNewDataset()`. Sections start expanded.
+  absl::flat_hash_map<std::string, bool> role_section_expanded_;
+  // Processes that the user unpinned, which are not pinned automatically
+  // (cleared on `ResetForNewDataset()`).
+  absl::flat_hash_set<std::string> user_unpinned_track_names_;
+  // True while the pointer hovers a deferred HTV track prompt in the current
+  // frame so `HandleMouse` preserves the hand cursor.
+  bool deferred_prompt_hovered_this_frame_ = false;
 
   struct CounterTrackMetadata {
     double min_value = std::numeric_limits<double>::max();

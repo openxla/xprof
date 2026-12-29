@@ -10,6 +10,15 @@ package(
 )
 
 cc_library(
+    name = "htv_role_names",
+    hdrs = ["htv_role_names.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "htv_track_classifier",
     srcs = ["htv_track_classifier.cc"],
     hdrs = ["htv_track_classifier.h"],
@@ -27,6 +36,7 @@ cc_library(
     srcs = ["htv_rl_structure.cc"],
     hdrs = ["htv_rl_structure.h"],
     deps = [
+        ":htv_role_names",
         ":htv_t0_builder",
         ":htv_track_classifier",
         "@com_google_absl//absl/algorithm:container",

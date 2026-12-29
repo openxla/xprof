@@ -26,6 +26,7 @@
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/hierarchical_trace_viewer/htv_role_names.h"
 #include "xprof/convert/hierarchical_trace_viewer/htv_t0_builder.h"
 #include "xprof/convert/hierarchical_trace_viewer/htv_track_classifier.h"
 
@@ -432,19 +433,19 @@ XPlane BuildMacroStagesPlane(
 absl::string_view HtvRlRoleDisplayName(HtvRlRole role) {
   switch (role) {
     case HtvRlRole::kTrainer:
-      return "Trainer";
+      return kHtvRoleTrainer;
     case HtvRlRole::kSampler:
-      return "Sampler";
+      return kHtvRoleSampler;
     case HtvRlRole::kTrainerAndSampler:
-      return "Trainer + Sampler";
+      return kHtvRoleTrainerAndSampler;
     case HtvRlRole::kCoordinator:
-      return "Coordinator";
+      return kHtvRoleCoordinator;
     case HtvRlRole::kPathwaysClient:
-      return "Pathways Client";
+      return kHtvRolePathwaysClient;
     case HtvRlRole::kTpuWorker:
-      return "TPU Worker";
+      return kHtvRoleTpuWorker;
     case HtvRlRole::kOther:
-      return "Other";
+      return kHtvRoleOther;
   }
   return "";
 }

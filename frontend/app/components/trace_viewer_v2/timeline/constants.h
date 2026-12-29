@@ -85,6 +85,10 @@ inline constexpr Pixel kInstantEventHoverChevronHeight = 20.0f;
 inline constexpr Pixel kMinTextWidth = 5.0f;
 inline constexpr Pixel kMinUtilizationNormalization = 1.0f;
 inline constexpr Pixel kProcessTrackGap = 7.0f;
+// Role section headers are a bit taller than the other section headers, with a
+// tinted row and a colored accent bar on their left.
+inline constexpr Pixel kRoleHeaderAccentWidth = 4.0f;
+inline constexpr Pixel kRoleHeaderHeight = 36.0f;
 inline constexpr Pixel kSplitterOffset = 4.0f;
 inline constexpr Pixel kSplitterWidth = 8.0f;
 inline constexpr Pixel kThreadTrackGap = 4.0f;
@@ -96,6 +100,7 @@ inline constexpr double kEpsilon = 0.001;
 // Maximum fraction of the tracks viewport height that a sticky Pinned section
 // may occupy before falling back to normal vertical scrolling.
 inline constexpr float kMaxStickyPinnedViewportRatio = 0.5f;
+inline constexpr float kRoleHeaderTintOpacity = 0.12f;
 // go/keep-sorted end
 
 // Highlighting Constants
@@ -325,6 +330,8 @@ inline constexpr int kThreadNestingLevel = 2;
 inline constexpr int kAllHeaderId = 100000;
 inline constexpr int kHiddenHeaderId = 200000;
 inline constexpr int kPinnedHeaderId = 300000;
+// Role section headers use consecutive IDs starting here.
+inline constexpr int kRoleHeaderIdBase = 400000;
 // go/keep-sorted end
 
 // Time Range Selection Constants
@@ -459,6 +466,7 @@ inline constexpr char kCannotGoForwardNotification[] =
     "Cannot go forward: no later view.";
 inline constexpr char kCannotHideLastProcessNotification[] =
     "Cannot hide the last visible process.";
+inline constexpr char kDeferredTrackPrompt[] = "Not loaded · click to load";
 inline constexpr char kDragToReorderTooltip[] = "Drag to reorder";
 inline constexpr char kDragToResizeTooltip[] = "Drag to resize";
 inline constexpr char kHiddenHeaderName[] = "Hidden";
@@ -468,6 +476,7 @@ inline constexpr char kMovingTrackNotificationPrefix[] = "Moving track ";
 inline constexpr char kNoSiblingToReorderTooltip[] =
     "No sibling track to reorder";
 inline constexpr char kPinTrackTooltip[] = "Pin track";
+inline constexpr char kPinnedBadge[] = "Pinned";
 inline constexpr char kPinnedHeaderName[] = "Pinned";
 inline constexpr char kPinnedProcessNotificationPrefix[] = "Pinned process: ";
 inline constexpr char kProcessHeaderLabel[] = "Process";

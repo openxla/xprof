@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -32,6 +33,7 @@
 #include "imgui_internal.h"
 #include "nlohmann/json.hpp"  // from @com_github_nlohmann_json
 #include "tsl/profiler/lib/context_types.h"
+#include "xprof/convert/hierarchical_trace_viewer/htv_role_names.h"
 #include "frontend/app/components/trace_viewer_v2/animation.h"
 #include "frontend/app/components/trace_viewer_v2/color/color_generator.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
@@ -53,6 +55,7 @@ namespace {
 
 using ::testing::_;
 using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::DoubleEq;
 using ::testing::DoubleNear;
 using ::testing::Each;
@@ -15265,6 +15268,8 @@ class TimelineBoxSelectionTest : public TimelineClickOrDragTest {
             if (switch_to_pan_on_selection_) {
               timeline_.set_mouse_mode(MouseMode::kPan);
             }
+          } else if (type == kHtvLoadTrack) {
+            htv_load_requests_.push_back(data);
           }
         });
   }
@@ -15303,6 +15308,7 @@ class TimelineBoxSelectionTest : public TimelineClickOrDragTest {
 
   int single_selections_ = 0;
   std::vector<EventData> box_selections_;
+  std::vector<EventData> htv_load_requests_;
   bool switch_to_pan_on_selection_ = false;
 };
 
@@ -15340,6 +15346,25 @@ TEST_F(TimelineBoxSelectionTest, ProcessHeaderClickClearsMetricsOnce) {
   Click(ImVec2(TimeToX(60.0), row_y));
 
   EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
+TEST_F(TimelineBoxSelectionTest, DeferredTrackClickClearsMetricsOnce) {
+  FlameChartTimelineData data;
+  Group deferred = MakeThreadGroup("main", /*parent_index=*/-1,
+                                   /*start_level=*/0, /*level_count=*/1,
+                                   /*expanded=*/true, /*pid=*/1, /*tid=*/7);
+  deferred.is_empty = true;
+  deferred.events_deferred = true;
+  data.groups.push_back(std::move(deferred));
+  data.level_offsets = {0, 0};
+  timeline_.SetTimelineData(std::move(data));
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  SetSelectedEventIndices(timeline_, {0});
+
+  Click(ImVec2(TimeToX(60.0), row_y));
+
+  EXPECT_EQ(htv_load_requests_.size(), 1u);
   EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
 }
 
@@ -22584,6 +22609,388 @@ TEST_F(RealTimelineImGuiFixture, StickyOffsetDisabledWhenTrackManagementOff) {
   StepImGuiFrames(timeline_, 2);
   EXPECT_EQ(timeline_.get_sticky_offset_for_test(), 0.0f);
   EXPECT_FALSE(timeline_.is_group_pinned_for_test(1));
+}
+
+// Four processes with one thread each: "Process 0" asks to be pinned,
+// "Process 1" and "Process 2" are Trainers, and "Process 3" is a Sampler.
+// Group indices: process i is 2 * i, and its thread is 2 * i + 1.
+FlameChartTimelineData MakeHtvRoleTimelineData() {
+  FlameChartTimelineData data =
+      MakeMultiProcessTimelineData(4, /*with_threads=*/true);
+  data.groups[0].htv_pinned = true;
+  data.groups[2].role = "Trainer";
+  data.groups[4].role = "Trainer";
+  data.groups[6].role = "Sampler";
+  data.groups[3].htv_pinned = true;
+  return data;
+}
+
+TEST_F(RealTimelineImGuiFixture, HtvRoleHeadersReplaceAllSection) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 600.0f);
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(MakeHtvRoleTimelineData());
+
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process 0"));
+  EXPECT_TRUE(timeline_.is_group_pinned_for_test(0));
+  const std::vector<Group>& headers = timeline_.role_headers_for_test();
+  ASSERT_EQ(headers.size(), 2u);
+  EXPECT_EQ(headers[0].name, "Trainer");
+  EXPECT_EQ(timeline_.role_header_process_count_for_test(0), 2);
+  EXPECT_EQ(headers[1].name, "Sampler");
+  EXPECT_EQ(timeline_.role_header_process_count_for_test(1), 1);
+  // Hidden, Pinned, Process 0 and its thread, then the role sections.
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  EXPECT_THAT(
+      timeline_.flattened_groups_,
+      ElementsAre(&timeline_.header_hidden_for_test(),
+                  &timeline_.header_pinned_for_test(), &groups[0], &groups[1],
+                  &headers[0], &groups[2], &groups[3], &groups[4], &groups[5],
+                  &headers[1], &groups[6], &groups[7]));
+  EXPECT_EQ(timeline_.header_all_index_for_test(), 4u);
+  EXPECT_EQ(timeline_.get_header_all_offset_for_test(),
+            timeline_.GetGroupTop(&headers[0]));
+  EXPECT_GT(timeline_.GetGroupTop(&groups[2]),
+            timeline_.GetGroupTop(&headers[0]));
+  EXPECT_GE(timeline_.GetGroupTop(&headers[1]),
+            timeline_.GetGroupBottom(&groups[5]));
+  // Role headers are taller than the Pinned header.
+  EXPECT_EQ(timeline_.GetGroupBottom(&headers[0]) -
+                timeline_.GetGroupTop(&headers[0]),
+            kRoleHeaderHeight);
+  EXPECT_EQ(timeline_.GetGroupBottom(&timeline_.header_pinned_for_test()) -
+                timeline_.GetGroupTop(&timeline_.header_pinned_for_test()),
+            kVirtualHeaderHeight);
+  StepImGuiFrames(timeline_, 2);
+
+  // Collapsing the Trainer section hides only its tracks.
+  timeline_.set_role_section_expanded_for_test("Trainer", false);
+  timeline_.UpdateLevelPositions(timeline_.timeline_data());
+  for (const int index : {2, 3, 4, 5}) {
+    EXPECT_FALSE(timeline_.group_visible()[index]) << index;
+  }
+  for (const int index : {0, 1, 6, 7}) {
+    EXPECT_TRUE(timeline_.group_visible()[index]) << index;
+  }
+  StepImGuiFrames(timeline_, 2);
+
+  // Reloading within the same session keeps collapsed role sections collapsed.
+  timeline_.SetTimelineData(MakeHtvRoleTimelineData());
+  for (const int index : {2, 3, 4, 5}) {
+    EXPECT_FALSE(timeline_.group_visible()[index]) << index;
+  }
+  for (const int index : {0, 1, 6, 7}) {
+    EXPECT_TRUE(timeline_.group_visible()[index]) << index;
+  }
+
+  // Switching to a new dataset clears collapsed role section state.
+  timeline_.ResetForNewDataset();
+  timeline_.SetTimelineData(MakeHtvRoleTimelineData());
+  for (const int index : {0, 1, 2, 3, 4, 5, 6, 7}) {
+    EXPECT_TRUE(timeline_.group_visible()[index]) << index;
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture, HtvProcessesWithoutRoleGoToOtherSection) {
+  timeline_.set_track_management_enabled(true);
+  FlameChartTimelineData data = MakeHtvRoleTimelineData();
+  data.groups[0].htv_pinned = false;
+  timeline_.SetTimelineData(std::move(data));
+
+  const std::vector<Group>& headers = timeline_.role_headers_for_test();
+  ASSERT_EQ(headers.size(), 3u);
+  EXPECT_EQ(headers[0].name, xprof::htv::kHtvRoleOther);
+  EXPECT_EQ(headers[1].name, xprof::htv::kHtvRoleTrainer);
+  EXPECT_EQ(headers[2].name, xprof::htv::kHtvRoleSampler);
+  EXPECT_TRUE(timeline_.pinned_track_names_.empty());
+}
+
+TEST_F(RealTimelineImGuiFixture, HtvLeadingNonProcessGroupGetsOtherSection) {
+  timeline_.set_track_management_enabled(true);
+  FlameChartTimelineData data;
+  data.groups.push_back(MakeThreadGroup(
+      "orphan_thread", /*parent_index=*/-1, /*start_level=*/0,
+      /*level_count=*/1, /*expanded=*/true, /*pid=*/0, /*tid=*/1));
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "Trainer Process",
+                         .start_level = 1,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true,
+                         .role = std::string(xprof::htv::kHtvRoleTrainer)});
+  data.level_offsets = {0, 0, 0};
+  timeline_.SetTimelineData(std::move(data));
+
+  const std::vector<Group>& headers = timeline_.role_headers_for_test();
+  ASSERT_EQ(headers.size(), 2u);
+  EXPECT_EQ(headers[0].name, xprof::htv::kHtvRoleOther);
+  EXPECT_EQ(timeline_.role_header_process_count_for_test(0), 0);
+  EXPECT_EQ(headers[1].name, xprof::htv::kHtvRoleTrainer);
+  EXPECT_EQ(timeline_.role_header_process_count_for_test(1), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture, HtvRoleHeadersDrawDistinctAccentColors) {
+  auto collect_drawn_colors = [&]() {
+    StepImGuiFrames(timeline_, 1);
+    ImGui::NewFrame();
+    timeline_.Draw();
+    absl::flat_hash_set<ImU32> drawn_colors;
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    if (ctx != nullptr) {
+      for (ImGuiWindow* window : ctx->Windows) {
+        if (window == nullptr || window->DrawList == nullptr) continue;
+        for (const ImDrawVert& vtx : window->DrawList->VtxBuffer) {
+          drawn_colors.insert(vtx.col);
+        }
+      }
+    }
+    ImGui::EndFrame();
+    return drawn_colors;
+  };
+
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 1200.0f);
+  timeline_.set_track_management_enabled(true);
+  FlameChartTimelineData data =
+      MakeMultiProcessTimelineData(5, /*with_threads=*/false);
+  data.groups[0].role = std::string(xprof::htv::kHtvRoleTrainer);
+  data.groups[1].role = std::string(xprof::htv::kHtvRoleSampler);
+  data.groups[2].role = std::string(xprof::htv::kHtvRoleCoordinator);
+  data.groups[3].role = std::string(xprof::htv::kHtvRolePathwaysClient);
+  // Leave data.groups[4].role empty so it falls back to "Other" (neutral).
+  timeline_.SetTimelineData(std::move(data));
+
+  const ImU32 foreground = ColorPalette::Default()
+                               .GetColor(ColorPalette::Key::kForeground)
+                               .value_or(kBlackColor);
+  const ImU32 expected_neutral_tint = WithOpacityForTest(
+      WithOpacityForTest(foreground, kTrackMutedTextOpacity),
+      kRoleHeaderTintOpacity);
+
+  absl::flat_hash_set<ImU32> drawn_colors = collect_drawn_colors();
+  EXPECT_THAT(drawn_colors, Contains(kBlue60));
+  EXPECT_THAT(drawn_colors, Contains(kHtvSamplerRoleColor));
+  EXPECT_THAT(drawn_colors, Contains(kHtvCoordinatorRoleColor));
+  EXPECT_THAT(drawn_colors, Contains(kHtvPathwaysClientRoleColor));
+  EXPECT_THAT(drawn_colors, Contains(expected_neutral_tint));
+
+  // Combined "Trainer + Sampler" explicitly matches kBlue60, while an unknown
+  // role sharing the "Trainer" prefix falls back to neutral.
+  FlameChartTimelineData combined =
+      MakeMultiProcessTimelineData(1, /*with_threads=*/false);
+  combined.groups[0].role = std::string(xprof::htv::kHtvRoleTrainerAndSampler);
+  timeline_.SetTimelineData(std::move(combined));
+  EXPECT_THAT(collect_drawn_colors(), Contains(kBlue60));
+
+  FlameChartTimelineData custom_prefix =
+      MakeMultiProcessTimelineData(1, /*with_threads=*/false);
+  custom_prefix.groups[0].role = "Trainer Custom";
+  timeline_.SetTimelineData(std::move(custom_prefix));
+  const absl::flat_hash_set<ImU32> custom_colors = collect_drawn_colors();
+  EXPECT_THAT(custom_colors, Not(Contains(kBlue60)));
+  EXPECT_THAT(custom_colors, Contains(expected_neutral_tint));
+}
+
+TEST_F(RealTimelineImGuiFixture, HtvRevealEventExpandsCollapsedRoleSection) {
+  timeline_.set_track_management_enabled(true);
+  FlameChartTimelineData data = MakeHtvRoleTimelineData();
+  const uint16_t trainer_thread_level =
+      static_cast<uint16_t>(data.groups[3].start_level);
+  data.entry_levels = {trainer_thread_level};
+  data.entry_start_times = {10.0};
+  data.entry_total_times = {50.0};
+  data.entry_names = {"train_step"};
+  data.entry_event_ids = {42};
+  timeline_.SetTimelineData(std::move(data));
+
+  timeline_.set_role_section_expanded_for_test("Trainer", false);
+  timeline_.set_role_section_expanded_for_test("Sampler", false);
+  timeline_.UpdateLevelPositions(timeline_.timeline_data());
+  ASSERT_FALSE(timeline_.group_visible()[2]);
+  ASSERT_FALSE(timeline_.group_visible()[3]);
+  ASSERT_FALSE(timeline_.group_visible()[6]);
+
+  timeline_.ExpandRelatedTracks(/*event_index=*/0);
+
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  EXPECT_TRUE(timeline_.group_visible()[3]);
+  EXPECT_FALSE(timeline_.group_visible()[6]);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       HtvCollapseAllOnRoleHeaderKeepsProcessesVisible) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 600.0f);
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(MakeHtvRoleTimelineData());
+  SimulateFrame();
+
+  const Group& trainer_header = timeline_.role_headers_for_test()[0];
+  ASSERT_EQ(trainer_header.name, "Trainer");
+  const float button_x =
+      std::round(HideButtonCenterX(timeline_.GetLabelWidth()));
+  const float header_center_y =
+      kRulerHeight +
+      (timeline_.GetGroupTop(&trainer_header) +
+       timeline_.GetGroupBottom(&trainer_header)) *
+          0.5f;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(button_x, header_center_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  // Trainer processes collapse, while the Trainer section itself stays open so
+  // its process rows remain visible.
+  EXPECT_FALSE(timeline_.timeline_data().groups[2].expanded);
+  EXPECT_FALSE(timeline_.timeline_data().groups[4].expanded);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  EXPECT_TRUE(timeline_.group_visible()[4]);
+  EXPECT_FALSE(timeline_.group_visible()[3]);
+  EXPECT_FALSE(timeline_.group_visible()[5]);
+  // Sampler processes are unaffected.
+  EXPECT_TRUE(timeline_.timeline_data().groups[6].expanded);
+}
+
+TEST_F(RealTimelineImGuiFixture, HtvLayoutRebuildDoesNotReapplyAutoPins) {
+  timeline_.set_track_management_enabled(false);
+  FlameChartTimelineData data = MakeHtvRoleTimelineData();
+  timeline_.SetTimelineData(std::move(data));
+  EXPECT_TRUE(timeline_.pinned_track_names_.empty());
+
+  // Enabling track management post-load applies backend auto-pins once.
+  timeline_.SetTrackManagementEnabled(true);
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process 0"));
+
+  // A plain layout rebuild must not re-pin a process that was removed from
+  // `pinned_track_names_`.
+  timeline_.pinned_track_names_.erase("Process 0");
+  timeline_.UpdateLevelPositions(timeline_.timeline_data());
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process 0"));
+}
+
+TEST_F(RealTimelineImGuiFixture, HtvNoRolesKeepsAllSection) {
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(
+      MakeMultiProcessTimelineData(2, /*with_threads=*/true));
+
+  EXPECT_TRUE(timeline_.role_headers_for_test().empty());
+  EXPECT_TRUE(timeline_.pinned_track_names_.empty());
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  ASSERT_EQ(timeline_.flattened_groups_.size(), 7u);
+  EXPECT_EQ(timeline_.flattened_groups_[2]->name, kAllHeaderName);
+  EXPECT_EQ(timeline_.flattened_groups_[3], &groups[0]);
+  EXPECT_EQ(timeline_.header_all_index_for_test(), 2u);
+}
+
+TEST_F(RealTimelineImGuiFixture, ClickDeferredTrackRequestsHtvLoad) {
+  // "Process 0" with one thread holding an event, then an empty deferred
+  // thread on the next level.
+  FlameChartTimelineData data =
+      MakeMultiProcessTimelineData(1, /*with_threads=*/true);
+  Group deferred =
+      MakeThreadGroup("main", /*parent_index=*/0, /*start_level=*/1,
+                      /*level_count=*/1, /*expanded=*/true, /*pid=*/1,
+                      /*tid=*/7);
+  deferred.is_empty = true;
+  deferred.events_deferred = true;
+  deferred.htv_pinned = true;
+  data.groups[0].child_indices = {1, 2};
+  data.groups.push_back(std::move(deferred));
+  data.level_offsets.push_back(1);
+  timeline_.SetTimelineData(std::move(data));
+  std::vector<EventData> requests;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& event_data) {
+        if (type == kHtvLoadTrack) requests.push_back(event_data);
+      });
+
+  // Rows that have their events request nothing.
+  timeline_.RequestHtvTrackLoad(1);
+  EXPECT_TRUE(requests.empty());
+
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  // Hovering and clicking outside the deferred row must not show the hand
+  // cursor or request a load.
+  io.MousePos = ImVec2(
+      timeline_.GetLabelWidth() + 100.0f,
+      kRulerHeight +
+          timeline_.GetGroupTop(&timeline_.timeline_data().groups[1]) + 5.0f);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_TRUE(requests.empty());
+
+  io.MousePos = ImVec2(
+      timeline_.GetLabelWidth() + 100.0f,
+      kRulerHeight +
+          timeline_.GetGroupTop(&timeline_.timeline_data().groups[2]) + 5.0f);
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_EQ(requests.size(), 1u);
+  const EventData& request = requests[0];
+  EXPECT_EQ(std::any_cast<ProcessId>(request.at(std::string(kHtvLoadTrackPid))),
+            1u);
+  EXPECT_EQ(std::any_cast<ThreadId>(request.at(std::string(kHtvLoadTrackTid))),
+            7u);
+  EXPECT_TRUE(
+      std::any_cast<bool>(request.at(std::string(kHtvLoadTrackPinned))));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<Milliseconds>(request.at(std::string(kFetchDataStart))),
+      MicrosToMillis(timeline_.visible_range().start()));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<Milliseconds>(request.at(std::string(kFetchDataEnd))),
+      MicrosToMillis(timeline_.visible_range().end()));
+}
+
+TEST_F(MockTimelineImGuiFixture, HtvAutoPinSkipsProcessesTheUserUnpinned) {
+  timeline_.set_track_management_enabled(true);
+  FlameChartTimelineData data;
+  data.groups = {{.name = "group",
+                  .nesting_level = kProcessNestingLevel,
+                  .htv_pinned = true},
+                 {.name = "group2", .nesting_level = kProcessNestingLevel}};
+  timeline_.SetTimelineData(data);
+  EXPECT_THAT(timeline_.GetPinnedTrackNames(), UnorderedElementsAre("group"));
+
+  // Unpin "group" with its pin button.
+  ImGui::NewFrame();
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+  ImGui::SetNextWindowSize(ImVec2(1000.0f, 1000.0f));
+  ImGui::Begin("TestWindow");
+  ImGui::SetCursorScreenPos(ImVec2(100.0f, 100.0f));
+  timeline_.CallDrawPinButton(0, 20.0f, /*is_pinned=*/true);
+  ImGui::End();
+  ImGui::EndFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(105.0f, 105.0f);
+  io.AddMouseButtonEvent(0, true);
+  ImGui::NewFrame();
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+  ImGui::SetNextWindowSize(ImVec2(1000.0f, 1000.0f));
+  ImGui::Begin("TestWindow");
+  ImGui::SetCursorScreenPos(ImVec2(100.0f, 100.0f));
+  EXPECT_TRUE(timeline_.CallDrawPinButton(0, 20.0f, /*is_pinned=*/true));
+  ImGui::End();
+  ImGui::EndFrame();
+  EXPECT_THAT(timeline_.GetPinnedTrackNames(), IsEmpty());
+
+  // A refetch within the same dataset does not pin it again.
+  timeline_.SetTimelineData(data);
+  EXPECT_THAT(timeline_.GetPinnedTrackNames(), IsEmpty());
+
+  // Loading a new dataset clears user-unpin state so auto-pin applies again.
+  timeline_.ResetForNewDataset();
+  timeline_.SetTimelineData(data);
+  EXPECT_THAT(timeline_.GetPinnedTrackNames(), UnorderedElementsAre("group"));
 }
 
 TEST_F(RealTimelineImGuiFixture, StickyPinnedViewportHalfHeightLimit) {

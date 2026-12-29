@@ -56,6 +56,14 @@ inline constexpr absl::string_view kCancelFetchData = "cancel_fetch_data";
 inline constexpr absl::string_view kFetchDataStart = "start_time_ms";
 inline constexpr absl::string_view kFetchDataEnd = "end_time_ms";
 
+// Constants for the event that asks the host to load the deferred events of a
+// hierarchical trace viewer track. The event also carries the visible range in
+// `kFetchDataStart` and `kFetchDataEnd`.
+inline constexpr absl::string_view kHtvLoadTrack = "htv_load_track";
+inline constexpr absl::string_view kHtvLoadTrackPid = "pid";
+inline constexpr absl::string_view kHtvLoadTrackTid = "tid";
+inline constexpr absl::string_view kHtvLoadTrackPinned = "pinned";
+
 // Constants for search events event.
 inline constexpr absl::string_view kSearchEvents = "search_events";
 inline constexpr absl::string_view kSearchEventsQuery = "events_query";

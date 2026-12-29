@@ -182,6 +182,7 @@ wasm_cc_library(
         "@org_xprof//frontend/app/components/trace_viewer_v2/helper:counter_formatter",
         "@org_xprof//frontend/app/components/trace_viewer_v2/helper:time_formatter",
         "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+        "@org_xprof//xprof/convert/hierarchical_trace_viewer:htv_role_names",
         "@tsl//tsl/profiler/lib:context_types_hdrs",
     ] + select({
         "@org_xprof//frontend/app/components/trace_viewer_v2:is_emscripten": [
@@ -226,6 +227,7 @@ cc_test(
         "@com_github_nlohmann_json//:json",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
@@ -238,6 +240,7 @@ cc_test(
         "@org_xprof//frontend/app/components/trace_viewer_v2/fonts",
         "@org_xprof//frontend/app/components/trace_viewer_v2/helper:time_formatter",
         "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+        "@org_xprof//xprof/convert/hierarchical_trace_viewer:htv_role_names",
         "@tsl//tsl/profiler/lib:context_types_hdrs",
     ],
 )

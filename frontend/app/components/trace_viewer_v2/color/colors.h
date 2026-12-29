@@ -42,6 +42,12 @@ inline constexpr ImU32 kGreen80 = 0xFF88DA80;
 inline constexpr ImU32 kHloConsumerArrowColor = 0xFF0F48D9;
 // Teal for the arrows from the operands of the selected HLO op: #0B7285
 inline constexpr ImU32 kHloProducerArrowColor = 0xFF85720B;
+// Purple for Coordinator role section header accent: #A142F4
+inline constexpr ImU32 kHtvCoordinatorRoleColor = 0xFFF442A1;
+// Teal for Pathways Client role section header accent: #12A4AF
+inline constexpr ImU32 kHtvPathwaysClientRoleColor = 0xFFAFA412;
+// Green for Sampler role section header accent: #34A853
+inline constexpr ImU32 kHtvSamplerRoleColor = 0xFF53A834;
 // Orange 80: #FFB683
 inline constexpr ImU32 kOrange80 = 0xFF83B6FF;
 // Pink 70: #FF7DD2

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import types
@@ -17,6 +18,7 @@ from absl.testing import parameterized
 from xprof import server
 from xprof.cli import xprof_cli
 from xprof.cli.internal import trace_selection
+from xprof.cli.tools import get_collective_stats_tool
 from xprof.cli.tools import get_hlo_stats_tool
 from xprof.cli.tools import get_kernel_stats_tool
 from xprof.cli.tools import get_kpi_metrics_tool
@@ -168,6 +170,11 @@ class XProfCliTest(parameterized.TestCase):
     cli_dict = xprof_cli.cli_main()
     self.assertIn('get_time_breakdown', cli_dict)
     self.assertTrue(callable(cli_dict['get_time_breakdown']))
+
+  def test_get_collective_stats_is_registered(self):
+    cli_dict = xprof_cli.cli_main()
+    self.assertIn('get_collective_stats', cli_dict)
+    self.assertTrue(callable(cli_dict['get_collective_stats']))
 
   @mock.patch.object(fire, 'Fire')
   def test_main(self, mock_fire):
@@ -1011,6 +1018,14 @@ class XProfCliTest(parameterized.TestCase):
     self.assertEqual(res['source'], '20260824063312')
     self.assertEqual(res['limit'], 5)
 
+  def test_wrap_with_logdir_keeps_filter_a_string(self):
+    def dummy_tool(source: str, filter: str | None = None):  # pylint: disable=redefined-builtin
+      return {'source': source, 'filter': filter}
+
+    wrapped = xprof_cli._wrap_with_logdir(dummy_tool)
+    res = json.loads(wrapped('/tmp/trace', filter=12))
+    self.assertEqual(res['filter'], '12')
+
   def test_wrap_with_logdir_serializes_dataclass_and_dict_to_json(self):
     wrapped_dc = xprof_cli._wrap_with_logdir(_sample_dataclass_tool)
     self.assertEqual(
@@ -1612,6 +1627,26 @@ class CheckXprofVersionTest(parameterized.TestCase):
       xprof_cli._check_xprof_version()  # pylint: disable=protected-access
 
     mock_stderr.write.assert_not_called()
+
+
+class ToolHelpTest(absltest.TestCase):
+
+  def test_get_collective_stats_help_shows_every_arg(self):
+    # Fire builds --help from the Google-style Args section. It splits a
+    # continuation line that holds ':' into a new arg.
+    help_text = ' '.join(
+        fire.helptext.HelpText(
+            get_collective_stats_tool.get_collective_stats
+        ).split()
+    )
+
+    self.assertEqual(
+        set(re.findall(r'--(\w+)', help_text)),
+        {'bypass_cache', 'limit', 'filter'},
+    )
+    self.assertIn('SESSION_ID', help_text)
+    self.assertIn('& subset of the shared filter grammar', help_text)
+    self.assertIn('|, !, and parentheses', help_text)
 
 
 if __name__ == '__main__':

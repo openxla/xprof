@@ -626,6 +626,7 @@ _CLI_SUBCOMMANDS = frozenset({
     "events_db_info",
     "events_db_top_ops",
     "export_json",
+    "get_collective_stats",
     "get_device_information",
     "get_device_time_attribution",
     "get_graph_viewer",

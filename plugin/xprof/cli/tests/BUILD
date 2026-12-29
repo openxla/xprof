@@ -52,6 +52,24 @@ py_test(
 )
 
 py_test(
+    name = "get_collective_stats_tool_test",
+    srcs = ["get_collective_stats_tool_test.py"],
+    # type_checking = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//plugin/xprof/cli/internal:collective_skew",
+        "//plugin/xprof/cli/internal:collective_skew_hlo",
+        "//plugin/xprof/cli/internal:collective_skew_xspace",
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/internal/oss:hlo_tools",
+        "//plugin/xprof/cli/tools:get_collective_stats_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
     name = "async_overlap_test",
     srcs = ["async_overlap_test.py"],
     # type_checking = False,
@@ -329,6 +347,7 @@ py_test(
         "//plugin/xprof:server",
         "//plugin/xprof/cli:xprof_cli_lib",
         "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/tools:get_collective_stats_tool",
         "//plugin/xprof/cli/tools:get_hlo_stats_tool",
         "//plugin/xprof/cli/tools:get_kernel_stats_tool",
         "//plugin/xprof/cli/tools:get_kpi_metrics_tool",

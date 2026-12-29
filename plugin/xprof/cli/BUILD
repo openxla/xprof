@@ -28,6 +28,7 @@ py_library(
         "//plugin/xprof/cli/tools:detect_unnecessary_convert_reduce_tool",
         "//plugin/xprof/cli/tools:events_db_info_tool",
         "//plugin/xprof/cli/tools:events_db_top_ops_tool",
+        "//plugin/xprof/cli/tools:get_collective_stats_tool",
         "//plugin/xprof/cli/tools:get_hlo_stats_tool",
         "//plugin/xprof/cli/tools:get_kernel_stats_tool",
         "//plugin/xprof/cli/tools:get_kpi_metrics_tool",

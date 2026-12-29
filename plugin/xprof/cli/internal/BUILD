@@ -71,6 +71,34 @@ py_library(
 )
 
 py_library(
+    name = "collective_skew",
+    srcs = ["collective_skew.py"],
+    # type_checking = True,
+    deps = [
+        ":collective_skew_hlo",
+        ":time_breakdown",
+    ],
+)
+
+py_library(
+    name = "collective_skew_hlo",
+    srcs = ["collective_skew_hlo.py"],
+    # type_checking = True,
+)
+
+py_library(
+    name = "collective_skew_xspace",
+    srcs = ["collective_skew_xspace.py"],
+    # type_checking = True,
+    deps = [
+        ":collective_skew",
+        ":time_breakdown",
+        ":trace_selection",
+        "//plugin/xprof:profile_data",  # buildcleaner: keep
+    ],
+)
+
+py_library(
     name = "events_db_queries",
     srcs = ["events_db_queries.py"],
     # type_checking = True,

@@ -21,7 +21,7 @@ This skill consolidates various tools related to XProf operations and analysis.
 ## CLI
 
 The primary tool for interacting with XProf data is the XProf CLI bundled with
-the `xprof` package. These skills require `xprof >= 2.24.0`. Install or
+the `xprof` package. The base CLI requires `xprof >= 2.24.0`. Install or
 upgrade it from PyPI:
 
 ```bash
@@ -34,9 +34,18 @@ Then run:
 xprof <subcommand> [flags]
 ```
 
-Run `xprof -h` to list the subcommands available in the installed version. If
-a subcommand documented here is missing, the installed `xprof` is older than
-2.24.0; upgrade it.
+Run `xprof -h` to list the subcommands available in the installed version.
+Core subcommands require `xprof >= 2.24.0`. The newer triage and drilldown
+subcommands (`check_trace_quality`, `get_time_breakdown`, `get_idle_gaps`,
+`get_collective_stats`, `get_op_categories`) and flags (`get_hlo_stats
+--group_by=shape`, `get_roofline_model --group_by=semantic_category`,
+`--include_impact`, and `diff_sessions --align=ordered`) are not in stable
+`xprof` 2.24.4 or earlier. They need a newer release (or `xprof-nightly`
+until a stable release ships them). If a documented subcommand or flag is
+missing from `xprof -h` (or `xprof <subcommand> --help`), skip it with a
+note and continue with the available tools, or upgrade to a release that
+includes it (for `xprof-nightly`, uninstall `xprof` and
+`tensorboard-plugin-profile` first, then run `pip install xprof-nightly`).
 
 All `xprof` subcommands emit **JSON** to stdout. There is no output-format flag;
 pipe the output to `jq` or redirect it to a file if you need another
@@ -178,6 +187,38 @@ first host on generic/GPU input-pipeline tables.
 -   When running commands that get sent to the background as tasks, **DO NOT**
     attempt to guess the log file path or use `grep` manually to poll for
     completion.
+-   **Trace quality**: Run `check_trace_quality` before naming root causes.
+    Below 0.40 `metadata_coverage` (`flag`), stop and ask for a re-capture. See
+    the [trace quality gate](references/analysis.md#trace-quality-gate).
+-   **Exclusive time parts**: Run `get_time_breakdown` and check that its five
+    parts sum to `window_ms` so overlapped collectives are not counted twice.
+    See [time breakdown](references/analysis.md#exclusive-time-breakdown).
+-   **Idle gaps and collectives**: Call `get_idle_gaps` (host vs device-internal
+    idle) and `get_collective_stats` (rank wait vs transfer) with default limits
+    first. On `get_collective_stats`, prefer a single-quoted
+    `--filter='name:<op>'` for a missing row. Never pass a single quote in a
+    shell `--filter` value (replace each with `?` and check `instruction_name`,
+    or skip the shell). Use `--per_core_limit=0` on `get_idle_gaps` and
+    `--limit=0` on `get_collective_stats` only as a last resort, because full
+    output can truncate. See the
+    [idle gap](references/analysis.md#idle-gap-playbook) and
+    [collective](references/analysis.md#collective-playbook) playbooks for
+    default caps, truncation fields, and `--per_core_limit=<N>`.
+-   **Categories, shapes, and impact**: Use `get_op_categories` and
+    `get_hlo_stats --group_by=shape` for
+    [op drilldown](references/analysis.md#semantic-op-categories-and-shape-groups).
+    Rank `roofline_impact` by `impact_ms_mid` and drop items below 0.5% of the
+    same-basis total. See
+    [impact ranking](references/analysis.md#roofline-impact-ranking).
+-   **Observability limits**: For signals outside XProf (e.g. per-kernel VMEM
+    bank conflicts, cache hit rates), say "not visible in this profile" and do
+    not guess. See the
+    [observability contract](references/analysis.md#observability-contract).
+-   **Roofline above peak**: Do not clamp roofline efficiency above 100% or
+    treat it as a win. This excludes static LLO `util_pct`. Follow
+    [Efficiency Above 100% of
+    Peak](references/get_roofline_model.md#efficiency-above-100-of-peak) for
+    warning and anomaly bands and the causes to check.
 
 ## Workflows
 
@@ -185,7 +226,7 @@ first host on generic/GPU input-pipeline tables.
 
 When asked to find or analyze performance bottlenecks for an XProf session,
 follow the structured **7-Phase Performance Analysis Protocol** detailed in
-[references/analysis.md](references/analysis.md) (Turn-1 Parallel Triage,
+[references/analysis.md](references/analysis.md) (Turn-1 Triage,
 Macro-to-Micro Op Drilldown, Headroom & EIC Quantification, Actionable Code
 Proposal, Empirical Validation, Numerical Parity, and Artifact Closure).
 
@@ -205,7 +246,7 @@ analysis:
 
 > [!NOTE] LLO analysis and custom call profiling (`get_kernel_stats`,
 > `get_llo_analysis`, `get_llo_debug_string`, `get_llo_static_analysis`) need
-> the same `xprof >= 2.24.0` as the rest of this skill (see [CLI](#cli)), plus
+> the same `xprof >= 2.24.0` as the base CLI (see [CLI](#cli)), plus
 > the TPU toolchain below.
 
 When capturing or analyzing fine-grained LLO traces for custom kernels (e.g.
@@ -345,7 +386,8 @@ Pallas or Mosaic):
     HLO operations by time, FLOPs, or bytes accessed.
 -   **[Get HLO Operation Statistics](references/get_hlo_stats.md)**: Fetch
     per-operation statistics (`get_hlo_stats`) sorted by self time, total time,
-    occurrences, FLOPs, or memory bandwidth.
+    occurrences, FLOPs, or memory bandwidth, or grouped by shape
+    (`--group_by=shape`).
 -   **[Get Kernel Utilization & Stats](references/get_kernel_utilization.md)**:
     Fetch hardware unit utilization (`get_kernel_utilization` /
     `compute_utilization`) and raw kernel execution latencies
@@ -367,7 +409,10 @@ Pallas or Mosaic):
     `events_db_info` and `events_db_top_ops` before writing SQL.
 -   **[Analyze XLA Module Performance](references/analysis.md)**: Analyze XLA
     module performance, inspect HLO operations, query timeline events, and
-    inspect raw XSpace protobufs (`get_xspace_proto`).
+    inspect raw XSpace protobufs (`get_xspace_proto`). Includes
+    `check_trace_quality`, `get_time_breakdown`, `get_idle_gaps`,
+    `get_collective_stats`, `get_op_categories`, `roofline_impact` ranking, and
+    the observability contract.
 -   **[Async Overlap](references/analyze_async_overlap.md)**: Measure how much
     of each asynchronous XLA operation (collectives, copies, `send`/`recv`) is
     hidden behind compute (`hidden`, `partial`, `exposed`) and quantify
@@ -381,7 +426,7 @@ Pallas or Mosaic):
     programmatic tracing or remote capture.
 -   **[Diff Sessions](references/diff_session.md)**: Compare performance, kernel
     execution times, top operations, and HLO graphs between baseline and
-    candidate sessions.
+    candidate sessions. Includes `diff_sessions --align=ordered`.
 -   **[LLO Static Analysis](references/get_llo_static_analysis.md)**: Inspect a
     custom kernel's static LLO schedule: bundle utilization, register pressure,
     spills, BDI codes, and bundle-to-source mapping.

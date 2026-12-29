@@ -16,6 +16,7 @@ limitations under the License.
 #include "xprof/convert/op_stats_to_op_profile.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include <gmock/gmock.h>
@@ -605,6 +606,338 @@ TEST(OpStatsToOpProfileTest,
     EXPECT_EQ(idle_raw_time, 400);
     EXPECT_EQ(children_raw_time_sum, 1000);
   }
+}
+
+TEST(OpStatsToOpProfileTest,
+     NestedWhileNormalizedTimeUsesSelfTimeAcrossGroupings) {
+  OpStats op_stats;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        perf_env { peak_tera_flops_per_second: 1.0 }
+        program_id_to_name_map { key: 1 value: "prog_a" }
+        device_op_metrics_db {
+          total_time_ps: 1000
+          total_op_time_ps: 1000
+          normalized_total_op_time_ps: 1000
+          metrics_db {
+            hlo_module_id: 1
+            name: "while.outer"
+            category: "while"
+            occurrences: 1
+            time_ps: 800
+            self_time_ps: 100
+            normalized_time_ps: 800
+            flops_v2: 400
+          }
+          metrics_db {
+            hlo_module_id: 1
+            name: "while.inner"
+            category: "while"
+            occurrences: 1
+            time_ps: 700
+            self_time_ps: 200
+            normalized_time_ps: 700
+            flops_v2: 400
+          }
+          metrics_db {
+            hlo_module_id: 1
+            name: "conv"
+            category: "convolution"
+            provenance: "loop/outer/inner/conv"
+            occurrences: 1
+            time_ps: 500
+            self_time_ps: 500
+            normalized_time_ps: 500
+            flops_v2: 400
+          }
+          metrics_db {
+            hlo_module_id: 1
+            name: "add"
+            category: "elementwise"
+            provenance: "loop/add"
+            occurrences: 1
+            time_ps: 200
+            self_time_ps: 200
+            normalized_time_ps: 200
+            flops_v2: 100
+          }
+        }
+      )pb",
+      &op_stats));
+
+  op_profile::Profile by_category;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_category, 100,
+                            OpProfileGrouping::kByCategory);
+  EXPECT_DOUBLE_EQ(by_category.agg_dvfs_time_scale_multiplier(), 1.0);
+  const Node& cat_root = by_category.by_category_exclude_idle();
+  EXPECT_EQ(cat_root.children_size(), 2);
+  EXPECT_EQ(cat_root.metrics().raw_time(), 1000);
+  EXPECT_EQ(cat_root.metrics().normalized_time_ps(), 1000);
+  EXPECT_DOUBLE_EQ(cat_root.metrics().flops(), 0.5);
+  EXPECT_DOUBLE_EQ(cat_root.metrics().uncapped_flops(), 0.5);
+
+  op_profile::Profile by_program;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_program, 100,
+                            OpProfileGrouping::kByProgram);
+  const Node& prog_root = by_program.by_program_exclude_idle();
+  ASSERT_EQ(prog_root.children_size(), 1);
+  for (const Node* node : {&prog_root, &prog_root.children(0)}) {
+    SCOPED_TRACE(node->name());
+    EXPECT_EQ(node->metrics().raw_time(), 1000);
+    EXPECT_EQ(node->metrics().normalized_time_ps(), 1000);
+    EXPECT_DOUBLE_EQ(node->metrics().flops(), 0.5);
+    EXPECT_DOUBLE_EQ(node->metrics().uncapped_flops(), 0.5);
+  }
+
+  op_profile::Profile by_provenance;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_provenance, 100,
+                            OpProfileGrouping::kByProvenance);
+  const Node& prov_root = by_provenance.by_provenance_exclude_idle();
+  ASSERT_EQ(prov_root.children_size(), 1);
+  const Node& prov_prog = prov_root.children(0);
+  for (const Node* node : {&prov_root, &prov_prog}) {
+    SCOPED_TRACE(node->name());
+    EXPECT_EQ(node->metrics().raw_time(), 1000);
+    EXPECT_EQ(node->metrics().normalized_time_ps(), 1000);
+    EXPECT_DOUBLE_EQ(node->metrics().flops(), 0.5);
+    EXPECT_DOUBLE_EQ(node->metrics().uncapped_flops(), 0.5);
+  }
+}
+
+TEST(OpStatsToOpProfileTest,
+     ScalesNonLeafNormalizedTimeByDvfsRatioAndCapsFlops) {
+  // Expected normalized self times: 150 + 0 + 66 (truncated) + 50 + 150 = 416.
+  OpStats op_stats;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        perf_env { peak_tera_flops_per_second: 1.0 }
+        program_id_to_name_map { key: 1 value: "prog_a" }
+        device_op_metrics_db {
+          total_time_ps: 1000
+          total_op_time_ps: 1000
+          normalized_total_op_time_ps: 416
+          metrics_db {
+            hlo_module_id: 1
+            name: "while.scaled"
+            category: "while"
+            occurrences: 1
+            time_ps: 1000
+            self_time_ps: 100
+            normalized_time_ps: 1500
+          }
+          metrics_db {
+            hlo_module_id: 1
+            name: "while.zero_self"
+            category: "while"
+            occurrences: 1
+            time_ps: 900
+            self_time_ps: 0
+            normalized_time_ps: 1350
+          }
+          metrics_db {
+            hlo_module_id: 1
+            name: "while.trunc"
+            category: "while"
+            occurrences: 1
+            time_ps: 300
+            self_time_ps: 100
+            normalized_time_ps: 200
+          }
+          metrics_db {
+            hlo_module_id: 1
+            name: "conv"
+            category: "convolution"
+            occurrences: 1
+            time_ps: 200
+            self_time_ps: 200
+            normalized_time_ps: 50
+            flops_v2: 624
+          }
+          metrics_db {
+            hlo_module_id: 1
+            name: "add"
+            category: "elementwise"
+            occurrences: 1
+            time_ps: 600
+            self_time_ps: 600
+            normalized_time_ps: 150
+          }
+        }
+      )pb",
+      &op_stats));
+
+  op_profile::Profile by_category;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_category, 100,
+                            OpProfileGrouping::kByCategory);
+  EXPECT_DOUBLE_EQ(by_category.agg_dvfs_time_scale_multiplier(), 0.416);
+  const Node& cat_root = by_category.by_category_exclude_idle();
+  EXPECT_EQ(cat_root.metrics().raw_time(), 1000);
+  EXPECT_EQ(cat_root.metrics().normalized_time_ps(), 416);
+  EXPECT_DOUBLE_EQ(cat_root.metrics().flops(), 1.0);
+  EXPECT_DOUBLE_EQ(cat_root.metrics().uncapped_flops(), 1.5);
+
+  op_profile::Profile by_program;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_program, 100,
+                            OpProfileGrouping::kByProgram);
+  const Node& prog_root = by_program.by_program_exclude_idle();
+  ASSERT_EQ(prog_root.children_size(), 1);
+  const Node& prog = prog_root.children(0);
+  EXPECT_EQ(prog.metrics().raw_time(), 1000);
+  EXPECT_EQ(prog.metrics().normalized_time_ps(), 416);
+  EXPECT_DOUBLE_EQ(prog.metrics().flops(), 1.0);
+  EXPECT_DOUBLE_EQ(prog.metrics().uncapped_flops(), 1.5);
+}
+
+TEST(OpStatsToOpProfileTest, NormalizedTimeHandlesLeavesZeroTimeAndOverflow) {
+  struct TestCase {
+    const char* name;
+    uint64_t time_ps;
+    uint64_t self_time_ps;
+    uint64_t normalized_time_ps;
+    uint64_t expected_normalized_time_ps;
+  };
+  constexpr uint64_t kMaxUint64 = std::numeric_limits<uint64_t>::max();
+  // 49 * (1.0 / 49.0) rounds below 1.0 in IEEE-754 double.
+  constexpr TestCase kCases[] = {
+      {"leaf_exact", 49, 49, 1, 1},
+      {"non_leaf_unit", 49, 1, 49, 1},
+      {"zero_all", 0, 0, 0, 0},
+      {"zero_time_leaf", 0, 0, 50, 0},
+      {"zero_time_nonzero_self", 0, 10, 50, 0},
+      {"max_rounding_overflow", kMaxUint64, kMaxUint64 - 1, kMaxUint64,
+       kMaxUint64},
+      {"self_exceeds_time_overflow", 1, kMaxUint64, 2, kMaxUint64},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    OpStats op_stats;
+    OpMetricsDb& db = *op_stats.mutable_device_op_metrics_db();
+    db.set_total_time_ps(tc.self_time_ps);
+    db.set_total_op_time_ps(tc.self_time_ps);
+    OpMetrics op = CreateOpMetrics(tc.name, tc.time_ps, "convolution");
+    op.set_self_time_ps(tc.self_time_ps);
+    op.set_normalized_time_ps(tc.normalized_time_ps);
+    *db.add_metrics_db() = op;
+
+    op_profile::Profile profile;
+    ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, profile, 100,
+                              OpProfileGrouping::kByCategory);
+    const Node& root = profile.by_category_exclude_idle();
+    EXPECT_DOUBLE_EQ(root.metrics().normalized_time_ps(),
+                     static_cast<double>(tc.expected_normalized_time_ps));
+    if (tc.time_ps > 0 && tc.self_time_ps == tc.time_ps) {
+      ASSERT_EQ(root.children_size(), 1);
+      EXPECT_DOUBLE_EQ(root.children(0).metrics().normalized_time_ps(),
+                       static_cast<double>(tc.expected_normalized_time_ps));
+    }
+  }
+}
+
+TEST(OpStatsToOpProfileTest,
+     UnsetNormalizedTimeFallsBackToRawTimeForNestedOps) {
+  OpStats op_stats;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        perf_env { peak_tera_flops_per_second: 1.0 }
+        device_op_metrics_db {
+          total_time_ps: 1000
+          total_op_time_ps: 1000
+          metrics_db {
+            name: "while.outer"
+            category: "while"
+            occurrences: 1
+            time_ps: 1000
+            self_time_ps: 200
+            flops_v2: 500
+          }
+          metrics_db {
+            name: "conv"
+            category: "convolution"
+            occurrences: 1
+            time_ps: 800
+            self_time_ps: 800
+            flops_v2: 500
+          }
+        }
+      )pb",
+      &op_stats));
+
+  op_profile::Profile profile;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, profile, 100,
+                            OpProfileGrouping::kByCategory);
+  const Node& root = profile.by_category_exclude_idle();
+  EXPECT_EQ(root.metrics().raw_time(), 1000);
+  EXPECT_EQ(root.metrics().normalized_time_ps(), 0);
+  EXPECT_DOUBLE_EQ(root.metrics().flops(), 0.5);
+  EXPECT_DOUBLE_EQ(root.metrics().uncapped_flops(), 0.5);
+}
+
+TEST(OpStatsToOpProfileTest,
+     SparseCoreParentScalesProvenanceNormalizedTimeAndKeepsLeafInclusive) {
+  OpStats op_stats;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        perf_env { peak_tera_flops_per_second: 1.0 }
+        program_id_to_name_map { key: 1 value: "prog_a" }
+        device_op_metrics_db {
+          total_time_ps: 200
+          total_op_time_ps: 200
+          metrics_db {
+            hlo_module_id: 1
+            name: "sc_parent"
+            category: "custom-call"
+            provenance: "mod/block"
+            occurrences: 1
+            time_ps: 1000
+            self_time_ps: 200
+            normalized_time_ps: 1500
+            children {
+              metrics_db {
+                name: "sc_child"
+                category: "sc_op"
+                occurrences: 1
+                time_ps: 800
+                self_time_ps: 800
+                normalized_time_ps: 1200
+                core_type: SPARSE_CORE
+              }
+            }
+          }
+        }
+      )pb",
+      &op_stats));
+
+  op_profile::Profile profile;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, profile, 100,
+                            OpProfileGrouping::kByProvenance);
+  const Node& root = profile.by_provenance_exclude_idle();
+  ASSERT_EQ(root.children_size(), 1);
+  const Node& program = root.children(0);
+  ASSERT_EQ(program.children_size(), 1);
+  const Node& prov_mod = program.children(0);
+  EXPECT_EQ(prov_mod.name(), "mod");
+  ASSERT_EQ(prov_mod.children_size(), 1);
+  const Node& prov_block = prov_mod.children(0);
+  EXPECT_EQ(prov_block.name(), "block");
+  for (const Node* node : {&root, &program, &prov_mod, &prov_block}) {
+    SCOPED_TRACE(node->name());
+    EXPECT_EQ(node->metrics().raw_time(), 200);
+    EXPECT_EQ(node->metrics().normalized_time_ps(), 300);
+  }
+
+  ASSERT_EQ(prov_block.children_size(), 1);
+  const Node& category = prov_block.children(0);
+  EXPECT_EQ(category.name(), "custom-call");
+  ASSERT_EQ(category.children_size(), 1);
+  const Node& leaf = category.children(0);
+  EXPECT_EQ(leaf.name(), "sc_parent");
+  for (const Node* node : {&category, &leaf}) {
+    SCOPED_TRACE(node->name());
+    EXPECT_EQ(node->metrics().raw_time(), 1000);
+    EXPECT_EQ(node->metrics().normalized_time_ps(), 1500);
+  }
+  ASSERT_EQ(leaf.children_size(), 1);
+  EXPECT_EQ(leaf.children(0).name(), "sc_child");
 }
 
 }  // namespace

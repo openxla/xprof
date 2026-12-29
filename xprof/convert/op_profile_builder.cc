@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -299,11 +300,33 @@ void InsertFusedInstructions(const OpMetrics& op_metrics, Node* node,
   }
 }
 
+// Scales inclusive normalized_time_ps to self_time_ps to match
+// normalized_total_op_time_ps, keeping leaves exact without float truncation.
+template <typename MetricsT>
+uint64_t NormalizedSelfTimePs(const MetricsT& metrics) {
+  if (metrics.time_ps() == 0) {
+    return 0;
+  }
+  if (metrics.self_time_ps() == metrics.time_ps()) {
+    return metrics.normalized_time_ps();
+  }
+  const double scaled =
+      metrics.self_time_ps() *
+      tsl::profiler::SafeDivide(metrics.normalized_time_ps(),
+                                metrics.time_ps());
+  // 2^64 is exact in IEEE-754 double; casting values >= 2^64 to uint64_t is UB.
+  constexpr double kUint64OverflowDouble = 0x1p64;
+  if (scaled >= kUint64OverflowDouble) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return static_cast<uint64_t>(scaled);
+}
+
 // Update child node metrics to parent node.
 void UpdateNodeMetrics(const OpMetrics& child, OpMetrics* parent) {
   DCHECK(parent != nullptr);
   parent->set_time_ps(child.self_time_ps() + parent->time_ps());
-  parent->set_normalized_time_ps(child.normalized_time_ps() +
+  parent->set_normalized_time_ps(NormalizedSelfTimePs(child) +
                                  parent->normalized_time_ps());
   parent->set_self_time_ps(child.self_time_ps() + parent->self_time_ps());
   if (ChildrenTimePs(child) == 0) {
@@ -383,7 +406,7 @@ void CombineFlatOpMetricsToOpMetrics(const FlatOpMetrics& src, OpMetrics* dst,
 void UpdateNodeMetrics(const FlatOpMetrics& child, OpMetrics* parent) {
   DCHECK(parent != nullptr);
   parent->set_time_ps(child.self_time_ps() + parent->time_ps());
-  parent->set_normalized_time_ps(child.normalized_time_ps() +
+  parent->set_normalized_time_ps(NormalizedSelfTimePs(child) +
                                  parent->normalized_time_ps());
   parent->set_self_time_ps(child.self_time_ps() + parent->self_time_ps());
 

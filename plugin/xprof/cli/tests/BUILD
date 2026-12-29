@@ -219,12 +219,27 @@ py_test(
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:shape_groups",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:get_hlo_stats_tool",
         "//plugin/xprof/protobuf:hlo_stats_proto_py",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
         "@pypi//protobuf",
+    ],
+)
+
+py_test(
+    name = "shape_groups_test",
+    srcs = ["shape_groups_test.py"],
+    # type_checking = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//plugin/xprof/cli/internal:shape_groups",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 

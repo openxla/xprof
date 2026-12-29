@@ -1,8 +1,11 @@
 """Tool to fetch detailed HLO performance statistics from XProf."""
 
+from collections.abc import Iterator, Mapping, Sequence
 import dataclasses
+import functools
 import json
 import logging
+import pathlib
 import re
 from typing import Any
 
@@ -10,7 +13,9 @@ from google.protobuf import json_format
 from google.protobuf import message as proto_message
 
 from xprof.cli.internal import decorators
+from xprof.cli.internal import shape_groups
 from xprof.cli.internal.oss import xprof_client
+from xprof.cli.internal.oss import xplane_proto
 from xprof.protobuf import hlo_stats_pb2
 
 _OP_NAME_REGEX = re.compile(r"%([^%=]+) =")
@@ -360,6 +365,207 @@ def _parse_hlo_stats_payload(
     ) from parse_err
 
 
+def _fetch_remote_hlo_protos(
+    client: Any, session_id: str, *, bypass_cache: bool
+) -> dict[str, Any] | None:
+  """Returns None so callers read embedded HLO protos from the XSpace."""
+  del client, session_id, bypass_cache
+  return None
+
+
+def _validate_shape_options(
+    *,
+    limit: int,
+    sort_by: str,
+    category_filter: str | None,
+    include_nested: bool,
+    group_by: str,
+) -> None:
+  """Validates option combinations when `group_by` is set."""
+  if group_by != "shape":
+    raise ValueError(
+        f"Unsupported group_by value {group_by!r}. Expected 'shape' or None."
+    )
+  if limit < 0:
+    raise ValueError(f"limit must be non-negative, got {limit}.")
+  if sort_by != "self_time":
+    raise ValueError(
+        f"sort_by={sort_by!r} is not supported with group_by='shape'."
+    )
+  if category_filter is not None:
+    raise ValueError("category_filter is not supported with group_by='shape'.")
+  if include_nested:
+    raise ValueError("include_nested is not supported with group_by='shape'.")
+
+
+def _fetch_remote_xspace(
+    client: Any,
+    session_id: str,
+    host_name: str,
+    *,
+    xspace_cls: type[Any],
+    bypass_cache: bool,
+    include_hlo: str,
+) -> Any:
+  """Fetches and parses one remote host's XSpace proto."""
+  raw_xspace = client.get_serialized_xspace(
+      session_id,
+      host=host_name,
+      bypass_cache=bypass_cache,
+      include_hlo=include_hlo,
+  )
+  try:
+    return xspace_cls.FromString(raw_xspace)
+  except proto_message.DecodeError as e:
+    raise ValueError(
+        f"Session {session_id!r} (host {host_name!r}) is not a valid"
+        f" XSpace: {e!r}"
+    ) from e
+
+
+def _iter_remote_xspaces(
+    client: Any,
+    session_id: str,
+    hosts: Sequence[str],
+    *,
+    xspace_cls: type[Any],
+    bypass_cache: bool,
+    include_hlo: str,
+) -> Iterator[Any]:
+  """Yields one parsed remote XSpace per host in order."""
+  for host_name in hosts:
+    yield _fetch_remote_xspace(
+        client,
+        session_id,
+        host_name,
+        xspace_cls=xspace_cls,
+        bypass_cache=bypass_cache,
+        include_hlo=include_hlo,
+    )
+
+
+def _load_remote_shape_groups(
+    client: Any,
+    session_id: str,
+    *,
+    xspace_cls: type[Any],
+    hlo_proto_cls: type[Any],
+    bypass_cache: bool,
+) -> shape_groups.ShapeGroupsResult:
+  """Streams XSpace data for every remote host and computes shape groups."""
+  hlo_protos: Mapping[str, Any] | None = _fetch_remote_hlo_protos(
+      client, session_id, bypass_cache=bypass_cache
+  )
+  hosts = sorted(client.get_hosts(session_id) or []) or [""]
+  stream = functools.partial(
+      _iter_remote_xspaces,
+      client,
+      session_id,
+      hosts,
+      xspace_cls=xspace_cls,
+      bypass_cache=bypass_cache,
+  )
+  if hlo_protos is None and len(hosts) == 1:
+    return shape_groups.compute_shape_groups(
+        list(stream(include_hlo="true")),
+        hlo_protos=None,
+        hlo_proto_cls=hlo_proto_cls,
+    )
+  if hlo_protos is None:
+    # Trade a second fetch per host for bounded RAM so embedded HLO protos
+    # from all hosts are indexed before folding, with one XSpace live at once.
+    hlo_protos = shape_groups.collect_embedded_hlo_protos(
+        stream(include_hlo="true"),
+        hlo_proto_cls=hlo_proto_cls,
+    )
+  return shape_groups.compute_shape_groups_from_stream(
+      stream(include_hlo="false"),
+      hlo_protos=hlo_protos,
+  )
+
+
+def _load_shape_groups_result(
+    session_id: str,
+    *,
+    xspace_cls: type[Any],
+    hlo_proto_cls: type[Any],
+    bypass_cache: bool,
+) -> shape_groups.ShapeGroupsResult:
+  """Loads local or remote XSpace data and computes shape groups."""
+  session_str = str(session_id)
+  local_id = (
+      str(pathlib.Path(session_str).expanduser())
+      if session_str.startswith("~")
+      else session_str
+  )
+  client = xprof_client.get_client()
+  if client.is_local_session(local_id):
+    paths = sorted(client.select_paths(local_id))
+    if not paths:
+      raise FileNotFoundError(
+          f"No XSpace trace files found for session {session_id!r}."
+      )
+    return shape_groups.compute_shape_groups_from_paths(
+        paths,
+        session_dir=pathlib.Path(paths[0]).parent,
+        xspace_cls=xspace_cls,
+        hlo_proto_cls=hlo_proto_cls,
+    )
+  return _load_remote_shape_groups(
+      client,
+      session_str,
+      xspace_cls=xspace_cls,
+      hlo_proto_cls=hlo_proto_cls,
+      bypass_cache=bypass_cache,
+  )
+
+
+def _get_shape_grouped_hlo_stats(
+    session_id: str,
+    *,
+    limit: int,
+    sort_by: str,
+    category_filter: str | None,
+    include_nested: bool,
+    group_by: str,
+    bypass_cache: bool,
+) -> str:
+  """Computes and serializes shape-grouped HLO self-time statistics."""
+  _validate_shape_options(
+      limit=limit,
+      sort_by=sort_by,
+      category_filter=category_filter,
+      include_nested=include_nested,
+      group_by=group_by,
+  )
+  # Load descriptor sets before the session-read try block so a missing
+  # descriptor file surfaces as FileNotFoundError (PATH_ERROR).
+  xspace_cls = xplane_proto.xspace_class()
+  hlo_proto_cls = shape_groups.hlo_proto_class()
+  try:
+    result = _load_shape_groups_result(
+        session_id,
+        xspace_cls=xspace_cls,
+        hlo_proto_cls=hlo_proto_cls,
+        bypass_cache=bypass_cache,
+    )
+  except FileNotFoundError:
+    raise
+  except (ValueError, OSError, RuntimeError) as e:
+    logging.exception("Error computing shape groups for session %r", session_id)
+    raise RuntimeError(
+        f"Error fetching HLO shape groups for session {session_id!r}: {e!r}"
+    ) from e
+
+  all_groups = result["groups"]
+  if limit > 0 and len(all_groups) > limit:
+    result["groups"] = all_groups[:limit]
+    result["groups_truncated"] = True
+  else:
+    result["groups_truncated"] = False
+  return json.dumps(result, indent=2)
+
+
 @decorators.cached(expire=86400)
 def get_hlo_stats(
     session_id: str,
@@ -368,6 +574,7 @@ def get_hlo_stats(
     sort_by: str = "self_time",
     category_filter: str | None = None,
     include_nested: bool = False,
+    group_by: str | None = None,
     bypass_cache: bool = False,
 ) -> str:
   """Fetches detailed performance statistics for HLO operations.
@@ -386,6 +593,13 @@ def get_hlo_stats(
     category_filter: Optional category name to filter operations.
     include_nested: Whether to also return nested operations, sorted together
       with top-level ones and marked by `parent_op_name`. Defaults to False.
+    group_by: Optional grouping mode. When None (default), returns the standard
+      per-operation HLO stats records without loading XSpace. When 'shape',
+      groups positive-self-time XLA Ops events by layout-free HLO proto shape
+      signature and returns unrounded millisecond distributions and population
+      CoV variance flags. With 'shape', `limit=0` returns all groups, and
+      `sort_by`, `category_filter`, and `include_nested` must stay at their
+      defaults.
     bypass_cache: Whether to bypass cache and recompute metrics.
 
   Returns:
@@ -399,11 +613,31 @@ def get_hlo_stats(
     Read totals from these fields, not by summing `records`. When the trace
     parses but contains no HLO-level operations, a Tier 2 envelope
     ``{"status": "NO_DATA", "records": [], ...}`` with zeroed truncation
-    fields is returned instead, with exit code 0.
+    fields is returned instead, with exit code 0. When `group_by='shape'`,
+    returns `groups` (sliced to `limit` when `limit > 0`), `groups_truncated`,
+    and whole-session `group_count`, `high_variance_count`,
+    `high_variance_groups`, `top_by_cov`, `top_by_cov_all`,
+    `num_occurrences_gt1_count`, `shaped_*`, `unshaped_*`, and
+    `total_self_time_ms` computed across all groups.
 
   Raises:
+    FileNotFoundError: If `group_by='shape'` cannot find a required descriptor
+      set or local trace file.
     RuntimeError: If fetching or parsing HLO stats fails.
+    ValueError: If `group_by` is unsupported, or if `limit` or another option
+      is invalid with `group_by='shape'`.
   """
+  if group_by is not None:
+    return _get_shape_grouped_hlo_stats(
+        session_id,
+        limit=limit,
+        sort_by=sort_by,
+        category_filter=category_filter,
+        include_nested=include_nested,
+        group_by=group_by,
+        bypass_cache=bypass_cache,
+    )
+
   fetch_errors: list[type[Exception]] = [ValueError, OSError, RuntimeError]
 
   client = xprof_client.get_client()

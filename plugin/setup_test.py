@@ -264,6 +264,12 @@ class SetupTest(parameterized.TestCase):
         'cli/internal/oss/hlo_descriptor_set.pb', setup.PACKAGE_DATA['xprof']
     )
 
+  def test_package_data_contains_xplane_descriptor_set(self):
+    self.assertIn(
+        'cli/internal/oss/xplane_descriptor_set.pb',
+        setup.PACKAGE_DATA['xprof'],
+    )
+
   def test_skills_markdown_files_present_in_source_tree(self):
     skills_dir = os.path.join(
         os.path.dirname(__file__), '..', 'skills', 'xprof'

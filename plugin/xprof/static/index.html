@@ -78,7 +78,11 @@
           };
         }
       } catch (err) {
-        console.error(err);
+        if (err?.name === 'SecurityError') {
+          console.debug(err);
+        } else {
+          console.error(err);
+        }
       }
     }
 

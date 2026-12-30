@@ -33,9 +33,10 @@ import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
 import {
   getGm3QueryParamOverride,
   GM3_QUERY_PARAM,
-  readParentWindowSearch,
 } from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import {
+  cleanParentHash,
+  getParentLocationParams,
   getSessionIdFromParams,
   resolveHostFromParams,
 } from 'org_xprof/frontend/app/common/utils/utils';
@@ -78,33 +79,6 @@ function buildGm3SearchFromRouteValue(value: unknown): string {
     }
   }
   return params.toString();
-}
-
-function readOuterWindowSearch(): string {
-  try {
-    return typeof window !== 'undefined' && window.parent === window
-      ? (window.location?.search ?? '')
-      : readParentWindowSearch();
-  } catch {
-    return '';
-  }
-}
-
-/** Extracts query parameters from window.parent location search. */
-export function getParentLocationParams(): Map<string, string> {
-  const parentParams = new Map<string, string>();
-  const parentSearch = readOuterWindowSearch();
-  if (parentSearch) {
-    const urlParams = new URLSearchParams(parentSearch);
-    for (const [key, value] of urlParams) {
-      parentParams.set(key, value);
-    }
-    const parentHosts = urlParams.getAll('hosts');
-    if (parentHosts.length > 0) {
-      parentParams.set('hosts', parentHosts.join(','));
-    }
-  }
-  return parentParams;
 }
 
 /** Interface for normalized navigation parameters. */
@@ -1231,15 +1205,27 @@ export class SideNav implements OnInit, AfterViewInit, OnDestroy {
     replace = false,
     extraQueryParams: Record<string, string> = {},
   ): void {
+    let pathname = '';
+    let rawHash = '';
     try {
       // Standalone, the router records the URL in this same history.
       if (window.parent === window) {
         return;
       }
+      // Get current path to avoid changing the base URL
+      pathname = window.parent?.location?.pathname ?? '';
+      rawHash = window.parent?.location?.hash ?? '';
+    } catch {
+      // Suppress expected cross-origin security exceptions when reading parent.
+      return;
+    }
+
+    try {
       const navigationEvent = this.getNavigationEvent();
       const queryParams: {
         [key: string]: string | string[] | boolean | undefined;
       } = {...navigationEvent, ...extraQueryParams};
+      delete queryParams['firstLoad'];
       // A standalone route has no sidebar tool, so record the route itself.
       if (STANDALONE_NON_SIDENAV_ROUTES.includes(this.selectedTagInternal)) {
         queryParams['tag'] = this.selectedTagInternal;
@@ -1256,12 +1242,11 @@ export class SideNav implements OnInit, AfterViewInit, OnDestroy {
         delete queryParams['hosts']; // Remove multi-host param
       }
 
-      // Get current path to avoid changing the base URL
-      const pathname = window.parent?.location?.pathname ?? '';
+      const hash = cleanParentHash(rawHash);
 
       // Use the custom serialization helper
       const queryString = serializeQueryParams(queryParams);
-      const url = pathname + queryString;
+      const url = pathname + queryString + hash;
 
       if (replace) {
         window.parent?.history?.replaceState({}, '', url);

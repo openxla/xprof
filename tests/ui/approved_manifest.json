@@ -2,423 +2,447 @@
   "approved_diffs": {
     "compiler.graph_and_multihost_scale:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c964e5df1e97df43",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.117693+00:00"
+      "diff_hash": "bb35f14911f16929",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:01_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "718b7fc82e52d6de",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.119125+00:00"
+      "diff_hash": "34314c24f7c1839e",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:02_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "05a50ee7b3ef7ca6",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.120636+00:00"
+      "diff_hash": "4ff7eefc20b3362e",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:03_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4ebbb047008f3bdf",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->), updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements, and updated <mat-chip-option> markup (<span class=\"mat-mdc-chip-touch-target\"></span>, role=\"presentation\" on the primary chip cell, and reordered classes mdc-evolution-chip--with-primary-graphic and mat-mdc-chip-action) across 170 chips (+1/-1 lines), causing expected block touch-target vertical spacing between Graph Viewer chip rows at 1280x900 (268,867 px, 23.3391% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.122161+00:00"
+      "diff_hash": "2c620dbdf0662b96",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:04_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d664528e97113dcc",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.123473+00:00"
+      "diff_hash": "9c93cd7be1be0a85",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "799672662dfd5d0f",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.124759+00:00"
+      "diff_hash": "ed488038b4a6489c",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:06_select_host_t1v-n-9bfa07b4-w-0": {
       "decision": "INTENTIONAL",
-      "diff_hash": "bb7f612f35a5ca33",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.126174+00:00"
+      "diff_hash": "cb9b665d0f6af797",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:07_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ab638a35e62b07cd",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T17:18:09.033328+00:00"
+      "diff_hash": "a44adb8fd4179ae2",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compiler.graph_and_multihost_scale:08_switch_tool_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7ef10423b83ba536",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.128983+00:00"
+      "diff_hash": "1b27307a33d731f5",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "fa49cc4ce5f87123",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.130552+00:00"
+      "diff_hash": "1f46373741f76cd7",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:01_switch_tool_HLO Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c5f01abe2a5dbce5",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.131966+00:00"
+      "diff_hash": "83634fcc89b15f9c",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:02_select_op_profile_group_by_Provenance": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7b7a6d5adf93a818",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,526 px, 0.1325% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.133449+00:00"
+      "diff_hash": "46d77e8a2ee8ef30",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:03_select_op_profile_group_by_Category": {
       "decision": "INTENTIONAL",
-      "diff_hash": "23a51f259ca8ae38",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,526 px, 0.1325% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.134795+00:00"
+      "diff_hash": "a95e271158b0c86c",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:04_expand_op_profile_row_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "26d395dd5200c427",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.136180+00:00"
+      "diff_hash": "84373d67067e5977",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:05_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eff159ac592ad99e",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.137558+00:00"
+      "diff_hash": "19aa5209dd577cfd",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:06_filter_table_rows_dot_general": {
       "decision": "INTENTIONAL",
-      "diff_hash": "580a0e98a8264995",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.139032+00:00"
+      "diff_hash": "accb59ed019b7cbf",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:07_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "bd21cb8dc9a1f5c2",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.140805+00:00"
+      "diff_hash": "0e77b18eb71d9ea4",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:08_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7386dc76c079c776",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.142434+00:00"
+      "diff_hash": "60a576f1d26ea6fa",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:09_filter_table_rows_all-gather": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8cdd26b31e722e8b",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.144072+00:00"
+      "diff_hash": "5dd51b6d750eec4d",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "compute.op_profile_and_stats:10_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5a03558873d5c5e0",
-      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (150px and 780px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-28T07:48:02+00:00"
+      "diff_hash": "92b30c9fd90e8443",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "distributed.host_retention_and_trace:00_hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4bb1ad7acea6ce5a",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.158019+00:00"
+      "diff_hash": "7155c8d5c49ce2cd",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "distributed.host_retention_and_trace:01_select_host_worker-1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "44e22b95905bb75e",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.159487+00:00"
+      "diff_hash": "f7c37eeb6951c493",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "distributed.host_retention_and_trace:02_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eaaffc6921ef807d",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.161179+00:00"
+      "diff_hash": "2df372744fe060b7",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "distributed.host_retention_and_trace:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "925893665316798b",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T17:18:09.035098+00:00"
+      "diff_hash": "0c1bdff2bfbef0d5",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "distributed.host_retention_and_trace:04_go_back_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "1a7f9b70ff61144f",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.164331+00:00"
+      "diff_hash": "809d5558e2809f7f",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "20da58289d32b08a",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.165854+00:00"
+      "diff_hash": "e5536f93610a1432",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:01_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "07fbbf14ad4b9bdd",
-      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (210px and 585px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-28T07:48:02+00:00"
+      "diff_hash": "e7f6ee6dfa445623",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "591306202a434cff",
-      "rationale": "Intentional non-blocking op_profile serving-metadata request (program_serving_metadata=true, op_profile_limit=1, group_by=program) on Memory Viewer load; network-only diff, 0 pixel or DOM diff.",
-      "timestamp": "2026-12-22T20:39:00+00:00"
+      "diff_hash": "43a137fcf8194b86",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "63765a857b5fcd5b",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T17:18:09.036747+00:00"
+      "diff_hash": "1126af6cf2b87a3c",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:04_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "25f243e11c538fa6",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.172658+00:00"
+      "diff_hash": "c55695edd1da7088",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:05_goto_v6e-4-training/hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e124d2a99aeb3e0a",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.174456+00:00"
+      "diff_hash": "8f4fc019253a0d31",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:06_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "027cff747080b48a",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.175901+00:00"
+      "diff_hash": "b3fef83c84f20f8c",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:07_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2cc86eb1f8ecdbb4",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->), updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements, and updated <mat-chip-option> markup (<span class=\"mat-mdc-chip-touch-target\"></span>, role=\"presentation\" on the primary chip cell, and reordered classes mdc-evolution-chip--with-primary-graphic and mat-mdc-chip-action) across 132 chips (+1/-1 lines), causing expected block touch-target vertical spacing between Graph Viewer chip rows at 1280x900 (282,105 px, 24.4883% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.177611+00:00"
+      "diff_hash": "643c33ecbb8781af",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:08_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "550ad4e33c22f1a0",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.179285+00:00"
+      "diff_hash": "4603b914b0882919",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:09_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "bc1aafccb13ef340",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.181003+00:00"
+      "diff_hash": "e235791ad33f9330",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "full_spectrum.multimodal_endurance:10_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "a38a9ef0f42907a5",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.182626+00:00"
+      "diff_hash": "b027c53f9ed3ea89",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "6e116f89850ae385",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.102856+00:00"
+      "diff_hash": "4ce94d37f59d93b2",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e056bb0b06393286",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.104147+00:00"
+      "diff_hash": "e633aad585c6a061",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:02_select_memory_id_1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "15c388013bd26ecf",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.105740+00:00"
+      "diff_hash": "a3aeca61649b81c0",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:03_filter_table_rows_stack": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4758a55ee9b34169",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.107256+00:00"
+      "diff_hash": "ee01dbe7b033045b",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:04_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "a62dacda0879ebef",
-      "rationale": "Intentional non-blocking op_profile serving-metadata request (program_serving_metadata=true, op_profile_limit=1, group_by=program) on Memory Viewer load; network-only diff, 0 pixel or DOM diff.",
-      "timestamp": "2026-12-22T20:39:00+00:00"
+      "diff_hash": "5fe1c8963c71a2de",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "de89348f3a6536e3",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.110276+00:00"
+      "diff_hash": "d9a78f292274b345",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:06_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "36a46d31bb4af25c",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.111908+00:00"
+      "diff_hash": "79f136ef7e164934",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:07_select_memory_id_1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7164eaad558fcf5d",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.113408+00:00"
+      "diff_hash": "79cb325a23677fa2",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:08_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4565af665cb4d700",
-      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (150px and 780px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-28T07:48:02+00:00"
+      "diff_hash": "5929ac87a24f6a81",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:09_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8ef6604c0b2de364",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.116274+00:00"
+      "diff_hash": "20393960c4c2bc9e",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "routing.popstate_resilience_loop:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5d2a20852cf3cb25",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.147451+00:00"
+      "diff_hash": "444f353e0499ca51",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "routing.popstate_resilience_loop:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "6a9ab20ffe7fdcab",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.148966+00:00"
+      "diff_hash": "e9452d9acca1d5e2",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "routing.popstate_resilience_loop:02_go_back_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ab6abf338862622d",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.150418+00:00"
+      "diff_hash": "ab59b9f633dabc5a",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "routing.popstate_resilience_loop:03_go_forward_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5b8ebd189f0dc5cf",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.151947+00:00"
+      "diff_hash": "233e58b33daee72f",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "routing.popstate_resilience_loop:04_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "68f02e190bbf38b2",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.153424+00:00"
+      "diff_hash": "c03e75c8723de660",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "routing.popstate_resilience_loop:05_go_back_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "dc89af3b23b9c794",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.154828+00:00"
+      "diff_hash": "ead01d6119c0cf0b",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "routing.popstate_resilience_loop:06_switch_tool_Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b95b5a715b369ae1",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.156399+00:00"
+      "diff_hash": "b018fc931d7610b9",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
+    },
+    "theme.gm3_light_and_dark:00_overview_page": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "2c688ad798a12ab3",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
+    },
+    "theme.gm3_light_and_dark:01_set_theme_dark": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "e5536140303ef052",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "theme.gm3_light_and_dark:02_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d32c7f205ef5a374",
-      "rationale": "Intentional Material 3 RackButton migration on Memory Timeline Graph sort buttons when enable_gm3=true (Sort by ID and Sort by Start Time outlined buttons with trailing directional icons; 9,521 px, 0.8265%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T19:50:00+00:00"
+      "diff_hash": "352137264185b89f",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "theme.gm3_light_and_dark:03_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "83a100111576446a",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button replacing stacked save_alt container, shifting page content up slightly; 87,360 px, 7.5833%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T21:08:00+00:00"
+      "diff_hash": "962ca5cb38a1ef6f",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
+    },
+    "theme.gm3_light_and_dark:04_switch_tool_Input Pipeline Analysis": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "33d4d5e249c90543",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
+    },
+    "theme.gm3_light_and_dark:05_switch_tool_Op Profile": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "cf82ac826325ed20",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "theme.gm3_light_and_dark:06_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "583ffa7b42a70a11",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,424 px, 0.1236%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T21:08:00+00:00"
+      "diff_hash": "1c5b03862310e8d2",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "theme.gm3_light_and_dark:07_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "0fa5ee4e9ac46201",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,430 px, 0.1241%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T21:08:00+00:00"
+      "diff_hash": "670dc95e4e1b9c83",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "theme.gm3_light_and_dark:08_set_theme_light": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b1130cf0f6cf7c3a",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,450 px, 0.1259%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T20:33:00+00:00"
+      "diff_hash": "f4293d6ec66ae852",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "bce668e0b647971f",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.082813+00:00"
+      "diff_hash": "b6ed9675369caac0",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:01_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "39fd41aed9495daf",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.084785+00:00"
+      "diff_hash": "bd6031f10efea275",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:02_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "96792ac4f3e48322",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.086285+00:00"
+      "diff_hash": "51a64de6608866a1",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:03_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c40ee6b524e73335",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.087605+00:00"
+      "diff_hash": "46dd92b5f56c3f0e",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:04_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "36b62a76e195d53b",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.089122+00:00"
+      "diff_hash": "a2f09093f0d39926",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:05_switch_tool_Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "941eb7ddb286be69",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.091318+00:00"
+      "diff_hash": "1d8d39bd088005bf",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:06_select_op_profile_group_by_Category": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eae1d690c0b10098",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,526 px, 0.1325% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.092832+00:00"
+      "diff_hash": "13657e9eac32ac23",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:07_expand_op_profile_row_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "410fa44c0783c292",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
-      "timestamp": "2026-12-22T08:15:26.094373+00:00"
+      "diff_hash": "98e48ecb0fa01188",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:08_expand_op_profile_row_custom fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b2dd68725355d4f9",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.095849+00:00"
+      "diff_hash": "cacb98469b0be9d8",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:09_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "6446a19891acc209",
-      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (210px and 585px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-28T07:48:02+00:00"
+      "diff_hash": "81131eb8704be22a",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:10_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d0de64139d9cbf4e",
-      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (210px and 585px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines), with a 1 px upward shift of the Section2 heading at 1280x900 (845 px, 0.0734% of 1,152,000 px, within noise budget); 0 network diff.",
-      "timestamp": "2026-12-28T07:48:02+00:00"
+      "diff_hash": "beb6212164c580f4",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     },
     "triage.pipeline_and_hardware_bounds:11_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "6951fc6cf91ec35a",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T17:18:09.031308+00:00"
+      "diff_hash": "f4f80a30b9c7eba4",
+      "rationale": "Downgrade only SecurityError to console.debug in static/index.html iframe reload catch block (keeping console.error for other errors); inline script only (+4/-0 DOM lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-30T22:51:18.624424+00:00"
     }
   }
 }

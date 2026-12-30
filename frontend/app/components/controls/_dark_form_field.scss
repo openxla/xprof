@@ -1,0 +1,81 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Shared root-scoped dark-mode styles for outlined filter form fields.
+
+@mixin root-dark-outlined-form-field {
+  // Root-scoped dark theme styles so shared filter controls remain legible even
+  // when `.xprof-gm3` is disabled, while leaving legacy card-level `.dark-theme`
+  // and Light mode untouched.
+  :host-context(html.dark-theme),
+  :host-context(body.dark-theme),
+  :host-context(html.dark),
+  :host-context([data-theme='dark']) {
+    // stylelint-disable ng-components/use-material-overrides -- Component-scoped dark mode Material tokens without importing Material Sass.
+    --mat-form-field-outlined-label-text-color: var(
+      --mat-sys-on-surface-variant
+    );
+    --mat-form-field-outlined-hover-label-text-color: var(
+      --mat-sys-on-surface
+    );
+    --mat-form-field-outlined-focus-label-text-color: var(--mat-sys-primary);
+    --mat-form-field-outlined-disabled-label-text-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 38%,
+      transparent
+    );
+    --mat-form-field-outlined-error-label-text-color: var(--mat-sys-error);
+    --mat-form-field-outlined-error-hover-label-text-color: var(
+      --mat-sys-on-error-container
+    );
+    --mat-form-field-outlined-error-focus-label-text-color: var(
+      --mat-sys-error
+    );
+    --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+    --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+    --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+    --mat-form-field-outlined-disabled-outline-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 12%,
+      transparent
+    );
+    --mat-form-field-outlined-error-outline-color: var(--mat-sys-error);
+    --mat-form-field-outlined-error-hover-outline-color: var(
+      --mat-sys-on-error-container
+    );
+    --mat-form-field-outlined-error-focus-outline-color: var(--mat-sys-error);
+    --mat-form-field-outlined-input-text-color: var(--mat-sys-on-surface);
+    --mat-form-field-outlined-input-text-placeholder-color: var(
+      --mat-sys-on-surface-variant
+    );
+    --mat-form-field-outlined-disabled-input-text-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 38%,
+      transparent
+    );
+    --mat-form-field-disabled-input-text-placeholder-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 38%,
+      transparent
+    );
+    --mat-form-field-outlined-caret-color: var(--mat-sys-primary);
+    --mat-form-field-outlined-error-caret-color: var(--mat-sys-error);
+    // stylelint-enable ng-components/use-material-overrides
+
+    @content;
+  }
+}

@@ -1,6 +1,7 @@
 /** CSS for category filter component. */
 
 @use 'frontend/app/styles/common';
+@use '../dark_form_field';
 
 :host {
   display: block;
@@ -9,4 +10,58 @@
 .control {
   width: 120px;
   margin-right: 8px;
+}
+
+@mixin _dark-select-panel-tokens {
+  // stylelint-disable ng-components/use-material-overrides -- Component-scoped dark mode Material tokens without importing Material Sass.
+  --mat-select-panel-background-color: var(--mat-sys-surface-container);
+  --mat-option-label-text-color: var(--mat-sys-on-surface);
+  --mat-option-selected-state-label-text-color: var(
+    --mat-sys-on-secondary-container
+  );
+  --mat-option-selected-state-layer-color: var(--mat-sys-secondary-container);
+  --mat-option-hover-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 8%,
+    transparent
+  );
+  --mat-option-focus-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 12%,
+    transparent
+  );
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+@include dark_form_field.root-dark-outlined-form-field {
+  // stylelint-disable ng-components/use-material-overrides -- Component-scoped dark mode Material tokens without importing Material Sass.
+  --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+  --mat-select-disabled-trigger-text-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 38%,
+    transparent
+  );
+  --mat-select-placeholder-text-color: var(--mat-sys-on-surface-variant);
+  --mat-select-enabled-arrow-color: var(--mat-sys-on-surface-variant);
+  --mat-select-disabled-arrow-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 38%,
+    transparent
+  );
+  --mat-select-focused-arrow-color: var(--mat-sys-primary);
+  --mat-select-invalid-arrow-color: var(--mat-sys-error);
+  // stylelint-enable ng-components/use-material-overrides
+
+  @include _dark-select-panel-tokens;
+}
+
+// Fallback for hosts where CDK overlays render in `.cdk-overlay-container`
+// instead of Angular Material's inline select popover.
+::ng-deep {
+  html.dark-theme .category-filter-select-panel,
+  body.dark-theme .category-filter-select-panel,
+  html.dark .category-filter-select-panel,
+  [data-theme='dark'] .category-filter-select-panel {
+    @include _dark-select-panel-tokens;
+  }
 }

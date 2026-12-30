@@ -95,6 +95,9 @@ find . -name "*.bak" -exec rm -f {} \;
 # Copy the HLO FileDescriptorSet loaded by the CLI's OSS hlo_tools.
 cp -L "${PLUGIN_RUNFILE_DIR}/xprof/cli/internal/oss/hlo_descriptor_set.pb" \
   xprof/cli/internal/oss/
+# Copy the XSpace FileDescriptorSet loaded by the CLI's xplane_proto.
+cp -L "${PLUGIN_RUNFILE_DIR}/xprof/cli/internal/oss/xplane_descriptor_set.pb" \
+  xprof/cli/internal/oss/
 
 cp -L ${build_workspace}/bazel-bin/xprof/pywrap/profiler_plugin_c_api.so \
   xprof/convert/

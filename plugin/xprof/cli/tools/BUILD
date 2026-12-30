@@ -147,6 +147,21 @@ py_library(
 )
 
 py_library(
+    name = "get_op_categories_tool",
+    srcs = ["get_op_categories_tool.py"],
+    # type_checking = True,
+    visibility = [
+        "//plugin/xprof:__subpackages__",
+    ],
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+    ],
+)
+
+py_library(
     name = "get_llo_analysis_tool",
     srcs = ["get_llo_analysis_tool.py"],
     # type_checking = True,

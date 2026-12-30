@@ -154,6 +154,59 @@ py_test(
     ],
 )
 
+py_library(
+    name = "op_category_test_utils",
+    testonly = True,
+    srcs = ["op_category_test_utils.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+    ],
+)
+
+py_test(
+    name = "hlo_op_loader_test",
+    srcs = ["hlo_op_loader_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "op_category_test",
+    srcs = ["op_category_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "get_op_categories_tool_test",
+    srcs = ["get_op_categories_tool_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "//plugin/xprof/cli/tools:get_op_categories_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
 py_test(
     name = "get_peak_allocations_tool_test",
     srcs = ["get_peak_allocations_tool_test.py"],
@@ -478,6 +531,32 @@ py_test(
     # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:kernel_utilization_utils",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "trace_diff_coverage_test",
+    srcs = ["trace_diff_coverage_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:trace_diff_coverage",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "trace_diff_coverage_loader_test",
+    srcs = ["trace_diff_coverage_loader_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:trace_diff_coverage_loader",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/cli/tools/oss:diff_sessions_tool",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],

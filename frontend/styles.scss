@@ -242,3 +242,16 @@ op-profile .control .mat-slide-toggle-thumb {
     min-width: 0;
   }
 }
+
+// Prevent HTML Quirks Mode (documents without `<!doctype html>`) from resetting
+// `<table>` text color to black (`rgb(0, 0, 0)`) in dark mode when `.xprof-gm3`
+// is off. Scoped strictly to root dark selectors so legacy Overview cards
+// carrying `class="dark-theme"` remain untouched in Light mode.
+:where(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+  table:where(
+    :not(.google-visualization-table-table):not(
+        .google-visualization-orgchart-table
+      ):not(.hlo-table)
+  ) {
+  color: inherit;
+}

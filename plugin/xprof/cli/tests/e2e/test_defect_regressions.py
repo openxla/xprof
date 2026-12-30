@@ -226,7 +226,9 @@ class DefectRegressionsTest(parameterized.TestCase):
 
   def test_d15_roofline_bottleneck_intensity_and_deduplication(self):
     """D-15: Roofline model exposes bottleneck intensity and deduplicates top ops."""
-    res_raw = get_roofline_model_tool.get_roofline_model(self.t1_path)
+    res_raw = get_roofline_model_tool.get_roofline_model(
+        self.t1_path, detail="full"
+    )
     res = json.loads(res_raw)
     self.assertNotIn("error", res)
     self.assertIn("program", res)
@@ -689,7 +691,9 @@ class DefectRegressionsTest(parameterized.TestCase):
   def test_d20_hlo_stats_datatable_schema_fidelity(self):
     """D-20: get_hlo_stats parses production DataTable schema without corrupt trace error."""
     # 1. Test live execution on real v6e trace (t1_path)
-    res_raw = get_hlo_stats_tool.get_hlo_stats(self.t1_path, limit=10)
+    res_raw = get_hlo_stats_tool.get_hlo_stats(
+        self.t1_path, limit=10, detail="full"
+    )
     records = json.loads(res_raw)["records"]
     self.assertIsInstance(records, list)
     self.assertNotEmpty(records)

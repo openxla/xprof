@@ -29,6 +29,28 @@ _MAX_PLAUSIBLE_PER_CORE_TIME_MS = 24 * 3600 * 1000.0
 # describe the ops that were measured.
 _MAX_PROGRAM_TO_OPS_TIME_RATIO = 1000.0
 
+# Fields of a summary operation row that are left out when they are empty or
+# zero.
+_SUMMARY_OPTIONAL_FIELDS = frozenset({
+    "bottleneck_operational_intensity_flop_per_byte",
+    "operational_intensity_flop_per_byte",
+    "optimal_flop_rate_gflops",
+    "source_info",
+})
+
+# Maximum characters of the first frame of `source_info` in a summary row.
+_SUMMARY_MAX_CHARS = {"source_info": 160}
+
+# Separator between the frames of `source_info`.
+_SOURCE_FRAME_SEPARATOR = " -> "
+
+# A percent field value that a summary operation row treats as empty.
+_ZERO_PERCENT = "0.00%"
+
+# Fields that a summary moves to `shared_fields` when all operation rows have
+# the same value.
+_SUMMARY_SHAREABLE_FIELDS = ("hlo_module_id", "flops_provenance")
+
 # Per-memory-space columns that the backend uses for the bottleneck operational
 # intensity of each `bound_by` value (convert/op_metrics_to_record.h). Each
 # entry is (bandwidth column in GiB/s, operational intensity column). On GPU,
@@ -334,14 +356,14 @@ def _check_program_time(
 
 
 @decorators.cached(expire=86400)
-def get_roofline_model(
+def _get_full_roofline_model(
     session_id: str,
     *,
     top_n: int = 15,
     group_by: str = "program",
     bypass_cache: bool = False,
 ) -> str:
-  """Fetches and summarizes Roofline Model analysis for the session.
+  """Returns the complete result of `get_roofline_model` (`detail="full"`).
 
   **Use this** to identify hardware compute vs memory bandwidth bottlenecks
   at both the program level and per-operation level. It surfaces operational
@@ -958,3 +980,119 @@ def get_roofline_model(
     )
     error_msg = "".join(traceback.format_exception_only(type(e), e)).strip()
     raise RuntimeError(f"Error fetching roofline model: {error_msg}") from e
+
+
+def _summarize_operation(operation: dict[str, Any]) -> dict[str, Any]:
+  """Returns the compact form of one `top_operations` row.
+
+  Args:
+    operation: One complete row of `top_operations`.
+
+  Returns:
+    The compact row. `source_info` keeps its first frame and gives the number
+    of frames left out.
+  """
+  source_info = operation.get("source_info")
+  if isinstance(source_info, str) and source_info:
+    frames = [
+        frame
+        for frame in source_info.split(_SOURCE_FRAME_SEPARATOR)
+        if frame.strip()
+    ]
+    if len(frames) > 1:
+      source_info = f"{frames[0]} (+{len(frames) - 1} frames)"
+    operation = {**operation, "source_info": source_info}
+  if operation.get("dma_stall_percent") == _ZERO_PERCENT:
+    operation = {
+        field: value
+        for field, value in operation.items()
+        if field != "dma_stall_percent"
+    }
+  return decorators.compact_record(
+      operation,
+      optional_fields=_SUMMARY_OPTIONAL_FIELDS,
+      max_chars=_SUMMARY_MAX_CHARS,
+  )
+
+
+def get_roofline_model(
+    session_id: str,
+    *,
+    top_n: int = 15,
+    group_by: str = "program",
+    bypass_cache: bool = False,
+    detail: decorators.Detail = "summary",
+) -> str:
+  """Fetches and summarizes Roofline Model analysis for the session.
+
+  **Use this** to identify hardware compute vs memory bandwidth bottlenecks
+  at both the program level and per-operation level. It surfaces operational
+  intensity (FLOP/Byte), roofline efficiency, compute efficiency, memory
+  bandwidth utilization, and the primary bottleneck bound ('HBM', 'Compute',
+  'CMEM', 'VMEM').
+
+  Args:
+      session_id: The unique XProf session ID or trace path.
+      top_n: Number of top bottleneck operations to return (default is 15).
+      group_by: Grouping level ('program' or 'step'). Default is 'program'.
+      bypass_cache: Whether to bypass cache and recompute metrics.
+      detail: "summary" (the default) returns the same operations in compact
+        form: `program.metric_semantics` (fixed field descriptions) and
+          `device_info.units` are left out, each `source_info` keeps its first
+          frame (at most 160 characters) and the number of frames left out,
+          empty or zero intensity, FLOP rate and `source_info` fields and a
+          "0.00%" `dma_stall_percent` are left out, and `hlo_module_id` and
+          `flops_provenance` move to `shared_fields` when all operation rows
+          have the same value. "full" returns the complete output.
+
+  Returns:
+      A JSON-formatted string containing:
+        - 'program': Overall program roofline metrics (roofline_efficiency,
+          compute_efficiency, max_mem_bw_utilization, measured_flop_rate,
+          measured_memory_bw, operational_intensity, bound_by).
+        - 'device_info': Device hardware specs (device_type, peak_flop_rate,
+          peak_hbm_bw, ridge_points).
+        - 'top_operations': List of top N operations sorted by self-time with
+          per-op operational intensity, efficiencies, and bottleneck bounds.
+      A summary also has `shared_fields` (if any), `truncated`,
+      `total_records` (operations analyzed), `returned_records` (length of
+      `top_operations`), `detail` and a `note`.
+      Payloads without `top_operations` do not change.
+
+  Raises:
+      ValueError: If `detail` is unknown, or if the roofline data has an
+        unexpected format.
+  """
+  decorators.check_detail(detail)
+  result = _get_full_roofline_model(
+      session_id, top_n=top_n, group_by=group_by, bypass_cache=bypass_cache
+  )
+  if detail == decorators.DETAIL_FULL:
+    return result
+  payload = json.loads(result)
+  operations = payload.get("top_operations")
+  if not isinstance(operations, list):
+    return result
+  program = payload.get("program")
+  if isinstance(program, dict):
+    program.pop("metric_semantics", None)
+  device_info = payload.get("device_info")
+  if isinstance(device_info, dict):
+    device_info.pop("units", None)
+  payload["top_operations"], shared = decorators.split_shared_fields(
+      [_summarize_operation(operation) for operation in operations],
+      _SUMMARY_SHAREABLE_FIELDS,
+  )
+  if shared:
+    payload["shared_fields"] = shared
+  payload.update(
+      decorators.build_truncation_fields(
+          total_records=int(
+              payload.get("total_operations_analyzed", len(operations))
+          ),
+          returned_records=len(operations),
+      )
+  )
+  payload["detail"] = detail
+  payload["note"] = decorators.SUMMARY_NOTE
+  return json.dumps(payload, indent=2)

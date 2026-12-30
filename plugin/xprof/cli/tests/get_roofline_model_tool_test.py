@@ -166,7 +166,9 @@ class GetRooflineModelToolTest(parameterized.TestCase):
     roofline_json = json.dumps(roofline_raw_data).encode("utf-8")
     self.mock_client.fetch.return_value = ("application/json", roofline_json)
 
-    result = get_roofline_model_tool.get_roofline_model("test_session", top_n=5)
+    result = get_roofline_model_tool.get_roofline_model(
+        "test_session", top_n=5, detail="full"
+    )
     parsed = json.loads(result)
 
     self.assertEqual(parsed["program"]["bound_by"], "HBM")
@@ -549,6 +551,95 @@ class GetRooflineModelToolTest(parameterized.TestCase):
       return ("application/json", None)
 
     self.mock_client.fetch.side_effect = fake_fetch
+
+  def _mock_two_op_session(self) -> None:
+    """Mocks a session with two fusion ops and no custom calls."""
+    op_row = {
+        "category": "fusion",
+        "occurrences": 1.0,
+        "total_time": 100.0,
+        "total_self_time": 100.0,
+        "total_self_time_percent": 0.25,
+        "measured_flop_rate": 0.0,
+        "measured_memory_bw": 100.0,
+        "hbm_bw": 100.0,
+        "bound_by": "HBM",
+        "roofline_efficiency": 0.0656,
+        "compute_efficiency": 0.0,
+        "max_mem_bw_utilization": 0.0656,
+    }
+    self._mock_roofline_session(
+        program_row={
+            "occurrences": 1.0,
+            "total_time": 400.0,
+            "total_self_time": 400.0,
+            "total_self_time_percent": 1.0,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "bound_by": "HBM",
+            "roofline_efficiency": 0.0656,
+            "max_mem_bw_utilization": 0.0656,
+        },
+        op_rows=[
+            {**op_row, "rank": 1.0, "operation": "fusion.1"},
+            {**op_row, "rank": 2.0, "operation": "fusion.2"},
+        ],
+    )
+
+  def test_summary_leaves_out_fixed_text_and_shares_fields(self):
+    self._mock_two_op_session()
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model("test_session", top_n=1)
+    )
+
+    self.assertEqual(
+        {
+            "metric_semantics": "metric_semantics" in parsed["program"],
+            "units": "units" in parsed["device_info"],
+            "shared_fields": parsed.get("shared_fields"),
+            "truncation": (
+                parsed["truncated"],
+                parsed["total_records"],
+                parsed["returned_records"],
+            ),
+        },
+        {
+            "metric_semantics": False,
+            "units": False,
+            "shared_fields": None,
+            "truncation": (True, 2, 1),
+        },
+    )
+
+  def test_summary_moves_shared_operation_fields(self):
+    self._mock_two_op_session()
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model("test_session")
+    )
+
+    self.assertEqual(
+        parsed["shared_fields"],
+        {"hlo_module_id": "", "flops_provenance": "xla_cost_model"},
+    )
+    self.assertNotIn("flops_provenance", parsed["top_operations"][0])
+
+  def test_full_detail_keeps_fixed_text(self):
+    self._mock_two_op_session()
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", detail="full"
+        )
+    )
+
+    self.assertIn("units", parsed["device_info"])
+    self.assertNotIn("detail", parsed)
+
+  def test_unknown_detail_raises(self):
+    with self.assertRaisesRegex(ValueError, "detail must be"):
+      get_roofline_model_tool.get_roofline_model("test_session", detail="all")
 
   def _mock_derived_custom_call_session(
       self,

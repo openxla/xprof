@@ -93,7 +93,9 @@ class GetPerfCountersToolTest(parameterized.TestCase):
 
   def test_get_perf_counters_decodes_hex_and_sorts_descending(self):
     self.mock_client.fetch.return_value = (81, self._make_datatable_json())
-    raw = get_perf_counters_tool.get_perf_counters("session_1", limit=10)
+    raw = get_perf_counters_tool.get_perf_counters(
+        "session_1", limit=10, detail="full"
+    )
     res = json.loads(raw) if isinstance(raw, str) else raw
 
     self.assertEqual(res["status"], "OK")
@@ -124,7 +126,9 @@ class GetPerfCountersToolTest(parameterized.TestCase):
 
   def test_default_output_is_unchanged_without_stall_groups(self):
     self.mock_client.fetch.return_value = (81, self._make_datatable_json())
-    raw = get_perf_counters_tool.get_perf_counters("session_1", limit=1)
+    raw = get_perf_counters_tool.get_perf_counters(
+        "session_1", limit=1, detail="full"
+    )
     expected = {
         "status": "OK",
         "summary": {
@@ -153,7 +157,7 @@ class GetPerfCountersToolTest(parameterized.TestCase):
     self.assertEqual(raw, json.dumps(expected, indent=2))
     self.assertEqual(
         get_perf_counters_tool.get_perf_counters(
-            "session_1", limit=1, stall_groups=False
+            "session_1", limit=1, stall_groups=False, detail="full"
         ),
         raw,
     )
@@ -210,7 +214,9 @@ class GetPerfCountersToolTest(parameterized.TestCase):
         ],
     }
     self.mock_client.fetch.return_value = (81, json.dumps(table))
-    raw = get_perf_counters_tool.get_perf_counters("session_1", limit=10)
+    raw = get_perf_counters_tool.get_perf_counters(
+        "session_1", limit=10, detail="full"
+    )
     res = json.loads(raw) if isinstance(raw, str) else raw
     self.assertEqual(res["summary"]["total_rows"], 2)
     self.assertEqual(res["summary"]["sentinel_all_ones_rows"], 1)
@@ -219,6 +225,58 @@ class GetPerfCountersToolTest(parameterized.TestCase):
     self.assertEqual(res["counters"][0]["counter"], "large_64bit_counter")
     self.assertEqual(res["counters"][0]["value"], 0x20000000000003)
     self.assertEqual(res["counters"][0]["value_hex"], "0x20000000000003")
+
+  def test_summary_moves_shared_fields_and_drops_text(self):
+    self.mock_client.fetch.return_value = (81, self._make_datatable_json())
+
+    res = json.loads(
+        get_perf_counters_tool.get_perf_counters(
+            "session_1", kernel_filter="fusion.1", non_zero_only=False
+        )
+    )
+
+    self.assertEqual(
+        res["counters"],
+        [
+            {"counter": "mxu_busy_cycles", "value": 4096},
+            {"counter": "zero_counter", "value": 0},
+        ],
+    )
+    self.assertEqual(
+        res["shared_fields"],
+        {
+            "host": "host0",
+            "chip": 0,
+            "kernel": "fusion.1",
+            "sample": 1,
+            "set": "TPU_TC_SET",
+        },
+    )
+
+  def test_summary_adds_truncation_fields(self):
+    self.mock_client.fetch.return_value = (81, self._make_datatable_json())
+
+    res = json.loads(
+        get_perf_counters_tool.get_perf_counters("session_1", limit=1)
+    )
+
+    self.assertEqual(
+        (res["truncated"], res["total_records"], res["returned_records"]),
+        (True, 2, 1),
+    )
+
+  def test_summary_marks_negative_limit_unbounded(self):
+    self.mock_client.fetch.return_value = (81, self._make_datatable_json())
+
+    res = json.loads(
+        get_perf_counters_tool.get_perf_counters("session_1", limit=-1)
+    )
+
+    self.assertTrue(res["unbounded"])
+
+  def test_unknown_detail_raises(self):
+    with self.assertRaisesRegex(ValueError, "detail must be"):
+      get_perf_counters_tool.get_perf_counters("session_1", detail="all")
 
 
 if __name__ == "__main__":

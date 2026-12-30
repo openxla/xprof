@@ -77,6 +77,7 @@ def diff_sessions(
             include_summary=True,
             device_to_use=get_kernel_stats_tool.ALL_DEVICES,
             bypass_cache=bypass_cache,
+            detail="full",
         )
     )
     opt_summary = json.loads(
@@ -86,6 +87,7 @@ def diff_sessions(
             include_summary=True,
             device_to_use=get_kernel_stats_tool.ALL_DEVICES,
             bypass_cache=bypass_cache,
+            detail="full",
         )
     )
     if not isinstance(base_summary, dict):
@@ -114,14 +116,14 @@ def diff_sessions(
         "get_hlo_stats",
         baseline_session_id,
         lambda: get_hlo_stats_tool.get_hlo_stats(
-            baseline_session_id, bypass_cache=bypass_cache
+            baseline_session_id, bypass_cache=bypass_cache, detail="full"
         ),
     )
     opt_hlo_stats = _fetch_optional_json(
         "get_hlo_stats",
         optimized_session_id,
         lambda: get_hlo_stats_tool.get_hlo_stats(
-            optimized_session_id, bypass_cache=bypass_cache
+            optimized_session_id, bypass_cache=bypass_cache, detail="full"
         ),
     )
 

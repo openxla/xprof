@@ -249,3 +249,27 @@ ts_library(
         "//:node_modules/@angular/material",
     ],
 )
+
+ts_library(
+    name = "angular_cdk_a11y",
+    srcs = [],
+    deps = [
+        "//:node_modules/@angular/cdk",
+    ],
+)
+
+ts_library(
+    name = "angular_cdk_overlay",
+    srcs = [],
+    deps = [
+        "//:node_modules/@angular/cdk",
+    ],
+)
+
+ts_library(
+    name = "angular_cdk_portal",
+    srcs = [],
+    deps = [
+        "//:node_modules/@angular/cdk",
+    ],
+)

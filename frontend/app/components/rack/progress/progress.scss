@@ -1,0 +1,339 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:host {
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+:host:where(:has(> .progress-track)),
+:host:where([layout='stacked']) {
+  display: flex;
+  width: 100%;
+}
+
+:host([layout='inline']) {
+  display: flex;
+  width: 100%;
+  min-width: 112px;
+}
+
+:host([disabled]),
+:host([disabled]) * {
+  cursor: default;
+}
+
+// Linear Progress Bar
+.progress-track {
+  width: 100%;
+  height: var(--rack-progress-height, 4px);
+  background-color: var(--rack-progress-track-color, var(--mat-sys-outline-variant));
+  border-radius: 2px;
+  overflow: hidden;
+  position: relative;
+}
+
+:host([density='comfortable']) .progress-track {
+  height: 8px;
+  border-radius: 4px;
+}
+
+:host([density='comfortable']) .progress-indicator {
+  border-radius: 4px;
+}
+
+:host([density='compact']) .progress-track {
+  height: 4px;
+  border-radius: 2px;
+}
+
+:host([density='micro']) .progress-track {
+  height: 2px;
+  border-radius: 1px;
+  background-color: var(--rack-progress-track-color, color-mix(in srgb, var(--mat-sys-on-surface) 28%, transparent));
+}
+
+:host([density='micro']) .progress-indicator {
+  border-radius: 1px;
+}
+
+.progress-indicator {
+  height: 100%;
+  background-color: var(--mat-sys-primary);
+  border-radius: 2px;
+  transition: width 200ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+:host([variant='success']) .progress-indicator {
+  background-color: var(--mat-sys-success);
+}
+
+:host([variant='warning']) .progress-indicator {
+  background-color: var(--mat-sys-warning);
+}
+
+:host([variant='error']) .progress-indicator {
+  background-color: var(--mat-sys-error);
+}
+
+// Indeterminate animation
+:host([indeterminate]) .progress-indicator {
+  width: 50%;
+  position: absolute;
+  animation: rack-indeterminate-bar 1.5s infinite linear;
+}
+
+@keyframes rack-indeterminate-bar {
+  0% {
+    left: -50%;
+  }
+
+  100% {
+    left: 100%;
+  }
+}
+
+// Circular Spinner
+.spinner-container {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--rack-spinner-size, 20px);
+  height: var(--rack-spinner-size, 20px);
+}
+
+.spinner-svg {
+  width: 100%;
+  height: 100%;
+  animation: rack-spinner-rotate 1.4s linear infinite;
+}
+
+.spinner-track {
+  stroke: var(--mat-sys-surface-container-highest);
+}
+
+.spinner-circle {
+  stroke: var(--mat-sys-primary);
+  stroke-dasharray: 80, 200;
+  stroke-dashoffset: 0;
+  stroke-linecap: round;
+  animation: rack-spinner-dash 1.4s ease-in-out infinite;
+}
+
+:host([variant='success']) .spinner-circle {
+  stroke: var(--mat-sys-success);
+}
+
+:host([variant='warning']) .spinner-circle {
+  stroke: var(--mat-sys-warning);
+}
+
+:host([variant='error']) .spinner-circle {
+  stroke: var(--mat-sys-error);
+}
+
+@keyframes rack-spinner-rotate {
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes rack-spinner-dash {
+  0% {
+    stroke-dasharray: 1, 200;
+    stroke-dashoffset: 0;
+  }
+
+  50% {
+    stroke-dasharray: 89, 200;
+    stroke-dashoffset: -35px;
+  }
+
+  100% {
+    stroke-dasharray: 89, 200;
+    stroke-dashoffset: -124px;
+  }
+}
+
+// Inline & Stacked Metric Bar (Table Cell & Rail Telemetry)
+.metric-bar-container {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2, 8px);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+:host([density='micro']) .metric-bar-container {
+  gap: var(--spacing-1, 4px);
+}
+
+:host([layout='stacked']) .metric-bar-container {
+  position: relative;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+:host([layout='stacked'][density='micro']) .metric-bar-container {
+  gap: 0;
+}
+
+.metric-bar-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spacing-1, 4px);
+  width: 100%;
+}
+
+:host([layout='stacked']) .metric-bar-header {
+  justify-content: center;
+}
+
+:host([layout='stacked']) .metric-bar-header:has(.metric-bar-value) {
+  justify-content: space-between;
+}
+
+.metric-bar-label {
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+  color: var(--mat-sys-on-surface);
+  white-space: nowrap;
+}
+
+:host([layout='stacked']) .metric-bar-label {
+  text-align: center;
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+}
+
+:host([layout='stacked']) .metric-bar-header:has(.metric-bar-value) .metric-bar-label {
+  text-align: left;
+}
+
+.metric-bar-track {
+  flex: 1 1 56px;
+  min-width: 48px;
+  height: 6px;
+  background-color: var(--rack-progress-track-color, var(--mat-sys-outline-variant));
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+:host([layout='stacked']) .metric-bar-track {
+  flex: none;
+  min-width: 0;
+  width: 100%;
+}
+
+:host([density='comfortable']) .metric-bar-track {
+  height: 8px;
+  border-radius: 4px;
+}
+
+:host([density='compact']) .metric-bar-track {
+  height: 6px;
+  border-radius: 3px;
+}
+
+:host([layout='stacked'][density='compact']) .metric-bar-track {
+  height: 4px;
+  border-radius: 2px;
+}
+
+:host([density='micro']) .metric-bar-track {
+  height: 3px;
+  border-radius: 1.5px;
+  background-color: var(--rack-progress-track-color, color-mix(in srgb, var(--mat-sys-on-surface) 18%, transparent));
+}
+
+:host([layout='stacked'][density='micro']) .metric-bar-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 3px;
+  border-radius: 999px;
+}
+
+.metric-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  transition: width 200ms ease;
+}
+
+.metric-bar-fill.normal {
+  background-color: var(--mat-sys-primary);
+}
+
+.metric-bar-fill.success {
+  background-color: var(--mat-sys-success);
+}
+
+.metric-bar-fill.warning {
+  background-color: var(--mat-sys-warning);
+}
+
+.metric-bar-fill.error {
+  background-color: var(--mat-sys-error);
+}
+
+.metric-bar-fill.custom-color {
+  background-color: var(--rack-metric-bar-fill, var(--mat-sys-primary));
+}
+
+.metric-bar-value {
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+  color: var(--mat-sys-on-surface);
+  min-width: 30px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+:host([layout='stacked']) .metric-bar-value {
+  min-width: 0;
+  color: var(--mat-sys-on-surface-variant);
+}
+
+:host([density='comfortable']) .metric-bar-label,
+:host([density='comfortable']) .metric-bar-value {
+  font: var(--mat-sys-label-large);
+  letter-spacing: var(--mat-sys-label-large-tracking);
+}
+
+:host([density='micro']) .metric-bar-label,
+:host([density='micro']) .metric-bar-value {
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+}
+
+:host([layout='stacked'][density='micro']) .metric-bar-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--mat-sys-on-surface);
+}
+
+:host([layout='stacked'][density='micro']) .metric-bar-value {
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--mat-sys-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,18 @@
+@if (stats().length) {
+  <div class="histogram-header">
+    <span class="histogram-name">{{ metric()?.name }}</span>
+    @if (metric()?.occurrences; as occurrences) {
+      <span class="histogram-count">
+        {{ occurrences }} {{ occurrences === 1 ? 'occurrence' : 'occurrences' }}
+      </span>
+    }
+  </div>
+  <dl class="histogram-stats">
+    @for (stat of stats(); track stat.label) {
+      <div class="histogram-stat">
+        <dt>{{ stat.label }}</dt>
+        <dd>{{ stat.value }}</dd>
+      </div>
+    }
+  </dl>
+}

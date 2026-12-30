@@ -1,0 +1,49 @@
+:host {
+  display: block;
+  max-width: 520px;
+  color: var(--mat-sys-on-surface);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.histogram-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.histogram-name {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.histogram-count {
+  flex-shrink: 0;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--mat-sys-secondary-container);
+  color: var(--mat-sys-on-secondary-container);
+}
+
+.histogram-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  margin: 4px 0;
+}
+
+.histogram-stat {
+  display: flex;
+  gap: 4px;
+
+  dt {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  dd {
+    margin: 0;
+    font-weight: 500;
+  }
+}

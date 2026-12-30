@@ -37,6 +37,7 @@ xprof_ng_module(
 xprof_ng_module(
     name = "trace_viewer_container",
     srcs = [
+        "duration_histogram.ts",
         "empty_drawer_state.ts",
         "feature_onboarding_tour.ts",
         "hlo_mini_graph.ts",
@@ -47,10 +48,12 @@ xprof_ng_module(
         "trace_viewer_utils.ts",
     ],
     assets = [
+        ":duration_histogram_css",
         ":empty_drawer_state_css",
         ":feature_onboarding_tour_css",
         ":right_side_panel_rail_css",
         ":trace_viewer_container_css",
+        "duration_histogram.ng.html",
         "empty_drawer_state.ng.html",
         "feature_onboarding_tour.ng.html",
         "right_side_panel_rail.ng.html",
@@ -92,6 +95,12 @@ sass_binary(
     name = "comments_panel_css",
     src = "comments_panel.scss",
     # stack = True,
+    sourcemap = False,
+)
+
+sass_binary(
+    name = "duration_histogram_css",
+    src = "duration_histogram.scss",
     sourcemap = False,
 )
 

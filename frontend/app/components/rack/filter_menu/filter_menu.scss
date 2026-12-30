@@ -1,0 +1,356 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Filter Menu Container & Surface Overrides
+// The trigger lives elsewhere and the menu renders in an overlay, so the host
+// must not take up space in the trigger's flex row.
+:host {
+  display: contents;
+}
+
+.rack-filter-menu-surface {
+  display: flex;
+  flex-direction: column;
+  width: 280px;
+  min-width: 260px;
+  max-width: 340px;
+  background-color: var(--mat-sys-surface-container);
+  color: var(--mat-sys-on-surface);
+  // Negate default mat-menu-content vertical padding so sticky header & footer flush cleanly
+  margin: calc(-1 * var(--spacing-2)) 0;
+  overflow: hidden;
+}
+
+.rack-filter-menu-surface.compact {
+  width: auto;
+  min-width: 200px;
+}
+
+.rack-filter-menu-surface.micro {
+  width: auto;
+  min-width: 112px;
+}
+
+// 1. Sticky Full-Width Flat Search Header
+.filter-menu-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  background-color: var(--mat-sys-surface-container);
+}
+
+.search-input-container {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  width: 100%;
+  height: 40px;
+  padding: 0 var(--spacing-3);
+  box-sizing: border-box;
+  border: none;
+  border-radius: 0;
+  border-bottom: 1px solid var(--mat-sys-outline-variant);
+  background-color: transparent;
+}
+
+.search-input-container:focus-within {
+  outline: none;
+}
+
+.search-icon {
+  color: var(--mat-sys-on-surface-variant);
+  flex-shrink: 0;
+  // Align optical left edge with subheader text and row selection indicators
+  margin-left: -2px;
+}
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-body-medium);
+  letter-spacing: var(--mat-sys-body-medium-tracking);
+}
+
+.search-input::placeholder {
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.clear-search-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xl);
+  background: transparent;
+  color: var(--mat-sys-on-surface-variant);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.clear-search-btn:hover {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+  color: var(--mat-sys-on-surface);
+}
+
+// Quick Selection Summary Bar inside Header
+.filter-menu-subheader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--spacing-1) var(--spacing-3);
+  border-bottom: 1px solid var(--mat-sys-outline-variant);
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.subheader-action-btn {
+  padding: 2px var(--spacing-1);
+  margin-right: calc(-1 * var(--spacing-1));
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--mat-sys-primary);
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  cursor: pointer;
+}
+
+.subheader-action-btn:hover {
+  background-color: color-mix(in srgb, var(--mat-sys-primary) 8%, transparent);
+}
+
+// 2. Scrollable Options List Body.
+// Note: mat-menu renders this template in an overlay outside the host, so
+// state selectors must target classes on .rack-filter-menu-surface, never
+// :host([...]). Short, non-searchable menus show every option (no cap).
+.filter-menu-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  overflow: hidden auto;
+  padding: var(--spacing-1) 0;
+}
+
+.filter-menu-header + .filter-menu-list {
+  padding-top: 0;
+}
+
+.filter-menu-list:has(+ .filter-menu-footer) {
+  padding-bottom: 0;
+}
+
+.filter-menu-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.filter-menu-list::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.filter-menu-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.filter-menu-list::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface-variant) 20%, transparent);
+  border-radius: var(--radius-xl);
+}
+
+.filter-menu-list::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface-variant) 36%, transparent);
+}
+
+.rack-filter-menu-surface.unbounded .filter-menu-list {
+  max-height: none;
+}
+
+.filter-option-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  width: 100%;
+  min-height: 40px;
+  padding: var(--spacing-1) var(--spacing-3);
+  border: none;
+  background: transparent;
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-body-medium);
+  letter-spacing: var(--mat-sys-body-medium-tracking);
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+.rack-filter-menu-surface.compact .filter-option-row {
+  gap: var(--spacing-2);
+  min-height: 28px;
+  padding: 0 var(--spacing-3);
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+}
+
+.rack-filter-menu-surface.micro .filter-option-row {
+  gap: var(--spacing-1);
+  min-height: 24px;
+  padding: 0 var(--spacing-2);
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+}
+
+.rack-filter-menu-surface.compact .selection-indicator,
+.rack-filter-menu-surface.micro .selection-indicator {
+  font-size: var(--rack-icon-size-sm);
+  width: var(--rack-icon-size-sm);
+  height: var(--rack-icon-size-sm);
+  line-height: var(--rack-icon-size-sm);
+}
+
+.filter-option-row:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+}
+
+.filter-option-row.is-selected {
+  background-color: color-mix(in srgb, var(--mat-sys-primary) 8%, transparent);
+}
+
+.filter-option-row:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.selection-indicator {
+  color: var(--mat-sys-on-surface-variant);
+  flex-shrink: 0;
+  // check_box / check glyphs carry ~2px of built-in side bearing; pull them
+  // left so the visible box sits as far from the menu edge as the counts.
+  margin-left: -2px;
+}
+
+.filter-option-row.is-selected .selection-indicator {
+  color: var(--mat-sys-primary);
+  font-variation-settings: var(--rack-icon-settings-md-filled);
+}
+
+.option-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.option-count {
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  color: var(--mat-sys-on-surface-variant);
+  flex-shrink: 0;
+}
+
+// Empty State ("No items match your search")
+.filter-menu-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-2);
+  padding: var(--spacing-6) var(--spacing-4);
+  text-align: center;
+  color: var(--mat-sys-on-surface-variant);
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+}
+
+// 3. Staged Action Footer (Cancel / Apply)
+.filter-menu-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--spacing-2);
+  padding: var(--spacing-2) var(--spacing-3);
+  background-color: var(--mat-sys-surface-container);
+  border-top: 1px solid var(--mat-sys-outline-variant);
+}
+
+// Canonical Google Symbols Shield
+mat-icon {
+  font-family: 'Google Symbols', 'Material Symbols Outlined', sans-serif;
+  font-variation-settings: var(--rack-icon-settings-md);
+  font-size: var(--rack-icon-size-md);
+  width: var(--rack-icon-size-md);
+  height: var(--rack-icon-size-md);
+  line-height: var(--rack-icon-size-md);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  display: inline-block;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: 'liga';
+}
+
+// Optional leading "All" row and mid-list group dividers
+.all-option-divider,
+.option-group-divider {
+  height: 0;
+  margin: var(--spacing-1) 0;
+  border-top: 1px solid var(--mat-sys-outline-variant);
+}
+
+// Section heading (e.g. `Sort by`) above a run of options.
+.option-section-label {
+  padding: var(--spacing-1) var(--spacing-3) 0;
+  color: var(--mat-sys-on-surface-variant);
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+}
+
+// Optional muted description after the label. When any option has one,
+// labels share a fixed-width column (36px fits 3- and 4-letter codes like TVPU)
+// so descriptions line up.
+.option-primary.has-description {
+  display: inline-block;
+  min-width: calc(var(--spacing-8) + var(--spacing-1));
+}
+
+.option-description {
+  margin-left: var(--spacing-2);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.filter-option-row:focus-visible {
+  outline: 2px solid var(--mat-sys-primary);
+  outline-offset: -2px;
+}

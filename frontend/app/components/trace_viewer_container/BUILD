@@ -3,6 +3,11 @@ load("//defs:defs.bzl", "sass_binary", "xprof_ng_module")
 package(default_visibility = ["//frontend:internal"])
 
 xprof_ng_module(
+    name = "canvas_match",
+    srcs = ["canvas_match.ts"],
+)
+
+xprof_ng_module(
     name = "time_utils",
     srcs = ["time_utils.ts"],
 )
@@ -18,6 +23,7 @@ xprof_ng_module(
         "comments_panel.ng.html",
     ],
     deps = [
+        ":canvas_match",
         ":time_utils",
         "//:node_modules/@angular/core",
         "//:node_modules/@angular/forms",

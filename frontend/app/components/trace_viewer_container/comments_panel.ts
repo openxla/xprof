@@ -37,7 +37,13 @@ import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 
+import {
+  CANVAS_MATCH_TOLERANCE_US,
+  normalizeCanvasTimeRange,
+} from './canvas_match';
 import {formatTimeUs} from './time_utils';
+
+export {CANVAS_MATCH_TOLERANCE_US, normalizeCanvasTimeRange};
 
 /** Which threads the Comments panel lists. */
 export type CommentFilter = 'open' | 'resolved';
@@ -532,9 +538,6 @@ export function saveStoredComments(
   return writeStorageItem(key, JSON.stringify(comments));
 }
 
-/** Microsecond tolerance when matching canvas time ranges and bookmarks. */
-export const CANVAS_MATCH_TOLERANCE_US = 1e-6;
-
 /** Canvas-originated time range payload emitted from WASM. */
 export declare interface CanvasTimeRangeInput {
   readonly startUs: number;
@@ -559,16 +562,6 @@ export interface CanvasSyncResult {
   readonly saved: boolean;
   readonly previous: readonly CommentThread[];
   readonly threads: CommentThread[];
-}
-
-/** Orders the endpoints of a canvas selection regardless of drag direction. */
-export function normalizeCanvasTimeRange(
-  range: CanvasTimeRangeInput,
-): CanvasTimeRangeInput {
-  return {
-    startUs: Math.min(range.startUs, range.endUs),
-    endUs: Math.max(range.startUs, range.endUs),
-  };
 }
 
 /** Returns whether two time ranges match within canvas floating-point tolerance. */

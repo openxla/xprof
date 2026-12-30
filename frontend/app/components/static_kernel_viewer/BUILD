@@ -54,6 +54,7 @@ xprof_ng_module(
     name = "kernel_minimap",
     srcs = [
         "kernel_minimap.ts",
+        "kernel_minimap_markers.ts",
     ],
     assets = [
         ":kernel_minimap_css",
@@ -65,6 +66,7 @@ xprof_ng_module(
         "@org_xprof//frontend/app/common/angular:angular_material_button",
         "@org_xprof//frontend/app/common/angular:angular_material_icon",
         "@org_xprof//frontend/app/common/angular:angular_material_tooltip",
+        "@org_xprof//frontend/app/components/trace_viewer_container:canvas_match",
     ],
 )
 

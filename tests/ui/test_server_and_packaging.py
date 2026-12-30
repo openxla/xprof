@@ -2157,6 +2157,209 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
 
+  def test_theme_surface_and_rack_button_invariants(self) -> None:
+    """Verifies luminance, contrast, pill-radius checks, and GM3 test list."""
+    self.assertAlmostEqual(
+        invariants.relative_luminance((0, 0, 0)), 0.0, places=5
+    )
+    self.assertAlmostEqual(
+        invariants.relative_luminance((255, 255, 255)), 1.0, places=5
+    )
+    self.assertAlmostEqual(
+        invariants.contrast_ratio((255, 255, 255), (0, 0, 0)), 21.0, places=2
+    )
+    self.assertLess(
+        invariants.contrast_ratio((74, 74, 74), (25, 28, 32)), 3.0
+    )
+
+    class _EvalPage:
+
+      def __init__(self, result: object) -> None:
+        self._result = result
+        self.calls: list[tuple[str, object]] = []
+
+      def evaluate(self, script: str, arg: object = None) -> object:
+        self.calls.append((script, arg))
+        if isinstance(self._result, Exception):
+          raise self._result
+        return self._result
+
+    dark_page = _EvalPage([
+        [20, 18, 24],
+        [
+            ["mat-card", [25, 28, 32], 300, 100],
+            ["mat-card.leak", [255, 255, 255], 300, 100],
+        ],
+        [
+            ["h3", "Good", [230, 225, 229], [25, 28, 32]],
+            ["li.primary-content", "Dim", [74, 74, 74], [25, 28, 32]],
+        ],
+    ])
+    violations = invariants.check_dark_surface_invariants(dark_page)
+    self.assertEqual(len(violations), 2)
+    self.assertIn("White/bright card leak in mat-card.leak", violations[0])
+    self.assertIn("Low contrast text in li.primary-content", violations[1])
+
+    light_page = _EvalPage([
+        [20, 18, 24],
+        [
+            ["mat-card", [255, 255, 255], 300, 100],
+            ["mat-card.dark-theme", [25, 28, 32], 300, 100],
+        ],
+        [
+            ["h3", "Good", [32, 33, 36], [255, 255, 255]],
+            ["p", "Faint", [225, 225, 225], [255, 255, 255]],
+        ],
+    ])
+    light_fail = invariants.check_light_surface_invariants(light_page)
+    self.assertEqual(light_page.calls[0][1], 200)
+    self.assertEqual(len(light_fail), 3)
+    self.assertIn("Light root surface", light_fail[0])
+    self.assertIn("Dark card leak in mat-card.dark-theme", light_fail[1])
+    self.assertIn("Low contrast text in p", light_fail[2])
+
+    nav_page = _EvalPage(invariants.PlaywrightError("Frame was detached"))
+    self.assertEqual(invariants.check_dark_surface_invariants(nav_page), [])
+    self.assertEqual(invariants.check_light_surface_invariants(nav_page), [])
+    self.assertEqual(invariants.check_rack_button_pill_geometry(nav_page), [])
+
+    btn_page = _EvalPage([
+        ["Export", 140, 32, [28, 28, 28, 28]],
+        ["Square", 100, 32, [4, 4, 4, 4]],
+        ["Zero", 0, 32, [28, 28, 28, 28]],
+    ])
+    btn_violations = invariants.check_rack_button_pill_geometry(btn_page)
+    self.assertEqual(len(btn_violations), 2)
+    self.assertIn("not pill-shaped", btn_violations[0])
+    self.assertIn("collapsed geometry", btn_violations[1])
+    self.assertEqual(
+        len(
+            invariants.check_rack_button_pill_geometry(
+                _EvalPage([]), require_present=True
+            )
+        ),
+        1,
+    )
+
+    toggle_page = _EvalPage(True)
+    self.assertTrue(invariants.is_gm3_active(toggle_page))
+    invariants.set_root_dark_theme(toggle_page, True)
+    invariants.set_root_dark_theme(toggle_page, False)
+    self.assertEqual([arg for _, arg in toggle_page.calls[1:]], [True, False])
+
+    conftest_mod = self._load_isolated_conftest()
+    gm3_mod = self._load_isolated_ui_module(
+        "test_gm3_and_dark_mode.py", conftest_mod
+    )
+    self.assertEqual(
+        {
+            spec.tag
+            for spec in gm3_mod.CORE_TOOL_SPECS
+            if spec.require_rack_button
+        },
+        {"framework_op_stats", "roofline_model", "hlo_stats"},
+    )
+
+    # Verify XPROF_REQUIRE_GM3=1 fails when GM3 is inactive, while default skips
+    # pre-land, and active GM3 forwards require_rack_button and calls
+    # assert_healthy on light, dark, and restored light phases.
+    fake_page = mock.MagicMock()
+    fake_errors = mock.MagicMock()
+    fake_open = mock.MagicMock(return_value="tpu-training")
+    csv_spec = next(
+        spec
+        for spec in gm3_mod.CORE_TOOL_SPECS
+        if spec.tag == "framework_op_stats"
+    )
+    with (
+        mock.patch.object(gm3_mod, "assert_component_geometry"),
+        mock.patch.object(gm3_mod, "assert_healthy") as mock_healthy,
+        mock.patch.object(
+            invariants, "check_light_surface_invariants", return_value=[]
+        ),
+        mock.patch.object(
+            invariants, "check_dark_surface_invariants", return_value=[]
+        ),
+        mock.patch.object(
+            invariants, "check_rack_button_pill_geometry", return_value=[]
+        ) as mock_pill,
+        mock.patch.object(invariants, "set_root_dark_theme"),
+        mock.patch.object(invariants, "is_gm3_active", return_value=False),
+        mock.patch.dict(os.environ, {"XPROF_REQUIRE_GM3": "1"}, clear=False),
+    ):
+      with self.assertRaisesRegex(AssertionError, "XPROF_REQUIRE_GM3=1"):
+        gm3_mod.test_gm3_light_and_dark_invariants(
+            fake_page, fake_open, fake_errors, csv_spec
+        )
+      mock_pill.assert_not_called()
+      self.assertEqual(mock_healthy.call_count, 1)
+
+    class _SkipError(Exception):
+      pass
+
+    with (
+        mock.patch.object(gm3_mod, "assert_component_geometry"),
+        mock.patch.object(gm3_mod, "assert_healthy"),
+        mock.patch.object(
+            invariants, "check_light_surface_invariants", return_value=[]
+        ),
+        mock.patch.object(invariants, "is_gm3_active", return_value=False),
+        mock.patch.object(gm3_mod.pytest, "skip", side_effect=_SkipError),
+        mock.patch.dict(os.environ, {"XPROF_REQUIRE_GM3": ""}, clear=False),
+    ):
+      with self.assertRaises(_SkipError):
+        gm3_mod.test_gm3_light_and_dark_invariants(
+            fake_page, fake_open, fake_errors, csv_spec
+        )
+
+    with (
+        mock.patch.object(gm3_mod, "assert_component_geometry"),
+        mock.patch.object(gm3_mod, "assert_healthy") as mock_healthy,
+        mock.patch.object(
+            invariants, "check_light_surface_invariants", return_value=[]
+        ),
+        mock.patch.object(
+            invariants, "check_dark_surface_invariants", return_value=[]
+        ),
+        mock.patch.object(
+            invariants, "check_rack_button_pill_geometry", return_value=[]
+        ) as mock_pill,
+        mock.patch.object(invariants, "set_root_dark_theme"),
+        mock.patch.object(invariants, "is_gm3_active", return_value=True),
+    ):
+      gm3_mod.test_gm3_light_and_dark_invariants(
+          fake_page, fake_open, fake_errors, csv_spec
+      )
+      self.assertEqual(
+          mock_pill.call_args_list,
+          [
+              mock.call(fake_page, require_present=True),
+              mock.call(fake_page, require_present=True),
+          ],
+      )
+      self.assertEqual(
+          [call.args[2] for call in mock_healthy.call_args_list],
+          [
+              "framework_op_stats light",
+              "framework_op_stats dark",
+              "framework_op_stats restored light",
+          ],
+      )
+
+    self.assertEqual(
+        [spec.tag for spec in gm3_mod.CORE_TOOL_SPECS],
+        [
+            "overview_page",
+            "memory_profile",
+            "pod_viewer",
+            "framework_op_stats",
+            "input_pipeline_analyzer",
+            "op_profile",
+            "roofline_model",
+            "hlo_stats",
+        ],
+    )
+
 
 if __name__ == "__main__":
   if absltest is not None:

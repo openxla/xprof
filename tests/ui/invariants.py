@@ -19,6 +19,7 @@
 from collections.abc import Sequence
 import importlib
 import re
+from typing import Any
 
 try:
   sync_api = importlib.import_module("playwright.sync_api")
@@ -612,3 +613,407 @@ def assert_page_invariants(
   violations.extend(check_svg_geometry_deep(page))
   violations.extend(run_cell_invariants(page, max_cells))
   assert not violations, format_violations(page.url, violations)
+
+
+RgbColor = tuple[float, float, float]
+
+_IS_GM3_ACTIVE_JS = """
+() => {
+  const root = document.documentElement;
+  const mainPage = document.querySelector('main-page');
+  return Boolean(
+      root?.classList.contains('xprof-gm3') ||
+      mainPage?.classList.contains('xprof-gm3')
+  );
+}
+"""
+
+_SET_ROOT_DARK_THEME_JS = """
+enabled => {
+  const root = document.documentElement;
+  root.classList.toggle('dark-theme', Boolean(enabled));
+  if (enabled) {
+    root.setAttribute('data-theme', 'dark');
+  } else {
+    root.removeAttribute('data-theme');
+  }
+}
+"""
+
+_SAMPLE_THEME_SURFACES_JS = """
+maxTextSamples => {
+  const parseRgba = raw => {
+    const rgb = (raw || '').match(
+        /rgba?\\(([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:\\s*[,/]\\s*([\\d.]+))?\\)/
+    );
+    if (rgb) {
+      return [+rgb[1], +rgb[2], +rgb[3], rgb[4] === undefined ? 1 : +rgb[4]];
+    }
+    const srgb = (raw || '').match(
+        /color\\(srgb\\s+([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)(?:\\s*\\/\\s*([\\d.]+))?\\)/
+    );
+    if (srgb) {
+      return [
+        +srgb[1] * 255, +srgb[2] * 255, +srgb[3] * 255,
+        srgb[4] === undefined ? 1 : +srgb[4],
+      ];
+    }
+    return null;
+  };
+  const blend = (fg, bg) => [
+    fg[0] * fg[3] + bg[0] * (1 - fg[3]),
+    fg[1] * fg[3] + bg[1] * (1 - fg[3]),
+    fg[2] * fg[3] + bg[2] * (1 - fg[3]),
+    1,
+  ];
+  const effectiveBg = el => {
+    const chain = [];
+    for (let cur = el; cur; cur = cur.parentElement) {
+      const parsed = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (parsed && parsed[3] > 0) {
+        chain.push(parsed);
+        if (parsed[3] >= 0.999) break;
+      }
+    }
+    let acc = [255, 255, 255, 1];
+    for (let i = chain.length - 1; i >= 0; i--) acc = blend(chain[i], acc);
+    return [acc[0], acc[1], acc[2]];
+  };
+  const isVisible = el => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return false;
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const style = getComputedStyle(cur);
+      if (style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          parseFloat(style.opacity) <= 0) {
+        return false;
+      }
+      if (cur !== el && style.overflow === 'hidden') {
+        const curRect = cur.getBoundingClientRect();
+        if (curRect.width <= 1 || curRect.height <= 1) return false;
+      }
+    }
+    return true;
+  };
+  const describe = el => {
+    const tag = el.tagName.toLowerCase();
+    const cls = typeof el.className === 'string'
+        ? el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+        : '';
+    return cls ? `${tag}.${cls}` : tag;
+  };
+  const rootTarget = document.body || document.documentElement;
+  const rootBg = effectiveBg(rootTarget);
+  const cards = [];
+  const cardSelector =
+      'mat-card, .mat-mdc-card, .dashboard-card, .metric-card, ' +
+      'mat-expansion-panel, .mat-expansion-panel, ' +
+      'mat-sidenav-container, mat-sidenav-content, mat-sidenav, mat-toolbar';
+  for (const el of document.querySelectorAll(cardSelector)) {
+    if (!isVisible(el)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 24) continue;
+    cards.push([describe(el), effectiveBg(el), rect.width, rect.height]);
+  }
+  const texts = [];
+  if (maxTextSamples > 0) {
+    const prioritySelector =
+        'h1, h2, h3, h4, p, mat-card-title, mat-card-subtitle, ' +
+        '.mat-mdc-card-title, .primary-content, mat-label, label, ' +
+        'th, .google-visualization-table-th';
+    const tableCellSelector = 'td, .google-visualization-table-td';
+    const skipSelector =
+        '[aria-hidden="true"], .cdk-visually-hidden, .sr-only, ' +
+        '[aria-label] > table, ' +
+        '[disabled], [aria-disabled="true"], .mat-mdc-button-disabled, ' +
+        '.mat-form-field-disabled, .mdc-text-field--disabled';
+    const seen = new Set();
+    const collectCandidates = selector => {
+      const out = [];
+      for (const el of document.querySelectorAll(selector)) {
+        if (seen.has(el) || el.closest(skipSelector)) continue;
+        seen.add(el);
+        let directText = '';
+        for (const node of el.childNodes) {
+          if (node.nodeType === Node.TEXT_NODE) {
+            directText += node.textContent || '';
+          }
+        }
+        directText = directText.trim();
+        if (!directText || directText.length > 120) continue;
+        out.push([el, directText]);
+      }
+      return out;
+    };
+    const sampleCandidates = (candidates, budget) => {
+      if (budget <= 0 || !candidates.length) return;
+      const total = candidates.length;
+      const target = Math.min(total, budget);
+      const used = new Set();
+      const tryRecord = idx => {
+        if (used.has(idx) || texts.length >= maxTextSamples) return false;
+        used.add(idx);
+        const [el, directText] = candidates[idx];
+        if (!isVisible(el)) return false;
+        const style = getComputedStyle(el);
+        if (parseFloat(style.fontSize) < 6 || parseFloat(style.opacity) < 0.2) {
+          return false;
+        }
+        const fg = parseRgba(style.color);
+        if (!fg || fg[3] < 0.2) return false;
+        const bg = effectiveBg(el);
+        const compositedFg = blend(fg, [...bg, 1]);
+        texts.push([
+          describe(el),
+          directText.slice(0, 40),
+          [compositedFg[0], compositedFg[1], compositedFg[2]],
+          bg,
+        ]);
+        return true;
+      };
+      if (total <= target) {
+        for (let i = 0; i < total && texts.length < maxTextSamples; i++) {
+          tryRecord(i);
+        }
+        return;
+      }
+      const denom = target > 1 ? target - 1 : 1;
+      for (let i = 0; i < target && texts.length < maxTextSamples; i++) {
+        const base = Math.floor((i * (total - 1)) / denom);
+        if (!tryRecord(base)) {
+          const nextBase = i + 1 < target
+              ? Math.floor(((i + 1) * (total - 1)) / denom)
+              : total;
+          let recorded = false;
+          for (let j = base + 1; j < nextBase; j++) {
+            if (tryRecord(j)) {
+              recorded = true;
+              break;
+            }
+          }
+          if (!recorded && i > 0) {
+            const prevBase = Math.floor(((i - 1) * (total - 1)) / denom);
+            for (let j = base - 1; j > prevBase; j--) {
+              if (tryRecord(j)) break;
+            }
+          }
+        }
+      }
+    };
+    const priorityCandidates = collectCandidates(prioritySelector);
+    const tableCandidates = collectCandidates(tableCellSelector);
+    const reservedForTable = Math.min(
+        tableCandidates.length,
+        Math.floor(maxTextSamples / 2),
+    );
+    const priorityBudget = Math.min(
+        priorityCandidates.length,
+        Math.max(1, maxTextSamples - reservedForTable),
+    );
+    sampleCandidates(priorityCandidates, priorityBudget);
+    sampleCandidates(tableCandidates, maxTextSamples - texts.length);
+  }
+  return [rootBg, cards, texts];
+}
+"""
+
+_SAMPLE_RACK_BUTTONS_JS = """
+() => {
+  const isHidden = (el) => {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const s = getComputedStyle(cur);
+      if (s.display === 'none' || s.visibility === 'hidden' ||
+          parseFloat(s.opacity) <= 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const out = [];
+  for (const host of document.querySelectorAll('rack-button')) {
+    const target = host.querySelector('button, .rack-btn') || host;
+    if (isHidden(target)) {
+      continue;
+    }
+    const style = getComputedStyle(target);
+    const rect = target.getBoundingClientRect();
+    const radii = [
+      parseFloat(style.borderTopLeftRadius) || 0,
+      parseFloat(style.borderTopRightRadius) || 0,
+      parseFloat(style.borderBottomRightRadius) || 0,
+      parseFloat(style.borderBottomLeftRadius) || 0,
+    ];
+    const label = (host.getAttribute('aria-label') ||
+                   target.getAttribute('aria-label') ||
+                   host.innerText || '').trim().replace(/\\s+/g, ' ');
+    out.push([label.slice(0, 40), rect.width, rect.height, radii]);
+  }
+  return out;
+}
+"""
+
+
+def _linearize_channel(channel: float) -> float:
+  """Converts an 8-bit sRGB channel in [0, 255] to linear light intensity."""
+  srgb = max(0.0, min(255.0, float(channel))) / 255.0
+  return srgb / 12.92 if srgb <= 0.04045 else ((srgb + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(rgb: RgbColor) -> float:
+  """Computes WCAG 2.1 relative luminance in [0.0, 1.0] for an 8-bit RGB tuple."""
+  return (
+      0.2126 * _linearize_channel(rgb[0])
+      + 0.7152 * _linearize_channel(rgb[1])
+      + 0.0722 * _linearize_channel(rgb[2])
+  )
+
+
+def contrast_ratio(fg_rgb: RgbColor, bg_rgb: RgbColor) -> float:
+  """Computes WCAG 2.1 contrast ratio in [1.0, 21.0] between two RGB colors."""
+  lum_fg = relative_luminance(fg_rgb)
+  lum_bg = relative_luminance(bg_rgb)
+  lighter = max(lum_fg, lum_bg)
+  darker = min(lum_fg, lum_bg)
+  return (lighter + 0.05) / (darker + 0.05)
+
+
+def is_gm3_active(page: Page) -> bool:
+  """Returns whether the opt-in `.xprof-gm3` root class is active on `page`."""
+  return bool(page.evaluate(_IS_GM3_ACTIVE_JS))
+
+
+def set_root_dark_theme(page: Page, enabled: bool) -> None:
+  """Toggles root `dark-theme` and `data-theme="dark"` on `<html>`."""
+  page.evaluate(_SET_ROOT_DARK_THEME_JS, enabled)
+
+
+def _to_rgb(raw: Sequence[Any]) -> RgbColor:
+  return (float(raw[0]), float(raw[1]), float(raw[2]))
+
+
+def _fmt_rgb(rgb: RgbColor) -> str:
+  return f"rgb({round(rgb[0])}, {round(rgb[1])}, {round(rgb[2])})"
+
+
+def _check_text_contrast(
+    texts: Sequence[Any], min_text_contrast: float
+) -> list[str]:
+  """Flags sampled text entries below `min_text_contrast`."""
+  violations: list[str] = []
+  for label, snippet, fg_raw, bg_raw in texts:
+    fg_rgb = _to_rgb(fg_raw)
+    bg_rgb = _to_rgb(bg_raw)
+    ratio = contrast_ratio(fg_rgb, bg_rgb)
+    if ratio < min_text_contrast:
+      violations.append(
+          f"Low contrast text in {label} ({snippet!r}): {ratio:.2f} <"
+          f" {min_text_contrast:.2f} ({_fmt_rgb(fg_rgb)} on {_fmt_rgb(bg_rgb)})"
+      )
+  return violations
+
+
+def check_light_surface_invariants(
+    page: Page,
+    min_surface_luminance: float = 0.7,
+    min_card_luminance: float = 0.55,
+    min_text_contrast: float = 3.0,
+    max_text_samples: int = 200,
+) -> list[str]:
+  """Flags dark root/card leaks and low-contrast text in light mode."""
+  try:
+    root_raw, cards, texts = page.evaluate(
+        _SAMPLE_THEME_SURFACES_JS, max_text_samples
+    )
+  except PlaywrightError as err:
+    if _is_transient_eval_error(err):
+      return []
+    raise
+  violations: list[str] = []
+  root_bg = _to_rgb(root_raw)
+  root_lum = relative_luminance(root_bg)
+  if root_lum < min_surface_luminance:
+    violations.append(
+        f"Light root surface {_fmt_rgb(root_bg)} luminance {root_lum:.3f} <"
+        f" {min_surface_luminance:.2f}"
+    )
+  for label, bg_raw, width, height in cards:
+    card_bg = _to_rgb(bg_raw)
+    card_lum = relative_luminance(card_bg)
+    if card_lum < min_card_luminance:
+      violations.append(
+          f"Dark card leak in {label} ({width:.0f}x{height:.0f}px):"
+          f" {_fmt_rgb(card_bg)} luminance {card_lum:.3f} <"
+          f" {min_card_luminance:.2f}"
+      )
+  violations.extend(_check_text_contrast(texts, min_text_contrast))
+  return violations
+
+
+def check_dark_surface_invariants(
+    page: Page,
+    max_surface_luminance: float = 0.2,
+    max_card_luminance: float = 0.45,
+    min_text_contrast: float = 3.0,
+    max_text_samples: int = 200,
+) -> list[str]:
+  """Flags bright root/card leaks and low-contrast text in dark mode."""
+  try:
+    root_raw, cards, texts = page.evaluate(
+        _SAMPLE_THEME_SURFACES_JS, max_text_samples
+    )
+  except PlaywrightError as err:
+    if _is_transient_eval_error(err):
+      return []
+    raise
+  violations: list[str] = []
+  root_bg = _to_rgb(root_raw)
+  root_lum = relative_luminance(root_bg)
+  if root_lum > max_surface_luminance:
+    violations.append(
+        f"Dark root surface {_fmt_rgb(root_bg)} luminance {root_lum:.3f} >"
+        f" {max_surface_luminance:.2f}"
+    )
+  for label, bg_raw, width, height in cards:
+    card_bg = _to_rgb(bg_raw)
+    card_lum = relative_luminance(card_bg)
+    if card_lum > max_card_luminance:
+      violations.append(
+          f"White/bright card leak in {label} ({width:.0f}x{height:.0f}px):"
+          f" {_fmt_rgb(card_bg)} luminance {card_lum:.3f} >"
+          f" {max_card_luminance:.2f}"
+      )
+  violations.extend(_check_text_contrast(texts, min_text_contrast))
+  return violations
+
+
+def check_rack_button_pill_geometry(
+    page: Page, require_present: bool = False
+) -> list[str]:
+  """Flags visible `<rack-button>` controls that collapse or lack pill radii."""
+  try:
+    buttons = page.evaluate(_SAMPLE_RACK_BUTTONS_JS)
+  except PlaywrightError as err:
+    if _is_transient_eval_error(err):
+      return []
+    raise
+  if require_present and not buttons:
+    return ["Expected at least one visible <rack-button>, found none"]
+  violations: list[str] = []
+  for label, width, height, radii in buttons:
+    name = f"<rack-button {label!r}>" if label else "<rack-button>"
+    width_px = float(width)
+    height_px = float(height)
+    if width_px <= 0 or height_px <= 0:
+      violations.append(
+          f"{name} collapsed geometry: {width_px:.0f}x{height_px:.0f}px"
+      )
+      continue
+    min_radius = height_px / 2.0 - 1.0
+    parsed_radii = [float(r) for r in radii]
+    if min(parsed_radii) < min_radius:
+      violations.append(
+          f"{name} is not pill-shaped: min radius {min(parsed_radii):.1f}px <"
+          f" {min_radius:.1f}px (height {height_px:.0f}px)"
+      )
+  return violations

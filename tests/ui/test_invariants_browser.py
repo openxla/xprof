@@ -23,6 +23,7 @@ from PIL import Image
 from playwright.sync_api import expect
 from playwright.sync_api import Page
 
+from tests.ui import invariants
 from tests.ui.conftest import BrowserErrors
 from tests.ui.invariants import check_no_horizontal_overflow
 from tests.ui.invariants import check_no_sidenav_overlap
@@ -195,3 +196,135 @@ def test_sxs_report_interactive_tabs_modes_slider_and_approval(
       == wp_diff.diff_hash
   )
   browser_errors.assert_clean("sxs_report_interactive")
+
+
+def test_dark_surface_and_rack_button_invariants_in_chromium(
+    page: Page, browser_errors: BrowserErrors
+) -> None:
+  """Verifies GM3 dark-surface, contrast, and pill-button checks in Chromium."""
+  page.set_viewport_size({"width": 800, "height": 600})
+  page.set_content("""
+    <html class="xprof-gm3" style="background: rgb(255, 255, 255)">
+      <body style="margin: 0; background: transparent">
+        <div class="dark-theme">Legacy Overview Card Header</div>
+        <mat-card style="display: block; width: 300px; height: 100px;
+                         background: rgb(255, 255, 255)">
+          <h3 style="color: rgb(32, 33, 36)">Healthy Light Heading</h3>
+        </mat-card>
+      </body>
+    </html>
+  """)
+  assert invariants.is_gm3_active(page)
+  assert not invariants.check_light_surface_invariants(page)
+
+  page.set_content("""
+    <html class="xprof-gm3" style="background: rgb(255, 255, 255)">
+      <body style="margin: 0; background: transparent">
+        <mat-card class="dark-theme"
+                  style="display: block; width: 300px; height: 100px;
+                         background: rgb(25, 28, 32)">
+          <h3 style="color: rgb(230, 225, 229)">Leaked Dark Card</h3>
+        </mat-card>
+        <p style="color: rgb(225, 225, 225)">Low contrast light</p>
+      </body>
+    </html>
+  """)
+  light_violations = invariants.check_light_surface_invariants(page)
+  assert any("Dark card leak" in v for v in light_violations)
+  assert any("Low contrast light" in v for v in light_violations)
+
+  page.set_content("""
+    <html class="xprof-gm3 dark-theme" data-theme="dark"
+          style="background: rgb(20, 18, 24)">
+      <body style="margin: 0; background: transparent; color: rgb(230,225,229)">
+        <mat-card style="display: block; width: 300px; height: 100px;
+                         background: rgb(25, 28, 32)">
+          <h3 style="color: rgb(230, 225, 229)">Healthy Heading</h3>
+        </mat-card>
+        <rack-button aria-label="Export">
+          <button style="height: 32px; width: 120px; border-radius: 28px">
+            Export
+          </button>
+        </rack-button>
+      </body>
+    </html>
+  """)
+  assert not invariants.check_dark_surface_invariants(page)
+  assert not invariants.check_rack_button_pill_geometry(
+      page, require_present=True
+  )
+
+  page.set_content("""
+    <html style="background: rgb(250, 250, 250)">
+      <body style="margin: 0">
+        <mat-card style="display: block; width: 200px; height: 80px;
+                         background: rgb(255, 255, 255)">
+          <p style="color: rgb(220, 220, 220)">Low contrast</p>
+        </mat-card>
+        <div style="background: rgb(25, 28, 32); padding: 8px">
+          <p class="primary-content" style="color: rgb(74, 74, 74)">
+            Dark on dark
+          </p>
+        </div>
+        <rack-button aria-label="Square">
+          <button style="height: 32px; width: 100px; border-radius: 4px">
+            Square
+          </button>
+        </rack-button>
+      </body>
+    </html>
+  """)
+  assert not invariants.is_gm3_active(page)
+  dark_violations = invariants.check_dark_surface_invariants(page)
+  assert any("Dark root surface" in v for v in dark_violations)
+  assert any("White/bright card leak" in v for v in dark_violations)
+  assert any("Dark on dark" in v for v in dark_violations)
+  pill_violations = invariants.check_rack_button_pill_geometry(page)
+  assert any("not pill-shaped" in v for v in pill_violations)
+  browser_errors.assert_clean("dark_surface_and_rack_button")
+
+
+def test_theme_text_sampling_covers_post_table_headings_and_tail_cells(
+    page: Page, browser_errors: BrowserErrors
+) -> None:
+  """Verifies prioritized/strided sampling catches issues after >200 cells."""
+  page.set_viewport_size({"width": 800, "height": 600})
+  table_rows = "".join(
+      f"<tr><td>Row {i} A</td><td>Row {i} B</td><td>Row {i} C</td></tr>"
+      for i in range(85)
+  )  # 255 <td> cells (> default 200 max_text_samples)
+  page.set_content(f"""
+    <html class="xprof-gm3 dark-theme" data-theme="dark"
+          style="background: rgb(20, 18, 24)">
+      <body style="margin: 0; background: transparent; color: rgb(230,225,229)">
+        <table style="color: rgb(230, 225, 229)">
+          <tbody>{table_rows}</tbody>
+        </table>
+        <h3 style="color: rgb(60, 60, 60)">Trailing dim heading</h3>
+        <mat-label style="color: rgb(60, 60, 60)">Trailing dim label</mat-label>
+        <table>
+          <tbody>
+            <tr><td style="color: rgb(60, 60, 60)">Trailing dim cell</td></tr>
+          </tbody>
+        </table>
+      </body>
+    </html>
+  """)
+  dark_violations = invariants.check_dark_surface_invariants(page)
+  assert any("Trailing dim heading" in v for v in dark_violations)
+  assert any("Trailing dim label" in v for v in dark_violations)
+  assert any("Trailing dim cell" in v for v in dark_violations)
+
+  page.set_content(f"""
+    <html class="xprof-gm3" style="background: rgb(255, 255, 255)">
+      <body style="margin: 0; background: transparent; color: rgb(32, 33, 36)">
+        <table style="color: rgb(32, 33, 36)">
+          <tbody>{table_rows}</tbody>
+        </table>
+        <h3 style="color: rgb(230, 230, 230)">Trailing light heading</h3>
+      </body>
+    </html>
+  """)
+  light_violations = invariants.check_light_surface_invariants(page)
+  assert any("Trailing light heading" in v for v in light_violations)
+  browser_errors.assert_clean("theme_text_sampling_priority_and_stride")

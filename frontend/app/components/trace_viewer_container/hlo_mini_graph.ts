@@ -89,7 +89,11 @@ export interface ValidatedMiniGraphAdjacentNodes {
 }
 
 /** Role of a node in the one-hop HLO mini graph. */
-export type HloMiniGraphNodeRole = 'operand' | 'selected' | 'consumer';
+export type HloMiniGraphNodeRole =
+  | 'operand'
+  | 'selected'
+  | 'consumer'
+  | 'overflow';
 
 /** A positioned node in the one-hop HLO mini graph. */
 export interface HloMiniGraphNode {
@@ -105,6 +109,10 @@ export interface HloMiniGraphNode {
   tooltip: string;
   /** Role determining column position and color styling. */
   role: HloMiniGraphNodeRole;
+  /** Column this overflow node belongs to, set only when `role === 'overflow'`. */
+  overflowSide?: 'operand' | 'consumer';
+  /** Number of hidden neighbors represented by an overflow node. */
+  hiddenCount?: number;
   /** Whether a matching event exists on the loaded timeline. */
   clickable: boolean;
   /** Left X coordinate in SVG viewBox units. */
@@ -134,6 +142,10 @@ export interface HloMiniGraph {
   height: number;
   nodes: HloMiniGraphNode[];
   edges: HloMiniGraphEdge[];
+  /** Number of operand entries omitted by `maxOperands`. */
+  hiddenOperandCount: number;
+  /** Number of consumer entries omitted by `maxConsumers`. */
+  hiddenConsumerCount: number;
 }
 
 /** Input parameters for building the one-hop HLO mini graph. */
@@ -142,7 +154,31 @@ export interface HloMiniGraphInput {
   selectedClickable?: boolean;
   clickableOperandNames?: ReadonlySet<string>;
   clickableConsumerNames?: ReadonlySet<string>;
+  /**
+   * Maximum number of operand nodes to build before appending an overflow node.
+   * When provided, values are floored and clamped to
+   * `[0, EXPANDED_MINI_GRAPH_MAX_NEIGHBORS]` (`NaN` clamps to `0`); omitting
+   * this field leaves the operand column uncapped.
+   */
+  maxOperands?: number;
+  /**
+   * Maximum number of consumer nodes to build before appending an overflow node.
+   * When provided, values are floored and clamped to
+   * `[0, EXPANDED_MINI_GRAPH_MAX_NEIGHBORS]` (`NaN` clamps to `0`); omitting
+   * this field leaves the consumer column uncapped.
+   */
+  maxConsumers?: number;
 }
+
+/** Default visible neighbor cap per column before progressive disclosure. */
+export const DEFAULT_MINI_GRAPH_MAX_NEIGHBORS = 6;
+/**
+ * Maximum explicit neighbor limit per column when `maxOperands`/`maxConsumers`
+ * is specified, keeping expanded SVG columns bounded.
+ */
+export const EXPANDED_MINI_GRAPH_MAX_NEIGHBORS = 200;
+
+const MAX_OVERFLOW_TOOLTIP_NAMES = 20;
 
 const MINI_GRAPH_NODE_WIDTH = 168;
 const MINI_GRAPH_NODE_HEIGHT = 38;
@@ -283,6 +319,116 @@ function createMiniGraphNode(
   };
 }
 
+function createOverflowNode(
+  side: 'operand' | 'consumer',
+  hiddenEntries: readonly AdjacentNodeInfo[],
+  shownCount: number,
+  clickable: boolean,
+  x: number,
+  y: number,
+): HloMiniGraphNode {
+  const count = hiddenEntries.length;
+  const label = `+${count} more`;
+  const previewNames = hiddenEntries
+    .slice(0, MAX_OVERFLOW_TOOLTIP_NAMES)
+    .map((entry) => `%${entry.name}`)
+    .join(', ');
+  const moreSuffix =
+    count > MAX_OVERFLOW_TOOLTIP_NAMES
+      ? `, and ${count - MAX_OVERFLOW_TOOLTIP_NAMES} more`
+      : '';
+  const sideLabel = side === 'operand' ? 'operands' : 'consumers';
+  const action = clickable
+    ? `Click to show more ${sideLabel}`
+    : `Display cap reached (${shownCount} ${sideLabel} shown)`;
+  const subtitle = clickable ? `Show more ${sideLabel}` : 'Display cap reached';
+  return {
+    name: `overflow:${side}`,
+    displayName: label,
+    subtitle,
+    displaySubtitle: subtitle,
+    tooltip: `${count} more ${sideLabel}: ${previewNames}${moreSuffix} — ${action}`,
+    role: 'overflow',
+    overflowSide: side,
+    hiddenCount: count,
+    clickable,
+    x,
+    y,
+    width: MINI_GRAPH_NODE_WIDTH,
+    height: MINI_GRAPH_NODE_HEIGHT,
+  };
+}
+
+interface SplitNeighbors {
+  readonly visible: readonly AdjacentNodeInfo[];
+  readonly hidden: readonly AdjacentNodeInfo[];
+  readonly limit: number;
+  readonly rowCount: number;
+}
+
+function splitAtLimit(
+  entries: readonly AdjacentNodeInfo[],
+  max: number | undefined,
+): SplitNeighbors {
+  let limit: number;
+  if (max === undefined) {
+    limit = entries.length;
+  } else if (Number.isNaN(max)) {
+    limit = 0;
+  } else {
+    limit = Math.min(
+      Math.max(0, Math.floor(max)),
+      EXPANDED_MINI_GRAPH_MAX_NEIGHBORS,
+    );
+  }
+  const visible = entries.slice(0, limit);
+  const hidden = entries.slice(limit);
+  return {
+    visible,
+    hidden,
+    limit,
+    rowCount: visible.length + (hidden.length > 0 ? 1 : 0),
+  };
+}
+
+function buildNeighborColumn(
+  split: SplitNeighbors,
+  role: 'operand' | 'consumer',
+  clickableSet: ReadonlySet<string> | undefined,
+  x: number,
+  startY: number,
+): {readonly opNodes: HloMiniGraphNode[]; readonly allNodes: HloMiniGraphNode[]} {
+  const rowStride = MINI_GRAPH_NODE_HEIGHT + MINI_GRAPH_ROW_GAP;
+  const opNodes: HloMiniGraphNode[] = [];
+  const allNodes: HloMiniGraphNode[] = [];
+  for (let i = 0; i < split.visible.length; i++) {
+    const entry = split.visible[i];
+    const clickable = clickableSet ? clickableSet.has(entry.name) : true;
+    const node = createMiniGraphNode(
+      entry,
+      role,
+      clickable,
+      x,
+      startY + i * rowStride,
+    );
+    opNodes.push(node);
+    allNodes.push(node);
+  }
+  if (split.hidden.length > 0) {
+    allNodes.push(
+      createOverflowNode(
+        role,
+        split.hidden,
+        split.visible.length,
+        split.limit < EXPANDED_MINI_GRAPH_MAX_NEIGHBORS,
+        x,
+        startY + split.visible.length * rowStride,
+      ),
+    );
+  }
+  return {opNodes, allNodes};
+}
+
 /**
  * Builds the 3-column (operands -> selected op -> consumers) SVG layout for
  * the one-hop HLO mini graph from validated `adjacentNodes` metadata.
@@ -290,11 +436,14 @@ function createMiniGraphNode(
 export function buildHloMiniGraph(input: HloMiniGraphInput): HloMiniGraph {
   const {
     centerNode: centerEntry,
-    operands: operandEntries,
-    consumers: consumerEntries,
+    operands: allOperands,
+    consumers: allConsumers,
   } = input.adjacentNodes;
 
-  const maxRows = Math.max(1, operandEntries.length, consumerEntries.length);
+  const operandSplit = splitAtLimit(allOperands, input.maxOperands);
+  const consumerSplit = splitAtLimit(allConsumers, input.maxConsumers);
+
+  const maxRows = Math.max(1, operandSplit.rowCount, consumerSplit.rowCount);
   const contentHeight =
     maxRows * MINI_GRAPH_NODE_HEIGHT + (maxRows - 1) * MINI_GRAPH_ROW_GAP;
   const height = contentHeight + 2 * MINI_GRAPH_PAD_Y;
@@ -328,27 +477,13 @@ export function buildHloMiniGraph(input: HloMiniGraphInput): HloMiniGraph {
     : undefined;
   const selectedClickable = input.selectedClickable ?? true;
 
-  const nodes: HloMiniGraphNode[] = [];
-  const operandNodes: HloMiniGraphNode[] = [];
-  const consumerNodes: HloMiniGraphNode[] = [];
-
-  const operandStartY = columnStartY(operandEntries.length);
-  for (let i = 0; i < operandEntries.length; i++) {
-    const entry = operandEntries[i];
-    const clickable = clickableOperands
-      ? clickableOperands.has(entry.name)
-      : true;
-    const node = createMiniGraphNode(
-      entry,
-      'operand',
-      clickable,
-      col0X,
-      operandStartY + i * (MINI_GRAPH_NODE_HEIGHT + MINI_GRAPH_ROW_GAP),
-    );
-    nodes.push(node);
-    operandNodes.push(node);
-  }
-
+  const operandCol = buildNeighborColumn(
+    operandSplit,
+    'operand',
+    clickableOperands,
+    col0X,
+    columnStartY(operandSplit.rowCount),
+  );
   const selectedNode = createMiniGraphNode(
     centerEntry,
     'selected',
@@ -356,27 +491,21 @@ export function buildHloMiniGraph(input: HloMiniGraphInput): HloMiniGraph {
     col1X,
     columnStartY(1),
   );
-  nodes.push(selectedNode);
-
-  const consumerStartY = columnStartY(consumerEntries.length);
-  for (let i = 0; i < consumerEntries.length; i++) {
-    const entry = consumerEntries[i];
-    const clickable = clickableConsumers
-      ? clickableConsumers.has(entry.name)
-      : true;
-    const node = createMiniGraphNode(
-      entry,
-      'consumer',
-      clickable,
-      col2X,
-      consumerStartY + i * (MINI_GRAPH_NODE_HEIGHT + MINI_GRAPH_ROW_GAP),
-    );
-    nodes.push(node);
-    consumerNodes.push(node);
-  }
+  const consumerCol = buildNeighborColumn(
+    consumerSplit,
+    'consumer',
+    clickableConsumers,
+    col2X,
+    columnStartY(consumerSplit.rowCount),
+  );
+  const nodes: HloMiniGraphNode[] = [
+    ...operandCol.allNodes,
+    selectedNode,
+    ...consumerCol.allNodes,
+  ];
 
   const edges: HloMiniGraphEdge[] = [];
-  for (const opNode of operandNodes) {
+  for (const opNode of operandCol.opNodes) {
     edges.push({
       id: `op:${opNode.name}->${selectedNode.name}`,
       x1: opNode.x + opNode.width,
@@ -387,7 +516,7 @@ export function buildHloMiniGraph(input: HloMiniGraphInput): HloMiniGraph {
       clickable: opNode.clickable && selectedNode.clickable,
     });
   }
-  for (const consNode of consumerNodes) {
+  for (const consNode of consumerCol.opNodes) {
     edges.push({
       id: `cons:${selectedNode.name}->${consNode.name}`,
       x1: selectedNode.x + selectedNode.width,
@@ -399,5 +528,12 @@ export function buildHloMiniGraph(input: HloMiniGraphInput): HloMiniGraph {
     });
   }
 
-  return {width, height, nodes, edges};
+  return {
+    width,
+    height,
+    nodes,
+    edges,
+    hiddenOperandCount: operandSplit.hidden.length,
+    hiddenConsumerCount: consumerSplit.hidden.length,
+  };
 }

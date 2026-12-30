@@ -57,6 +57,24 @@ def _dummy_tool_session_only(session_id: str):
   return {'session_id': session_id}
 
 
+_LLO_DATA_ABSENT_PAYLOAD = {
+    'status': 'UNAVAILABLE',
+    'reason': 'LLO_DATA_ABSENT',
+    'error': 'LLO trace data is not available in this session.',
+}
+
+
+def _payload_tool(session_id: str, status: str = '') -> str:
+  """A tool that returns a JSON payload with the given `status`."""
+  del session_id
+  if status == 'UNAVAILABLE':
+    return json.dumps(_LLO_DATA_ABSENT_PAYLOAD, indent=2)
+  payload: dict[str, Any] = {'rows': [1, 2]}
+  if status:
+    payload['status'] = status
+  return json.dumps(payload, indent=2)
+
+
 class XProfCliTest(parameterized.TestCase):
 
   def setUp(self):
@@ -847,6 +865,54 @@ class XProfCliTest(parameterized.TestCase):
     self.assertEqual(payload['status'], 'ERROR')
     self.assertEqual(payload['reason'], 'INTERNAL_ERROR')
     mock_stderr.write.assert_called()
+
+  @parameterized.named_parameters(
+      ('unavailable', 'UNAVAILABLE'),
+      ('error', 'ERROR'),
+      ('lowercase_error', 'error'),
+  )
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_failed_payload_exits_failed_precondition(self, status):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      with self.assertRaises(SystemExit) as cm:
+        xprof_cli.main(
+            ['xprof', 'get_llo_analysis', 'session_1', f'--status={status}']
+        )
+    self.assertEqual(cm.exception.code, xprof_cli.EXIT_CODE_FAILED_PRECONDITION)
+    self.assertEqual(json.loads(stdout_buf.getvalue())['status'], status)
+
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_llo_data_absent_prints_full_payload(self):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      with self.assertRaises(SystemExit):
+        xprof_cli.main(
+            ['xprof', 'get_llo_analysis', 'session_1', '--status=UNAVAILABLE']
+        )
+    self.assertEqual(
+        json.loads(stdout_buf.getvalue()), _LLO_DATA_ABSENT_PAYLOAD
+    )
+
+  @parameterized.named_parameters(
+      ('no_status', []),
+      ('success', ['--status=success']),
+      ('saved_to_file', ['--status=SAVED_TO_FILE']),
+      ('no_data', ['--status=NO_DATA']),
+      ('non_string_status', ['--status=[1]']),
+  )
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_other_payload_does_not_exit(self, status_flags):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      xprof_cli.main(['xprof', 'get_llo_analysis', 'session_1', *status_flags])
+    self.assertEqual(json.loads(stdout_buf.getvalue())['rows'], [1, 2])
 
   def test_empty_session_id_raises_value_error(self):
     """Ensures empty session_id is rejected with ValueError."""

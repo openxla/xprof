@@ -656,7 +656,19 @@ wrap_with_logdir = _wrap_with_logdir
 
 
 class XProfCli:
-  """XProf CLI to be invoked by fire.Fire."""
+  """XProf CLI to be invoked by fire.Fire.
+
+  Each tool prints one JSON document on stdout. Exit codes:
+    0: Success.
+    1: Internal error.
+    2: Usage error.
+    3: Path error (the trace path is missing or cannot be read).
+    4: Invalid value.
+    5: RPC error.
+    9: Failed precondition. The tool ran, but the JSON it printed has
+      `status` `ERROR` or `UNAVAILABLE` (for example, no LLO data in the
+      trace).
+  """
 
   @classmethod
   def server(
@@ -794,6 +806,35 @@ EXIT_CODE_USAGE_ERROR = 2
 EXIT_CODE_PATH_ERROR = 3
 EXIT_CODE_INVALID_VALUE = 4
 EXIT_CODE_RPC_ERROR = 5
+# The tool ran, but its result payload reports `status` `ERROR` or
+# `UNAVAILABLE` (for example, `LLO_DATA_ABSENT`).
+EXIT_CODE_FAILED_PRECONDITION = 9
+
+# Result payload statuses that make the CLI exit with
+# EXIT_CODE_FAILED_PRECONDITION.
+_FAILED_PAYLOAD_STATUSES = frozenset({"ERROR", "UNAVAILABLE"})
+
+
+def _is_failed_payload(result: Any) -> bool:
+  """Returns True if a tool result reports an `ERROR` or `UNAVAILABLE` status.
+
+  Args:
+    result: The value a tool returned to Fire: a dict, a JSON string, or any
+      other value. Only a top-level string `status` field counts, in any letter
+      case (some tools return `"error"`).
+  """
+  if isinstance(result, str):
+    text = result.strip()
+    if not text.startswith("{") or '"status"' not in text:
+      return False
+    try:
+      result = json.loads(text)
+    except json.JSONDecodeError:
+      return False
+  if not isinstance(result, dict):
+    return False
+  status = result.get("status")
+  return isinstance(status, str) and status.upper() in _FAILED_PAYLOAD_STATUSES
 
 
 def _emit_error(
@@ -1048,7 +1089,16 @@ def _preprocess_argv(argv: list[str] | None) -> list[str] | None:
 
 
 def main(argv=None) -> None:
-  """Main function for the xprof CLI."""
+  """Main function for the xprof CLI.
+
+  Fire prints the tool result. If that result has `status` `ERROR` or
+  `UNAVAILABLE`, the process exits with EXIT_CODE_FAILED_PRECONDITION after
+  the JSON is printed. Exceptions map to the other EXIT_CODE_* values.
+
+  Args:
+    argv: The full argument vector, including the program name. None reads
+      `sys.argv`.
+  """
   _check_xprof_version()
 
   if argv is None:
@@ -1056,7 +1106,11 @@ def main(argv=None) -> None:
 
   processed_command = _preprocess_argv(argv[1:] if argv else None)
   try:
-    fire.Fire(XProfCli(), command=processed_command, name="xprof")
+    result = fire.Fire(XProfCli(), command=processed_command, name="xprof")
+    if _is_failed_payload(result):
+      # SystemExit is not an Exception, so the handler below does not catch
+      # it.
+      sys.exit(EXIT_CODE_FAILED_PRECONDITION)
   except Exception as e:  # pylint: disable=broad-exception-caught
     rpc_exception = _find_rpc_exception(e)
     if rpc_exception is not None:

@@ -1,0 +1,479 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:host {
+  display: inline-flex;
+  vertical-align: middle;
+  height: auto;
+  flex-shrink: 0;
+
+  // Density Tokens (Default Compact 32px)
+  --_btn-height: var(--mat-button-container-height, 32px);
+  --_btn-padding: var(--spacing-4, 16px);
+  --_btn-icon-padding: var(--spacing-3, 12px);
+  --_btn-text-padding: var(--spacing-3, 12px);
+  --_btn-padding-start: var(--_btn-padding);
+  --_btn-padding-end: var(--_btn-padding);
+  --_btn-font-size: 13px;
+  --_btn-icon-size: var(--rack-icon-size-md, 18px);
+  --_btn-gap: var(--spacing-2, 8px);
+
+  // Semantic Color Tokens (Default Primary)
+  --_btn-bg: var(--mat-sys-primary);
+  --_btn-color: var(--mat-sys-on-primary);
+  --_btn-outline: var(--mat-sys-primary);
+  --_btn-border-color: var(--mat-sys-outline);
+  --_btn-tonal-bg: var(--mat-sys-secondary-container);
+  --_btn-tonal-color: var(--mat-sys-on-secondary-container);
+  --_btn-shadow: none;
+}
+
+// Density Scales (-4 Micro, -2 Compact, 0 Comfortable)
+:host([data-size='micro']),
+:host(.micro) {
+  --_btn-height: 24px;
+  --_btn-padding: var(--spacing-3, 12px);
+  --_btn-icon-padding: 10px;
+  --_btn-text-padding: var(--spacing-2, 8px);
+  --_btn-font-size: 11px;
+  --_btn-icon-size: var(--rack-icon-size-sm, 16px);
+  --_btn-gap: var(--spacing-1, 4px);
+}
+
+:host([data-size='micro'].icon-only),
+:host(.micro.icon-only),
+:host([data-size='micro']) .rack-btn.is-icon-only,
+:host(.micro) .rack-btn.is-icon-only {
+  --_btn-icon-size: var(--rack-icon-size-sm, 16px);
+}
+
+:host([data-size='compact']),
+:host(.compact) {
+  --_btn-height: 32px;
+  --_btn-padding: var(--spacing-4, 16px);
+  --_btn-icon-padding: var(--spacing-3, 12px);
+  --_btn-text-padding: var(--spacing-3, 12px);
+  --_btn-font-size: 13px;
+  --_btn-icon-size: var(--rack-icon-size-md, 18px);
+  --_btn-gap: var(--spacing-2, 8px);
+}
+
+:host([data-size='comfortable']),
+:host(.comfortable) {
+  --_btn-height: 40px;
+  --_btn-padding: var(--spacing-6, 24px);
+  --_btn-leading-icon-end-padding: var(--spacing-5, 20px);
+  --_btn-icon-padding: var(--spacing-4, 16px);
+  --_btn-text-padding: var(--spacing-4, 16px);
+  --_btn-font-size: 14px;
+  --_btn-icon-size: var(--rack-icon-size-lg, 24px);
+  --_btn-gap: var(--spacing-2, 8px);
+}
+
+// Semantic Color Mappings
+:host([data-color='neutral']),
+[data-color='neutral'] {
+  --_btn-bg: var(--mat-sys-surface-container-high);
+  --_btn-color: var(--mat-sys-on-surface);
+  --_btn-outline: var(--mat-sys-on-surface);
+  --_btn-border-color: var(--mat-sys-outline-variant);
+  --_btn-tonal-bg: var(--mat-sys-secondary-container);
+  --_btn-tonal-color: var(--mat-sys-on-secondary-container);
+}
+
+:host([data-color='error']),
+[data-color='error'] {
+  --_btn-bg: var(--mat-sys-error);
+  --_btn-color: var(--mat-sys-on-error);
+  --_btn-outline: var(--mat-sys-error);
+  --_btn-border-color: var(--mat-sys-error);
+  --_btn-tonal-bg: var(--mat-sys-error-container);
+  --_btn-tonal-color: var(--mat-sys-on-error-container);
+}
+
+:host([data-color='warning']),
+[data-color='warning'] {
+  --_btn-bg: var(--mat-sys-warning);
+  --_btn-color: var(--mat-sys-on-warning);
+  --_btn-outline: var(--mat-sys-warning);
+  --_btn-border-color: var(--mat-sys-warning);
+  --_btn-tonal-bg: var(--mat-sys-warning-container);
+  --_btn-tonal-color: var(--mat-sys-on-warning-container);
+}
+
+:host([data-color='info']),
+[data-color='info'] {
+  --_btn-bg: var(--mat-sys-info);
+  --_btn-color: var(--mat-sys-on-info);
+  --_btn-outline: var(--mat-sys-info);
+  --_btn-border-color: var(--mat-sys-info);
+  --_btn-tonal-bg: var(--mat-sys-info-container);
+  --_btn-tonal-color: var(--mat-sys-on-info-container);
+}
+
+:host([data-color='success']),
+[data-color='success'] {
+  --_btn-bg: var(--mat-sys-success);
+  --_btn-color: var(--mat-sys-on-success);
+  --_btn-outline: var(--mat-sys-success);
+  --_btn-border-color: var(--mat-sys-success);
+  --_btn-tonal-bg: var(--mat-sys-success-container);
+  --_btn-tonal-color: var(--mat-sys-on-success-container);
+}
+
+// Core Button Base
+.rack-btn,
+button[mat-button],
+button[mat-flat-button],
+button[mat-stroked-button],
+button[mat-raised-button],
+a[mat-button],
+a[mat-flat-button],
+a[mat-stroked-button] {
+  height: var(--_btn-height);
+  line-height: var(--_btn-line-height, 1);
+  padding-block: 0;
+  padding-inline: var(--_btn-padding-start) var(--_btn-padding-end);
+  font-size: var(--_btn-font-size);
+  gap: var(--_btn-gap);
+  font-weight: 500;
+  font-family: var(--mat-sys-label-large-font, 'Google Sans Flex', Roboto, sans-serif);
+  white-space: nowrap;
+  border-radius: var(--radius-xl, 28px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border: none;
+  outline: none;
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+  text-decoration: none;
+  user-select: none;
+  box-shadow: var(--_btn-shadow);
+  transition: background-color 0.2s cubic-bezier(0.2, 0, 0, 1),
+              color 0.2s cubic-bezier(0.2, 0, 0, 1),
+              border-color 0.2s cubic-bezier(0.2, 0, 0, 1),
+              box-shadow 0.2s cubic-bezier(0.2, 0, 0, 1),
+              transform 0.1s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.btn-label {
+  white-space: nowrap;
+}
+
+.rack-btn:active:not(:disabled):not([aria-disabled='true']) {
+  transform: scale(0.98);
+}
+
+.rack-btn:focus-visible {
+  outline: 2px solid var(--mat-sys-primary);
+  outline-offset: 2px;
+}
+
+// Variants (Consuming Tokens)
+
+// 1. Filled
+.rack-btn.variant-filled,
+:host([data-variant='filled']) .rack-btn,
+button[mat-flat-button]:not(.tonal-button),
+a[mat-flat-button]:not(.tonal-button) {
+  background-color: var(--_btn-bg);
+  color: var(--_btn-color);
+}
+
+.rack-btn.variant-filled:hover:not(:disabled):not([aria-disabled='true']),
+:host([data-variant='filled']) .rack-btn:hover:not(:disabled):not([aria-disabled='true']),
+button[mat-flat-button]:not(.tonal-button):hover:not(:disabled):not([aria-disabled='true']),
+a[mat-flat-button]:not(.tonal-button):hover:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-color) 8%, var(--_btn-bg));
+}
+
+.rack-btn.variant-filled:active:not(:disabled):not([aria-disabled='true']),
+button[mat-flat-button]:not(.tonal-button):active:not(:disabled):not([aria-disabled='true']),
+a[mat-flat-button]:not(.tonal-button):active:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-color) 12%, var(--_btn-bg));
+}
+
+// 2. Elevated
+.rack-btn.variant-elevated,
+:host([data-variant='elevated']) .rack-btn,
+button[mat-raised-button] {
+  background-color: var(--_btn-bg);
+  color: var(--_btn-color);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.24);
+}
+
+.rack-btn.variant-elevated:hover:not(:disabled):not([aria-disabled='true']),
+button[mat-raised-button]:hover:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-color) 8%, var(--_btn-bg));
+  box-shadow: 0 3px 6px rgba(0, 0, 0, 0.16), 0 3px 6px rgba(0, 0, 0, 0.23);
+}
+
+.rack-btn.variant-elevated:active:not(:disabled):not([aria-disabled='true']),
+button[mat-raised-button]:active:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-color) 12%, var(--_btn-bg));
+}
+
+// 3. Outlined
+.rack-btn.variant-outlined,
+:host([data-variant='outlined']) .rack-btn,
+button[mat-stroked-button],
+a[mat-stroked-button] {
+  background-color: transparent;
+  color: var(--_btn-outline);
+  border: 1px solid var(--_btn-border-color);
+}
+
+.rack-btn.variant-outlined:hover:not(:disabled):not([aria-disabled='true']),
+button[mat-stroked-button]:hover:not(:disabled):not([aria-disabled='true']),
+a[mat-stroked-button]:hover:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-outline) 8%, transparent);
+}
+
+.rack-btn.variant-outlined:active:not(:disabled):not([aria-disabled='true']),
+button[mat-stroked-button]:active:not(:disabled):not([aria-disabled='true']),
+a[mat-stroked-button]:active:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-outline) 12%, transparent);
+}
+
+// 4. Text
+.rack-btn.variant-text,
+:host([data-variant='text']) .rack-btn,
+button[mat-button],
+a[mat-button] {
+  --_btn-padding-start: var(--_btn-text-padding);
+  --_btn-padding-end: var(--_btn-text-padding);
+  background-color: var(--_btn-text-bg, transparent);
+  color: var(--_btn-outline);
+  border: none;
+}
+
+.rack-btn.variant-text:hover:not(:disabled):not([aria-disabled='true']),
+button[mat-button]:hover:not(:disabled):not([aria-disabled='true']),
+a[mat-button]:hover:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-outline) 8%, var(--_btn-text-bg, transparent));
+}
+
+.rack-btn.variant-text:active:not(:disabled):not([aria-disabled='true']),
+button[mat-button]:active:not(:disabled):not([aria-disabled='true']),
+a[mat-button]:active:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-outline) 12%, var(--_btn-text-bg, transparent));
+}
+
+// 5. Tonal
+.rack-btn.variant-tonal,
+.rack-btn.tonal-button,
+:host([data-variant='tonal']) .rack-btn,
+.tonal-button {
+  background-color: var(--_btn-tonal-bg);
+  color: var(--_btn-tonal-color);
+  border: none;
+}
+
+.rack-btn.variant-tonal:hover:not(:disabled):not([aria-disabled='true']),
+.rack-btn.tonal-button:hover:not(:disabled):not([aria-disabled='true']),
+.tonal-button:hover:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-tonal-color) 8%, var(--_btn-tonal-bg));
+}
+
+.rack-btn.variant-tonal:active:not(:disabled):not([aria-disabled='true']),
+.rack-btn.tonal-button:active:not(:disabled):not([aria-disabled='true']),
+.tonal-button:active:not(:disabled):not([aria-disabled='true']) {
+  background-color: color-mix(in srgb, var(--_btn-tonal-color) 12%, var(--_btn-tonal-bg));
+}
+
+// Disabled State
+.rack-btn:disabled,
+.rack-btn[disabled],
+.rack-btn[aria-disabled='true'],
+button:disabled,
+a[disabled],
+a[aria-disabled='true'],
+:host([disabled]),
+:host([disabled]) * {
+  cursor: default;
+}
+
+.rack-btn.variant-filled:disabled,
+.rack-btn.variant-filled[aria-disabled='true'],
+.rack-btn.variant-elevated:disabled,
+.rack-btn.variant-elevated[aria-disabled='true'],
+.rack-btn.variant-tonal:disabled,
+.rack-btn.variant-tonal[aria-disabled='true'],
+.tonal-button:disabled,
+.tonal-button[aria-disabled='true'],
+button[mat-flat-button]:disabled,
+button[mat-raised-button]:disabled,
+a[mat-flat-button][aria-disabled='true'] {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 12%, transparent);
+  color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  box-shadow: none;
+}
+
+.rack-btn.variant-outlined:disabled,
+.rack-btn.variant-outlined[aria-disabled='true'],
+button[mat-stroked-button]:disabled,
+a[mat-stroked-button][aria-disabled='true'] {
+  border-color: color-mix(in srgb, var(--mat-sys-on-surface) 12%, transparent);
+  color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  background-color: transparent;
+}
+
+.rack-btn.variant-text:disabled,
+.rack-btn.variant-text[aria-disabled='true'],
+button[mat-button]:disabled,
+a[mat-button][aria-disabled='true'] {
+  color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  background-color: transparent;
+}
+
+// Icon & Typography Alignments
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--_btn-icon-size);
+  width: var(--_btn-icon-size);
+  height: var(--_btn-icon-size);
+  line-height: var(--_btn-icon-size);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  color: inherit;
+  flex-shrink: 0;
+  font-family: 'Google Symbols', 'Material Symbols Outlined', sans-serif;
+  font-variation-settings: var(--rack-icon-settings-md);
+}
+
+:host([data-size='micro']) .btn-icon,
+:host(.micro) .btn-icon,
+:host([data-size='micro']) .dropdown-caret,
+:host(.micro) .dropdown-caret {
+  font-variation-settings: var(--rack-icon-settings-sm);
+}
+
+:host([data-size='comfortable']) .btn-icon,
+:host(.comfortable) .btn-icon,
+:host([data-size='comfortable']) .dropdown-caret,
+:host(.comfortable) .dropdown-caret {
+  font-variation-settings: var(--rack-icon-settings-lg);
+}
+
+// Optical Asymmetric Pill Padding (Icon side tighter than Text side)
+.rack-btn.has-leading-icon:not(.is-icon-only),
+.rack-btn:not(.is-icon-only):has(> [slot='leading'], > [slot='icon'], > [slot='start'], > [leading]) {
+  --_btn-padding-start: var(--_btn-icon-padding);
+}
+
+.rack-btn.has-leading-icon:not(.is-icon-only):not(.variant-text):not(.has-trailing-icon):not(.has-dropdown):not(:has(> [slot='trailing'], > [slot='end'], > [trailing])),
+.rack-btn:not(.is-icon-only):not(.variant-text):not(.has-trailing-icon):not(.has-dropdown):not(:has(> [slot='trailing'], > [slot='end'], > [trailing])):has(> [slot='leading'], > [slot='icon'], > [slot='start'], > [leading]) {
+  --_btn-padding-end: var(--_btn-leading-icon-end-padding, var(--_btn-padding));
+}
+
+.rack-btn.has-trailing-icon:not(.is-icon-only),
+.rack-btn.has-dropdown:not(.is-icon-only),
+.rack-btn:not(.is-icon-only):has(> [slot='trailing'], > [slot='end'], > [trailing]) {
+  --_btn-padding-end: var(--_btn-icon-padding);
+}
+
+.leading-icon { margin-right: -2px; }
+
+.trailing-icon { margin-left: -2px; }
+
+:host([data-size='micro']) .leading-icon,
+:host(.micro) .leading-icon {
+  margin-right: -1px;
+}
+
+:host([data-size='micro']) .trailing-icon,
+:host(.micro) .trailing-icon {
+  margin-left: -1px;
+}
+
+:host([data-size='comfortable']) .leading-icon,
+:host(.comfortable) .leading-icon {
+  margin-right: -2px;
+}
+
+:host([data-size='comfortable']) .trailing-icon,
+:host(.comfortable) .trailing-icon {
+  margin-left: -2px;
+}
+
+// Icon-Only Mode
+.rack-btn.is-icon-only,
+:host(.icon-only) .rack-btn {
+  padding-inline: 0;
+  width: var(--_btn-height);
+  min-width: var(--_btn-height);
+  border-radius: var(--radius-xl, 28px);
+  justify-content: center;
+  gap: 0;
+  // Keep circular container and icon glyph in the same paint coordinate origin
+// so fractional parent offsets (e.g. auto-sized table columns) never drift them apart.
+  will-change: transform;
+}
+
+.is-icon-only .btn-icon,
+:host(.icon-only) .btn-icon {
+  margin: 0;
+  text-rendering: geometricPrecision;
+}
+
+// At 24px (comfortable), Blink's unhinted geometricPrecision metrics round
+// Google Symbols' 1.10/-0.10 ascender/descender to 26+3=29px (odd), shifting
+// the baseline up 1 CSS px; optimizeLegibility uses hinted 26+2=28px metrics.
+:host([data-size='comfortable']) .is-icon-only .btn-icon,
+:host(.comfortable) .is-icon-only .btn-icon,
+:host([data-size='comfortable'].icon-only) .btn-icon,
+:host(.comfortable.icon-only) .btn-icon {
+  text-rendering: optimizeLegibility;
+}
+
+// Dropdown Caret (absorbs arrow_drop_down built-in side bearing across densities)
+.dropdown-caret {
+  font-size: var(--_btn-icon-size);
+  width: var(--_btn-icon-size);
+  height: var(--_btn-icon-size);
+  line-height: var(--_btn-icon-size);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1);
+  margin-left: calc(-1 * var(--spacing-1, 4px) - 2px);
+  margin-right: -5px;
+}
+
+:host([data-size='micro']) .dropdown-caret,
+:host(.micro) .dropdown-caret {
+  margin-left: -3px;
+  margin-right: -3px;
+}
+
+:host([data-size='comfortable']) .dropdown-caret,
+:host(.comfortable) .dropdown-caret {
+  margin-left: calc(-1 * var(--spacing-2, 8px));
+  margin-right: -6px;
+}
+
+:host([open]) .dropdown-caret,
+:host(.open) .dropdown-caret,
+.rack-btn.open .dropdown-caret {
+  transform: rotate(180deg);
+}

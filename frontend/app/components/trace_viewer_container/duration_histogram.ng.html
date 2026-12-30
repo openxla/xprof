@@ -15,4 +15,34 @@
       </div>
     }
   </dl>
+  @if (chart(); as chart) {
+    <svg
+      class="histogram-chart"
+      role="img"
+      preserveAspectRatio="none"
+      [attr.viewBox]="chart.viewBox"
+      [attr.aria-label]="chart.summary">
+      @for (bar of chart.bars; track $index) {
+        <g class="histogram-bin">
+          <title>{{ bar.label }}</title>
+          <rect
+            class="histogram-bin-area"
+            width="1"
+            height="100%"
+            [attr.x]="$index" />
+          <rect
+            class="histogram-bar"
+            [attr.x]="bar.x"
+            [attr.y]="bar.y"
+            [attr.width]="barWidth"
+            [attr.height]="bar.height" />
+        </g>
+      }
+    </svg>
+    <div class="histogram-axis" aria-hidden="true">
+      @for (tick of chart.ticks; track $index) {
+        <span>{{ tick }}</span>
+      }
+    </div>
+  }
 }

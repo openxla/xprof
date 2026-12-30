@@ -47,3 +47,31 @@
     font-weight: 500;
   }
 }
+
+.histogram-chart {
+  display: block;
+  width: 100%;
+  height: 56px;
+  border-bottom: 1px solid var(--mat-sys-outline-variant);
+  shape-rendering: crispEdges;
+}
+
+// Spans the whole height of a bin, so that the tooltip of a short bar is easy
+// to reach.
+.histogram-bin-area {
+  fill: transparent;
+}
+
+.histogram-bin:hover .histogram-bin-area {
+  fill: var(--mat-sys-surface-container-high);
+}
+
+.histogram-bar {
+  fill: var(--mat-sys-primary);
+}
+
+.histogram-axis {
+  display: flex;
+  justify-content: space-between;
+  color: var(--mat-sys-on-surface-variant);
+}

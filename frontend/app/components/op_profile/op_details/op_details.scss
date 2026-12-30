@@ -133,3 +133,68 @@ mat-card {
 .serving-entry {
   margin-bottom: 4px;
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  mat-card {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+    border-top-color: var(--mat-sys-outline-variant);
+  }
+
+  .info-header-title,
+  .info-content {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .info-header-subheader,
+  .unavailable,
+  .size-x {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .bar-container {
+    background-color: var(--mat-sys-surface-container-highest);
+    color: var(--mat-sys-on-surface);
+  }
+  .bar {
+    background-image: linear-gradient(
+      color-mix(in srgb, var(--mat-sys-scrim) 55%, transparent),
+      color-mix(in srgb, var(--mat-sys-scrim) 55%, transparent)
+    );
+  }
+  .semantics {
+    color: var(--mat-sys-primary);
+  }
+  .warning p {
+    color: var(--mat-sys-error);
+  }
+  button[mat-stroked-button] {
+    color: var(--mat-sys-primary);
+    border-color: var(--mat-sys-outline);
+  }
+  ngx-json-viewer {
+    --ngx-json-key: var(--mat-sys-primary);
+    --ngx-json-value: var(--mat-sys-on-surface);
+    --ngx-json-string: var(--mat-sys-on-surface);
+    --ngx-json-number: var(--mat-sys-secondary);
+    --ngx-json-boolean: var(--mat-sys-tertiary);
+    --ngx-json-date: var(--mat-sys-on-surface-variant);
+    --ngx-json-array: var(--mat-sys-on-surface-variant);
+    --ngx-json-object: var(--mat-sys-on-surface-variant);
+    --ngx-json-function: var(--mat-sys-on-surface-variant);
+    --ngx-json-null: var(--mat-sys-on-surface-variant);
+    --ngx-json-null-bg: var(--mat-sys-surface-container-high);
+    --ngx-json-undefined: var(--mat-sys-surface);
+    --ngx-json-undefined-key: var(--mat-sys-on-surface-variant);
+    --ngx-json-separator: var(--mat-sys-on-surface-variant);
+    --ngx-json-toggler: var(--mat-sys-on-surface-variant);
+  }
+  ::ng-deep .warning a {
+    color: var(--mat-sys-primary);
+  }
+}

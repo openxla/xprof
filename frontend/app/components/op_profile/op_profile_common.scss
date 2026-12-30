@@ -170,3 +170,69 @@ op-profile-base,
 mat-sidenav-container {
   flex: 1;
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  mat-sidenav-container,
+  mat-sidenav-content {
+    background-color: var(--mat-sys-surface);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-sidenav {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+    border-right-color: var(--mat-sys-outline-variant);
+  }
+
+  .container,
+  .mat-headline {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .description,
+  .control-title,
+  .ops-control-title {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .tooltip-icon {
+    color: var(--mat-sys-warning);
+  }
+
+  as-split ::ng-deep > .as-split-gutter {
+    background-color: var(--mat-sys-surface-container-highest);
+  }
+
+  ::ng-deep {
+    mat-label,
+    .mat-mdc-floating-label {
+      color: var(--mat-sys-on-surface-variant);
+    }
+    input[matInput] {
+      color: var(--mat-sys-on-surface);
+      caret-color: var(--mat-sys-primary);
+    }
+    mat-select > .mat-mdc-select-trigger span,
+    mat-select > .mat-mdc-select-trigger svg,
+    .mat-mdc-select-placeholder {
+      color: var(--mat-sys-on-surface);
+      fill: currentColor;
+    }
+    mat-form-field [class*='mdc-notched-outline__'] {
+      border-color: var(--mat-sys-outline);
+    }
+    mat-form-field:not(.mat-form-field-disabled):not(.mat-focused):hover
+      [class*='mdc-notched-outline__'] {
+      border-color: var(--mat-sys-on-surface);
+    }
+    mat-form-field.mat-focused:not(.mat-form-field-disabled)
+      [class*='mdc-notched-outline__'] {
+      border-color: var(--mat-sys-primary);
+    }
+  }
+}

@@ -126,3 +126,53 @@
   white-space: nowrap;
   border: 0;
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  color: var(--mat-sys-on-surface);
+
+  .row {
+    border-top-color: var(--mat-sys-outline-variant);
+  }
+  .row.expanded {
+    background-color: var(--mat-sys-surface-container-low);
+  }
+  .row:hover {
+    background-color: var(--mat-sys-surface-container-high);
+  }
+  .bar {
+    background-color: var(--mat-sys-secondary-container);
+  }
+  .row-focus {
+    background-color: var(--mat-sys-warning);
+  }
+  .leftout {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .badge-added {
+    background-color: var(--mat-sys-success-container);
+    color: var(--mat-sys-on-success-container);
+    border-color: var(--mat-sys-success);
+  }
+
+  .badge-removed {
+    background-color: var(--mat-sys-error-container);
+    color: var(--mat-sys-on-error-container);
+    border-color: var(--mat-sys-error);
+  }
+
+  .kernel-viewer-link {
+    color: var(--mat-sys-primary);
+  }
+
+  .serving-badge {
+    background: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
+    border-color: var(--mat-sys-outline-variant);
+  }
+}

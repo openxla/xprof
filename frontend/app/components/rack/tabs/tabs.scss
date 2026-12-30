@@ -1,0 +1,182 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:host {
+  display: block;
+  width: 100%;
+}
+
+:host([disabled]),
+:host([disabled]) * {
+  cursor: default;
+}
+
+.tabs-container {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background-color: var(--mat-sys-surface);
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: var(--radius-sm, 8px);
+  overflow: hidden;
+}
+
+:host mat-tab-group {
+  // stylelint-disable ng-components/use-material-overrides -- Rack tabs token bridge without ViewEncapsulation.None or Material Sass dep
+  --mat-tab-active-indicator-height: 2px;
+  --mat-tab-active-indicator-shape: 0;
+  --mat-tab-active-indicator-color: var(--mat-sys-primary);
+  --mat-tab-active-focus-indicator-color: var(--mat-sys-primary);
+  --mat-tab-active-hover-indicator-color: var(--mat-sys-primary);
+  --mat-tab-active-label-text-color: var(--mat-sys-primary);
+  --mat-tab-active-focus-label-text-color: var(--mat-sys-primary);
+  --mat-tab-active-hover-label-text-color: var(--mat-sys-primary);
+  --mat-tab-inactive-label-text-color: var(--mat-sys-on-surface-variant);
+  --mat-tab-inactive-hover-label-text-color: var(--mat-sys-on-surface);
+  --mat-tab-inactive-focus-label-text-color: var(--mat-sys-on-surface);
+  --mat-tab-active-ripple-color: var(--mat-sys-on-surface);
+  --mat-tab-inactive-ripple-color: var(--mat-sys-on-surface);
+  --mat-tab-disabled-ripple-color: var(--mat-sys-on-surface-variant);
+  --mat-tab-pagination-icon-color: var(--mat-sys-on-surface);
+  --mat-tab-divider-color: var(--mat-sys-outline-variant);
+  --mat-tab-divider-height: 1px;
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+:host mat-tab-group ::ng-deep mat-tab-header {
+  // stylelint-disable ng-components/use-material-overrides -- Rack tabs density height and typography override
+  --mat-tab-container-height: 36px;
+  --mat-tab-label-text-font: var(--mat-sys-label-large-font);
+  --mat-tab-label-text-line-height: var(--mat-sys-label-large-line-height);
+  --mat-tab-label-text-size: var(--mat-sys-label-large-size);
+  --mat-tab-label-text-tracking: var(--mat-sys-label-large-tracking);
+  --mat-tab-label-text-weight: var(--mat-sys-label-large-weight);
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+:host([density='comfortable']) mat-tab-group ::ng-deep mat-tab-header {
+  // stylelint-disable ng-components/use-material-overrides -- Rack tabs density height override
+  --mat-tab-container-height: 48px;
+  --mat-tab-label-text-font: var(--mat-sys-title-small-font);
+  --mat-tab-label-text-line-height: var(--mat-sys-title-small-line-height);
+  --mat-tab-label-text-size: var(--mat-sys-title-small-size);
+  --mat-tab-label-text-tracking: var(--mat-sys-title-small-tracking);
+  --mat-tab-label-text-weight: var(--mat-sys-title-small-weight);
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+:host mat-tab-group ::ng-deep [class*='mat-mdc-tab-body-wrapper'] {
+  display: none;
+}
+
+.tabs-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: var(--spacing-4, 16px);
+}
+
+.rack-tab-label-wrapper {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-2, 8px);
+  height: 100%;
+  box-sizing: border-box;
+}
+
+:host([density='comfortable']) .rack-tab-label-wrapper {
+  padding-bottom: 2px;
+}
+
+:host([density='compact']) .rack-tab-label-wrapper {
+  padding-bottom: 1px;
+}
+
+.rack-tab-text {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+// Micro pill badge: exact 16px height, 8px stadium radius, filled primary styling
+.rack-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  line-height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-family: 'Google Sans Text', var(--mat-sys-body-small-font, inherit);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  text-align: center;
+  vertical-align: middle;
+  white-space: nowrap;
+  box-sizing: border-box;
+  pointer-events: none;
+  background-color: var(--mat-sys-primary);
+  color: var(--mat-sys-on-primary);
+}
+
+.rack-tab-badge[data-variant='primary'] {
+  background-color: var(--mat-sys-primary);
+  color: var(--mat-sys-on-primary);
+}
+
+.rack-tab-badge[data-variant='success'] {
+  background-color: var(--mat-sys-success-container);
+  color: var(--mat-sys-on-success-container);
+}
+
+.rack-tab-badge[data-variant='info'] {
+  background-color: var(--mat-sys-info-container);
+  color: var(--mat-sys-on-info-container);
+}
+
+.rack-tab-badge[data-variant='warning'] {
+  background-color: var(--mat-sys-warning-container);
+  color: var(--mat-sys-on-warning-container);
+}
+
+.rack-tab-badge[data-variant='error'] {
+  background-color: var(--mat-sys-error-container);
+  color: var(--mat-sys-on-error-container);
+}
+
+.rack-tab-badge[data-variant='neutral'] {
+  background-color: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+// Slotted badge wrapper and micro pill normalization
+.rack-tab-badge-slot {
+  display: inline-flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.rack-tab-badge-slot ::ng-deep rack-status-tag,
+.rack-tab-badge-slot ::ng-deep .status-tag {
+  height: 18px;
+  line-height: 18px;
+  padding: 0 var(--spacing-2, 8px);
+  border-radius: var(--radius-sm, 8px);
+  pointer-events: none;
+  box-sizing: border-box;
+  font-size: 11px;
+}

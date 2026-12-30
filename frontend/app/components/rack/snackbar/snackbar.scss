@@ -1,0 +1,223 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Material 3 snackbar geometry: 48px single-line height, 14px label block
+// padding, 16px start padding, 4px gap, 40px text action, 48px close target
+// (40px state layer), extra-small corner, level 3 elevation, inverse color roles.
+:host {
+  display: inline-block;
+  max-width: 100%;
+  font-family: inherit;
+}
+
+// Keep the live-region host in the accessibility tree while closed without
+// taking layout space or adding phantom gaps in flex/grid containers.
+:host([data-open='false']) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+.rack-snackbar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-1, 4px);
+  box-sizing: border-box;
+  min-width: 344px;
+  max-width: 520px;
+  min-height: 48px;
+  padding: 0 var(--spacing-4, 16px);
+  border-radius: var(--mat-sys-corner-extra-small);
+  background-color: var(--mat-sys-inverse-surface);
+  color: var(--mat-sys-inverse-on-surface);
+  box-shadow: var(--mat-sys-level3);
+  animation: rack-snackbar-enter var(--motion-duration-short-3, 150ms)
+    var(--motion-easing-emphasized-decelerate, ease-out);
+}
+
+// Label: body-medium, 14px block padding gives 48px (1 line) / 68px (2 lines) heights.
+.snackbar-label {
+  flex: 1 1 0%;
+  min-width: 0;
+  padding: 14px 0;
+  font: var(--mat-sys-body-medium);
+  letter-spacing: var(--mat-sys-body-medium-tracking);
+}
+
+.snackbar-label ::ng-deep a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+.snackbar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+// Trailing padding: 16px text only, 8px with action, 0 with close.
+.snackbar-has-action {
+  padding-inline-end: var(--spacing-2, 8px);
+}
+
+.snackbar-has-close {
+  padding-inline-end: 0;
+}
+
+// Stacked layout (longer action): action row under the message, end-aligned.
+.snackbar-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+  padding: 0;
+}
+
+.snackbar-stacked .snackbar-label {
+  padding: 14px var(--spacing-4, 16px) 0;
+}
+
+.snackbar-stacked .snackbar-actions {
+  padding: 0 var(--spacing-2, 8px) var(--spacing-1, 4px);
+}
+
+.snackbar-stacked.snackbar-has-close {
+  gap: 10px;
+}
+
+.snackbar-stacked.snackbar-has-close .snackbar-actions {
+  padding: 0;
+}
+
+// Text action: label-large on inverse-primary, 8% / 10% state layers.
+.snackbar-action {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  padding: 0 var(--spacing-3, 12px);
+  margin: 0;
+  border: none;
+  border-radius: 20px;
+  background: transparent;
+  color: var(--mat-sys-inverse-primary);
+  font: var(--mat-sys-label-large);
+  letter-spacing: var(--mat-sys-label-large-tracking);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.snackbar-action:hover {
+  background-color: color-mix(in srgb, var(--mat-sys-inverse-primary) 8%, transparent);
+}
+
+.snackbar-action:active {
+  background-color: color-mix(in srgb, var(--mat-sys-inverse-primary) 10%, transparent);
+}
+
+.snackbar-action:focus-visible {
+  outline: 2px solid var(--mat-sys-inverse-primary);
+  outline-offset: 2px;
+}
+
+// Close affordance: 48px target, 40px state layer, 24px icon.
+.snackbar-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: var(--mat-sys-inverse-on-surface);
+  cursor: pointer;
+}
+
+.snackbar-close-container {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+}
+
+.snackbar-close:hover .snackbar-close-container {
+  background-color: color-mix(in srgb, var(--mat-sys-inverse-on-surface) 8%, transparent);
+}
+
+.snackbar-close:active .snackbar-close-container {
+  background-color: color-mix(in srgb, var(--mat-sys-inverse-on-surface) 10%, transparent);
+}
+
+.snackbar-close:focus-visible {
+  outline: none;
+}
+
+.snackbar-close:focus-visible .snackbar-close-container {
+  outline: 2px solid var(--mat-sys-inverse-primary);
+  outline-offset: 2px;
+}
+
+.snackbar-close-icon {
+  font-family: 'Google Symbols', 'Material Symbols Outlined', sans-serif;
+  font-variation-settings: var(--rack-icon-settings-lg);
+  font-size: var(--rack-icon-size-lg, 24px);
+  width: var(--rack-icon-size-lg, 24px);
+  height: var(--rack-icon-size-lg, 24px);
+  line-height: var(--rack-icon-size-lg, 24px);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: 'liga';
+}
+
+@keyframes rack-snackbar-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rack-snackbar {
+    animation: none;
+  }
+}

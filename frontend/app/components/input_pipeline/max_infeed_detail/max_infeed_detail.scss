@@ -6,3 +6,55 @@
   font-size: 22px;
   margin-left: 8px;
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  color: var(--mat-sys-on-surface);
+
+  .mat-headline,
+  .sub-section-title {
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-divider {
+    border-top-color: var(--mat-sys-outline-variant);
+  }
+
+  ::ng-deep {
+    .google-visualization-table-table {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-tr-head,
+    .max-infeed-detail-table-header-cell {
+      background-color: var(--mat-sys-surface-container);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-even,
+    .google-visualization-table-tr-odd,
+    .max-infeed-detail-table-table-cell {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-over,
+    .google-visualization-table-tr-over .max-infeed-detail-table-table-cell {
+      background-color: var(--mat-sys-surface-container-high);
+    }
+
+    .google-visualization-table-tr-sel,
+    .google-visualization-table-tr-sel .max-infeed-detail-table-table-cell {
+      background-color: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+    }
+  }
+}

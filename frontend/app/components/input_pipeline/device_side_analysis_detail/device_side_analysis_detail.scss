@@ -31,3 +31,50 @@
 .chart {
   margin-left: -52px;
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  color: var(--mat-sys-on-surface);
+
+  .mat-headline,
+  .sub-section-title,
+  .mat-title,
+  .primary-content {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .description {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  ::ng-deep {
+    svg text {
+      fill: var(--mat-sys-on-surface);
+    }
+
+    svg rect[fill='#cccccc'],
+    svg rect[fill='#ebebeb'] {
+      fill: var(--mat-sys-outline-variant);
+    }
+
+    svg rect[fill='#333333'] {
+      fill: var(--mat-sys-outline);
+    }
+
+    svg g.google-visualization-tooltip path,
+    svg g.google-visualization-tooltip rect {
+      fill: var(--mat-sys-surface-container-high);
+      stroke: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-tooltip {
+      background-color: var(--mat-sys-surface-container-high);
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+  }
+}

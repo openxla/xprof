@@ -3072,8 +3072,19 @@ bool Timeline::AreViewRangesClose(const TimeRange& a, const TimeRange& b) {
       !std::isfinite(b.start()) || !std::isfinite(b.end())) {
     return false;
   }
-  const double tol = std::max(AnimationConvergenceTolerance(a),
-                              AnimationConvergenceTolerance(b));
+  if (a == b) return true;
+  const double max_abs = std::max({std::fabs(a.start()), std::fabs(a.end()),
+                                   std::fabs(b.start()), std::fabs(b.end())});
+  // Measure the local spacing directly: epsilon * max_abs can be almost twice
+  // as large. At extreme zoom, even four ULPs can span the entire viewport.
+  const double ulp =
+      std::nextafter(max_abs, std::numeric_limits<double>::max()) - max_abs;
+  constexpr double kMaxDriftFraction = 0.05;
+  const double drift = std::max(
+      ulp, std::min(4.0 * ulp,
+                    kMaxDriftFraction * std::min(a.duration(), b.duration())));
+  const double tol = std::max({AnimationConvergenceTolerance(a),
+                               AnimationConvergenceTolerance(b), drift});
   return std::fabs(a.start() - b.start()) <= tol &&
          std::fabs(a.end() - b.end()) <= tol;
 }
@@ -3190,7 +3201,9 @@ void Timeline::ShowVisitedView(VisitedView view) {
 }
 
 bool Timeline::GoToPreviousView() {
-  if (!view_history_enabled_ || IsLoadingTrace()) return false;
+  if (!view_history_enabled_ || IsLoadingTrace() || IsAnyDragActive()) {
+    return false;
+  }
   UpdateViewHistory();
   if (view_history_.current() == nullptr) return false;
   const bool away_from_current = IsAwayFromCurrentVisitedView();
@@ -3211,7 +3224,9 @@ bool Timeline::GoToPreviousView() {
 }
 
 bool Timeline::GoToNextView() {
-  if (!view_history_enabled_ || IsLoadingTrace()) return false;
+  if (!view_history_enabled_ || IsLoadingTrace() || IsAnyDragActive()) {
+    return false;
+  }
   UpdateViewHistory();
   if (!view_history_.CanGoForward()) return false;
   if (IsAwayFromCurrentVisitedView()) {
@@ -10029,14 +10044,14 @@ bool Timeline::HandleKeyboard() {
       io.KeyAlt && !io.KeyShift && !io.KeyCtrl && !io.KeySuper;
   if (alt_only && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, /*repeat=*/false)) {
     alt_left_arrow_consumed_ = true;
-    if (!GoToPreviousView()) {
+    if (!IsAnyDragActive() && !GoToPreviousView()) {
       ShowNavigationWarningNotification(kCannotGoBackNotification);
     }
     is_interacting = true;
   }
   if (alt_only && ImGui::IsKeyPressed(ImGuiKey_RightArrow, /*repeat=*/false)) {
     alt_right_arrow_consumed_ = true;
-    if (!GoToNextView()) {
+    if (!IsAnyDragActive() && !GoToNextView()) {
       ShowNavigationWarningNotification(kCannotGoForwardNotification);
     }
     is_interacting = true;

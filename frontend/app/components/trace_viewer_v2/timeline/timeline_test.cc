@@ -17229,6 +17229,102 @@ class TimelineViewHistoryTest : public RealTimelineImGuiFixture {
   std::vector<std::pair<bool, bool>> view_history_changes_;
 };
 
+TEST_F(TimelineViewHistoryTest, TreatsOneUlpDriftAtLargeOffsetAsSameView) {
+  constexpr double kBase = 1e15;
+  const double start = kBase;
+  const double end = kBase + 10.0;
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({start, end});
+  MoveToAndStay(
+      {std::nextafter(start, start + 1.0), std::nextafter(end, end + 1.0)});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest,
+       TreatsOneUlpDriftAtMinZoomAndLargeOffsetAsSameView) {
+  constexpr double kBase = 1073741824.0;  // 2^30 us (~1074 s)
+  const double start = kBase;
+  const double end = kBase + kMinDurationMicros;
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({start, end});
+  MoveToAndStay(
+      {std::nextafter(start, start + 1.0), std::nextafter(end, end + 1.0)});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, RecordsPanBeyondFourUlpsAtLargeOffset) {
+  constexpr double kBase = 1e15;
+  // Adjacent doubles here are 0.125 us apart. A five-ULP pan is a new view.
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({kBase, kBase + 20.0});
+  MoveToAndStay({kBase + 0.625, kBase + 20.625});
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(kBase, kBase + 20.0);
+}
+
+TEST_F(TimelineViewHistoryTest, KeepsDisjointNarrowViewsAtLargeOffset) {
+  constexpr double kBase = 1e15;
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({kBase, kBase + 0.25});
+  MoveToAndStay({kBase + 0.375, kBase + 0.625});
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  EXPECT_EQ(timeline_.visible_range_target().start(), kBase);
+}
+
+TEST_F(TimelineViewHistoryTest, IgnoresBackAndForwardWhileDragging) {
+  timeline_.set_data_time_range({0.0, 100.0});
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({60.0, 80.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.CanGoToPreviousView());
+  ASSERT_TRUE(timeline_.CanGoToNextView());
+
+  // Use Select mode so dragging does not pan `visible_range_target()` away
+  // from `{20.0, 40.0}`; `GoToNextView()` is blocked solely by the drag guard.
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 50.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 70.0f, kFirstEventY);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+  PressWithAlt(ImGuiKey_LeftArrow);
+  PressWithAlt(ImGuiKey_RightArrow);
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+
+  io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+  io.AddKeyEvent(ImGuiKey_RightArrow, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  // Minimap drags must also ignore history navigation without showing a
+  // misleading "no earlier/later view" toast.
+  timeline_.set_minimap_dragging(true);
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+  PressWithAlt(ImGuiKey_LeftArrow);
+  PressWithAlt(ImGuiKey_RightArrow);
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+  io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+  io.AddKeyEvent(ImGuiKey_RightArrow, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  timeline_.set_minimap_dragging(false);
+  SimulateFrame();
+}
+
 TEST_F(TimelineViewHistoryTest, GoToPreviousViewShowsViewUserStayedOn) {
   MoveToAndStay({0.0, 100.0});
   MoveToAndStay({20.0, 40.0});
@@ -26814,6 +26910,40 @@ TEST_F(TrackReorderTest, DragProcessAboveAnotherMovesItWithItsThreads) {
   // The rows are laid out in the new order.
   EXPECT_LT(RowCenterY(3), RowCenterY(0));
   EXPECT_LT(RowCenterY(5), RowCenterY(0));
+}
+
+TEST_F(TrackReorderTest, IgnoresViewHistoryNavigationWhileDraggingTrack) {
+  absl::Time now = absl::UnixEpoch() + absl::Seconds(100);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_clock_for_test([&]() { return now; });
+  timeline_.set_view_history_enabled(true);
+  Load(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 100.0});
+  auto visit = [&](TimeRange range) {
+    timeline_.SetVisibleRange(range, /*animate=*/false);
+    SimulateFrame();
+    now += absl::Seconds(1);
+    SimulateFrame();
+  };
+  visit({0.0, 100.0});
+  visit({20.0, 40.0});
+  visit({60.0, 80.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  PressHandleAndDragTo(3, HandleX(), RowCenterY(0) - 10.0f);
+  ASSERT_TRUE(timeline_.is_dragging_track());
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiMod_Alt, true);
+  io.AddKeyEvent(ImGuiKey_LeftArrow, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  EXPECT_EQ(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+
+  ReleaseMouse();
 }
 
 TEST_F(TrackReorderTest, DragThreadBelowItsSibling) {

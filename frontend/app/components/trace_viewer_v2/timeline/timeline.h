@@ -2677,11 +2677,15 @@ class Timeline {
   void RestoreScrollAnchorForReload(
       const std::optional<ScrollAnchor>& fallback_anchor);
 
+  // Returns whether any canvas, minimap, or track-reorder drag is active.
+  bool IsAnyDragActive() const {
+    return is_dragging_ || minimap_dragging_ || is_dragging_track();
+  }
+
   enum class PendingRevealCancelMode {
     kAlways,
     kIfTargetLeavesRange,
   };
-
   // Applies a user-initiated viewport change, canceling any pending deferred
   // counter reveal according to `cancel_mode` so a later fetch does not jump
   // back to it.

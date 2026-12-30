@@ -1,0 +1,720 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Time Range Picker Molecule (<rack-time-range-picker>)
+:host {
+  display: inline-block;
+  position: relative;
+  box-sizing: border-box;
+}
+
+:host(.is-open) {
+  z-index: 900;
+}
+
+:host([disabled]),
+:host([disabled]) *,
+button:disabled,
+input:disabled {
+  cursor: default;
+}
+
+.rack-tr-container {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+// 1. Outlined Trigger Button
+.rack-tr-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  height: 32px;
+  padding-block: 0;
+  padding-inline: var(--spacing-3) var(--spacing-2);
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: var(--radius-sm);
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+  cursor: pointer;
+  box-sizing: border-box;
+  white-space: nowrap;
+  transition:
+    background-color var(--motion-duration-short) var(--motion-easing-standard),
+    border-color var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+:host([density='comfortable']) .rack-tr-trigger {
+  height: 40px;
+  padding-block: 0;
+  padding-inline: var(--spacing-4) var(--spacing-3);
+  font: var(--mat-sys-label-large);
+  letter-spacing: var(--mat-sys-label-large-tracking);
+}
+
+.rack-tr-trigger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 6%, transparent);
+  border-color: var(--mat-sys-outline);
+}
+
+.rack-tr-trigger.is-open {
+  background-color: color-mix(in srgb, var(--mat-sys-primary) 8%, transparent);
+  border-color: var(--mat-sys-primary);
+}
+
+.rack-tr-trigger:focus-visible {
+  outline: 2px solid var(--mat-sys-primary);
+  outline-offset: 2px;
+}
+
+.rack-tr-trigger:disabled {
+  opacity: 0.38;
+}
+
+.trigger-leading-icon {
+  color: var(--mat-sys-primary);
+  font-variation-settings: var(--rack-icon-settings-sm);
+  font-size: var(--rack-icon-size-sm);
+  width: var(--rack-icon-size-sm);
+  height: var(--rack-icon-size-sm);
+  line-height: var(--rack-icon-size-sm);
+}
+
+:host([density='comfortable']) .trigger-leading-icon {
+  font-variation-settings: var(--rack-icon-settings-md);
+  font-size: var(--rack-icon-size-md);
+  width: var(--rack-icon-size-md);
+  height: var(--rack-icon-size-md);
+  line-height: var(--rack-icon-size-md);
+}
+
+.trigger-summary-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trigger-caret-icon {
+  color: var(--mat-sys-on-surface-variant);
+  margin-inline: calc(-1 * var(--spacing-1)) -2px;
+  transition: transform var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+.trigger-caret-icon.rotated {
+  transform: rotate(180deg);
+}
+
+// 2. Single-Card 384px Popover Surface (Top-Layer CDK Overlay + Inline Card)
+.rack-tr-popover {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-3);
+  width: 384px;
+  max-width: calc(100vw - var(--spacing-6));
+  max-height: calc(100vh - var(--spacing-6));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--spacing-3) var(--spacing-4);
+  background-color: var(--mat-sys-surface-container-low);
+  color: var(--mat-sys-on-surface);
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--elevation-3);
+  box-sizing: border-box;
+}
+
+.rack-tr-popover.is-inline-card {
+  max-height: none;
+  overflow: visible;
+  box-shadow: var(--elevation-2);
+}
+
+.tr-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-2);
+}
+
+.tr-section-header {
+  padding: 0;
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+// 3. Quick Ranges List (Expressive GM3 Asymmetric Stack Radius)
+.tr-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tr-preset-item {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-3);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--spacing-2) var(--spacing-4);
+  border: none;
+  border-radius: var(--radius-xs);
+  background-color: var(--mat-sys-surface-container);
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-body-large);
+  letter-spacing: var(--mat-sys-body-large-tracking);
+  text-align: start;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+.tr-preset-item:first-child {
+  border-top-left-radius: var(--radius-md);
+  border-top-right-radius: var(--radius-md);
+}
+
+.tr-preset-item:last-child {
+  border-bottom-left-radius: var(--radius-md);
+  border-bottom-right-radius: var(--radius-md);
+}
+
+.tr-preset-item:hover:not(:disabled) {
+  background-color: var(--mat-sys-surface-container-high);
+}
+
+.tr-preset-item.selected {
+  border-radius: var(--radius-md);
+  background-color: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-primary-container);
+  font: var(--mat-sys-title-small);
+  letter-spacing: var(--mat-sys-title-small-tracking);
+}
+
+.tr-preset-item:focus-visible {
+  outline: 2px solid var(--mat-sys-primary);
+  outline-offset: -2px;
+}
+
+.tr-check-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.tr-check-icon {
+  color: var(--mat-sys-on-primary-container);
+}
+
+.tr-preset-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.tr-preset-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-preset-range-hint {
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+  color: var(--mat-sys-on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-preset-item.selected .tr-preset-range-hint {
+  color: var(--mat-sys-on-primary-container);
+  opacity: 0.85;
+}
+
+// 4. Divider
+.tr-divider {
+  height: 1px;
+  width: 100%;
+  background-color: var(--mat-sys-outline-variant);
+}
+
+// 5. Custom Start & End Header + Inline 3-Option Segmented Timezone Pill
+.tr-custom-section {
+  gap: var(--spacing-3);
+}
+
+.tr-custom-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-2);
+}
+
+.tr-tz-segmented {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: var(--radius-sm);
+  background-color: var(--mat-sys-surface-container);
+  overflow: hidden;
+}
+
+.tr-tz-seg-btn {
+  height: 24px;
+  padding: 0 var(--spacing-2);
+  border: none;
+  border-inline-end: 1px solid var(--mat-sys-outline-variant);
+  background: transparent;
+  color: var(--mat-sys-on-surface-variant);
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--motion-duration-short) var(--motion-easing-standard),
+    color var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+.tr-tz-seg-btn:last-child {
+  border-inline-end: none;
+}
+
+.tr-tz-seg-btn:hover:not(.active) {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+  color: var(--mat-sys-on-surface);
+}
+
+.tr-tz-seg-btn.active {
+  background-color: var(--mat-sys-secondary-container);
+  color: var(--mat-sys-on-secondary-container);
+}
+
+.tr-tz-seg-btn:focus-visible {
+  outline: 2px solid var(--mat-sys-primary);
+  outline-offset: -2px;
+}
+
+// 6. Start & End Input Field Blocks
+.tr-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-1);
+}
+
+.tr-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+
+.tr-field-label {
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.tr-tz-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--spacing-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--mat-sys-surface-container-highest);
+  color: var(--mat-sys-on-surface-variant);
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+}
+
+.tr-datetime-pair {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+.tr-input-box {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  padding-block: 0;
+  padding-inline: var(--spacing-2) var(--spacing-1);
+  border: 1px solid var(--mat-sys-outline);
+  border-radius: var(--radius-sm);
+  background-color: var(--mat-sys-surface);
+  box-sizing: border-box;
+  transition:
+    border-color var(--motion-duration-short) var(--motion-easing-standard),
+    box-shadow var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+.tr-date-box {
+  flex: 1.12;
+  min-width: 0;
+}
+
+.tr-time-box {
+  flex: 1.28;
+  min-width: 0;
+}
+
+.tr-input-box:focus-within,
+.tr-input-box.is-focused {
+  border-color: var(--mat-sys-primary);
+  box-shadow: inset 0 0 0 1px var(--mat-sys-primary);
+}
+
+.tr-input-box.has-error {
+  border-color: var(--mat-sys-error);
+}
+
+.tr-native-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-code-medium);
+  letter-spacing: var(--mat-sys-code-medium-tracking);
+}
+
+.tr-native-input::placeholder {
+  color: var(--mat-sys-outline);
+}
+
+.tr-field-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--mat-sys-on-surface-variant);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color var(--motion-duration-short) var(--motion-easing-standard),
+    color var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+.tr-field-icon-btn:hover {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+  color: var(--mat-sys-primary);
+}
+
+.tr-field-icon-btn.active {
+  background-color: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-primary-container);
+}
+
+// 7. Docked Sub-Popover A: GM3 Monthly Calendar Date Picker
+.gm3-dp-popover,
+.gm3-tp-popover {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-2);
+  padding: var(--spacing-3);
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: var(--radius-md);
+  background-color: var(--mat-sys-surface-container-high);
+  box-shadow: var(--elevation-2);
+}
+
+.gm3-dp-header,
+.gm3-tp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: var(--spacing-2);
+  border-bottom: 1px solid var(--mat-sys-outline-variant);
+}
+
+.gm3-dp-title,
+.gm3-tp-title {
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.gm3-dp-preview,
+.gm3-tp-preview {
+  padding: 2px var(--spacing-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-primary-container);
+  font: var(--mat-sys-code-medium);
+  letter-spacing: var(--mat-sys-code-medium-tracking);
+}
+
+.gm3-dp-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px var(--spacing-1);
+}
+
+.gm3-dp-month-label {
+  font: var(--mat-sys-title-small);
+  letter-spacing: var(--mat-sys-title-small-tracking);
+  color: var(--mat-sys-on-surface);
+}
+
+.gm3-dp-nav-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-1);
+}
+
+.gm3-dp-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--mat-sys-on-surface-variant);
+  cursor: pointer;
+}
+
+.gm3-dp-nav-btn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+  color: var(--mat-sys-on-surface);
+}
+
+.gm3-dp-nav-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.gm3-dp-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+  padding: var(--spacing-1) 0;
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.gm3-dp-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  justify-items: center;
+}
+
+.gm3-dp-empty {
+  width: 36px;
+  height: 36px;
+}
+
+.gm3-dp-day {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xl);
+  background: transparent;
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+  cursor: pointer;
+  transition: background-color var(--motion-duration-short) var(--motion-easing-standard);
+}
+
+.gm3-dp-day:hover:not(:disabled):not(.selected) {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+}
+
+.gm3-dp-day.in-range {
+  background-color: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-primary-container);
+}
+
+.gm3-dp-day.selected {
+  background-color: var(--mat-sys-primary);
+  color: var(--mat-sys-on-primary);
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+}
+
+.gm3-dp-day:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.gm3-dp-footer,
+.gm3-tp-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--spacing-2);
+  padding-top: var(--spacing-1);
+  border-top: 1px solid var(--mat-sys-outline-variant);
+}
+
+// 8. Docked Sub-Popover B: GM3 4-Column Scrollable Time Picker
+.gm3-tp-col-headers {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1.1fr;
+  gap: var(--spacing-1);
+  text-align: center;
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.gm3-tp-columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1.1fr;
+  gap: var(--spacing-1);
+  height: 152px;
+}
+
+.gm3-tp-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--spacing-1);
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: var(--radius-sm);
+  background-color: var(--mat-sys-surface);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.gm3-tp-ampm-col {
+  justify-content: center;
+}
+
+.gm3-tp-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 2px var(--spacing-1);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-code-medium);
+  letter-spacing: var(--mat-sys-code-medium-tracking);
+  cursor: pointer;
+}
+
+.gm3-tp-cell:hover:not(:disabled):not(.selected) {
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+}
+
+.gm3-tp-cell.selected {
+  background-color: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-primary-container);
+}
+
+.gm3-tp-cell:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+// 9. Duration & Validation Preview Banner
+.tr-duration-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  padding: var(--spacing-2) var(--spacing-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--mat-sys-surface-container);
+  color: var(--mat-sys-on-surface-variant);
+  font: var(--mat-sys-label-medium);
+  letter-spacing: var(--mat-sys-label-medium-tracking);
+}
+
+.tr-duration-banner.is-error {
+  background-color: var(--mat-sys-error-container);
+  color: var(--mat-sys-on-error-container);
+}
+
+.tr-banner-icon {
+  flex-shrink: 0;
+}
+
+.tr-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+// 10. Action Footer (Reset / Cancel / Apply)
+.tr-actions-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: var(--spacing-1);
+  border-top: 1px solid var(--mat-sys-outline-variant);
+}
+
+.tr-actions-footer > rack-button:first-child {
+  margin-inline-start: calc(-1 * var(--spacing-3));
+}
+
+.tr-actions-right {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+// Canonical Google Symbols Shield (Tier 2 Standard 18px)
+mat-icon {
+  font-family: 'Google Symbols', 'Material Symbols Outlined', sans-serif;
+  font-variation-settings: var(--rack-icon-settings-md);
+  font-size: var(--rack-icon-size-md);
+  width: var(--rack-icon-size-md);
+  height: var(--rack-icon-size-md);
+  line-height: var(--rack-icon-size-md);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: 'liga';
+}

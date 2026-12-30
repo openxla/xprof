@@ -324,7 +324,7 @@
               aria-label="Edit annotation note"
               [(ngModel)]="editor.text"
               (keydown)="onCanvasLabelEditorKeydown($event)"
-              (blur)="commitCanvasLabelEdit()"></textarea>
+              (blur)="commitCanvasLabelEdit({keepOpenOnFailure: true})"></textarea>
             <span
               *ngIf="editor.saveFailed"
               class="canvas-label-editor-error"

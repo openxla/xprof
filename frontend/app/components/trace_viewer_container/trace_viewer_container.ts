@@ -1638,12 +1638,19 @@ export class TraceViewerContainer
     app.setBookmarkLabels?.(bookmarkTimes, bookmarkLabels);
   }
 
-  protected commitCanvasLabelEdit(): void {
+  protected commitCanvasLabelEdit(options?: {
+    readonly keepOpenOnFailure?: boolean;
+  }): void {
+    const keepOpenOnFailure = options?.keepOpenOnFailure ?? false;
     this.clearCanvasLabelEditorFocusTimer();
     const editor = this.canvasLabelEditor;
     if (!editor) return;
     this.canvasLabelEditor = null;
-    if (this.rightSidePanelEnabled && this.commentsSessionId) {
+    if (
+      this.rightSidePanelEnabled &&
+      this.commentsSessionId &&
+      this.isCanvasAnchorActiveFn(editor.anchor)
+    ) {
       const result = updateCanvasAnnotationNoteWithResult(
         this.commentsSessionId,
         editor.anchor,
@@ -1661,7 +1668,9 @@ export class TraceViewerContainer
             /* saveFailed= */ true,
           );
         }
-        this.canvasLabelEditor = {...editor, saveFailed: true};
+        if (keepOpenOnFailure) {
+          this.canvasLabelEditor = {...editor, saveFailed: true};
+        }
         this.cdRef.markForCheck();
         return;
       }
@@ -1695,7 +1704,7 @@ export class TraceViewerContainer
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      this.commitCanvasLabelEdit();
+      this.commitCanvasLabelEdit({keepOpenOnFailure: true});
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -3025,6 +3034,15 @@ export class TraceViewerContainer
     if (!result.saved) return;
     this.applySavedAnnotationThreads(result.threads);
   }
+  private cancelCanvasLabelEditIfAnchorInactive(): void {
+    if (
+      this.canvasLabelEditor &&
+      !this.isCanvasAnchorActiveFn(this.canvasLabelEditor.anchor)
+    ) {
+      this.cancelCanvasLabelEdit();
+    }
+  }
+
   private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
     if (
       this.suppressCanvasSyncEvent ||
@@ -3038,6 +3056,7 @@ export class TraceViewerContainer
     const beforeBookmarks = this.currentCanvasBookmarks;
     const nextRanges = e.detail.ranges.map(normalizeCanvasTimeRange);
     this.currentCanvasRanges = nextRanges;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3069,6 +3088,7 @@ export class TraceViewerContainer
       e.detail.bookmarks.map((b) => b.timeUs),
     );
     this.currentCanvasBookmarks = nextBookmarks;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3682,6 +3702,10 @@ export class TraceViewerContainer
   }
 
   blurActiveElement(event?: MouseEvent): void {
+    // Read before blurring: `el.blur()` triggers `(blur)` -> commit (one retry)
+    // and may reopen the editor with `saveFailed`, which must not be dismissed
+    // by this same click.
+    const dismissFailedEditor = this.canvasLabelEditor?.saveFailed === true;
     const el = document.activeElement;
     if (
       (el instanceof HTMLElement || el instanceof SVGElement) &&
@@ -3695,6 +3719,9 @@ export class TraceViewerContainer
       if (selection && !selection.isCollapsed) {
         selection.removeAllRanges();
       }
+    }
+    if (dismissFailedEditor) {
+      this.cancelCanvasLabelEdit();
     }
   }
 

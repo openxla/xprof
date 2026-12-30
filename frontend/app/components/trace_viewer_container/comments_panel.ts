@@ -446,24 +446,36 @@ export function truncateAnnotationSnippet(text: string): string {
   return `${trimmed.slice(0, MAX_SNIPPET_LENGTH - 3)}...`;
 }
 
+function formatAnchorTimeRange(startUs: number, endUs: number): {
+  readonly span: string;
+  readonly durationUs: number;
+} {
+  const start = Math.min(startUs, endUs);
+  const end = Math.max(startUs, endUs);
+  const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+  return {span: `${startStr} - ${endStr}`, durationUs: end - start};
+}
+
 /** Returns a concise automatic label describing `anchor`. */
 export function formatAnnotationLabel(anchor: AnnotationAnchor): string {
   switch (anchor.kind) {
     case 'event':
       return anchor.event.name;
     case 'time_range': {
-      const start = Math.min(anchor.startUs, anchor.endUs);
-      const end = Math.max(anchor.startUs, anchor.endUs);
-      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
-      return `${startStr} - ${endStr} (${formatTimeUs(end - start)})`;
+      const {span, durationUs} = formatAnchorTimeRange(
+        anchor.startUs,
+        anchor.endUs,
+      );
+      return `${span} (${formatTimeUs(durationUs)})`;
     }
     case 'bookmark':
       return `Bookmark @ ${formatTimeUs(anchor.timeUs, 4)}`;
     case 'view': {
-      const start = Math.min(anchor.startUs, anchor.endUs);
-      const end = Math.max(anchor.startUs, anchor.endUs);
-      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
-      return `View ${startStr} - ${endStr} (${formatTimeUs(end - start)})`;
+      const {span, durationUs} = formatAnchorTimeRange(
+        anchor.startUs,
+        anchor.endUs,
+      );
+      return `View ${span} (${formatTimeUs(durationUs)})`;
     }
     case 'flow':
       return `${anchor.fromEvent.name} -> ${anchor.toEvent.name}`;
@@ -474,11 +486,9 @@ export function formatAnnotationLabel(anchor: AnnotationAnchor): string {
       return snippet ? `${base}: ${snippet}` : base;
     }
     case 'region': {
-      const start = Math.min(anchor.startUs, anchor.endUs);
-      const end = Math.max(anchor.startUs, anchor.endUs);
-      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+      const {span} = formatAnchorTimeRange(anchor.startUs, anchor.endUs);
       const unit = anchor.eventCount === 1 ? 'event' : 'events';
-      return `${startStr} - ${endStr} (${anchor.eventCount} ${unit})`;
+      return `${span} (${anchor.eventCount} ${unit})`;
     }
     case 'counter':
       return `${anchor.name} @ ${formatTimeUs(anchor.timeUs, 4)} = ${anchor.valueFormatted}`;
@@ -513,6 +523,126 @@ export function annotationAnchorIcon(kind: AnnotationAnchorKind): string {
       return exhaustive;
     }
   }
+}
+
+const MAX_ANNOTATIONS_FILENAME_PREFIX_LENGTH = 120;
+
+/** Returns a safe `.md` filename for exporting a session's annotations. */
+export function formatAnnotationsFilename(sessionId: string): string {
+  const sanitized = sessionId
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .slice(0, MAX_ANNOTATIONS_FILENAME_PREFIX_LENGTH)
+    .replace(/^[.-]+|[.-]+$/g, '');
+  return `${sanitized || 'trace'}-annotations.md`;
+}
+
+function formatAnnotationAnchorSummary(
+  anchor: AnnotationAnchor | undefined,
+): string {
+  if (!anchor) return 'Trace view';
+  switch (anchor.kind) {
+    case 'event': {
+      const track = anchor.event.trackName
+        ? ` · ${sanitizeSingleLineMarkdown(anchor.event.trackName)}`
+        : '';
+      return `Event · ${formatTimeUs(anchor.event.startUs, 4)} (dur ${formatTimeUs(anchor.event.durationUs)})${track}`;
+    }
+    case 'time_range':
+      return `Time range · ${sanitizeSingleLineMarkdown(formatAnnotationLabel(anchor))}`;
+    case 'bookmark':
+      return `Bookmark · ${formatTimeUs(anchor.timeUs, 4)}`;
+    case 'view': {
+      const {span, durationUs} = formatAnchorTimeRange(
+        anchor.startUs,
+        anchor.endUs,
+      );
+      return `View · ${span} (${formatTimeUs(durationUs)})`;
+    }
+    case 'flow':
+      return `Flow (${anchor.direction}) · ${sanitizeSingleLineMarkdown(anchor.fromEvent.name)} (${formatTimeUs(anchor.fromEvent.startUs, 4)}) -> ${sanitizeSingleLineMarkdown(anchor.toEvent.name)} (${formatTimeUs(anchor.toEvent.startUs, 4)})`;
+    case 'detail_field': {
+      const truncated = anchor.snippet
+        ? truncateAnnotationSnippet(anchor.snippet)
+        : '';
+      const snippet = truncated
+        ? ` · ${sanitizeSingleLineMarkdown(truncated)}`
+        : '';
+      return `Detail field (${sanitizeSingleLineMarkdown(anchor.field)}) · ${sanitizeSingleLineMarkdown(anchor.event.name)} @ ${formatTimeUs(anchor.event.startUs, 4)}${snippet}`;
+    }
+    case 'region':
+      return `Region · ${sanitizeSingleLineMarkdown(formatAnnotationLabel(anchor))}`;
+    case 'counter':
+      return `Counter · ${sanitizeSingleLineMarkdown(formatAnnotationLabel(anchor))}`;
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+}
+
+function sanitizeSingleLineMarkdown(text: string): string {
+  return text
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .replace(/([\\`*_[\]<>])/g, '\\$1');
+}
+
+function formatThreadMarkdown(thread: CommentThread): string {
+  const anchor = getThreadAnchor(thread);
+  const status = thread.resolved ? 'Resolved' : 'Open';
+  const label =
+    sanitizeSingleLineMarkdown(thread.anchorOp) ||
+    (anchor ? sanitizeSingleLineMarkdown(formatAnnotationLabel(anchor)) : '') ||
+    'Current trace view';
+  const lines = [
+    `### [${status}] ${label}`,
+    '',
+    `- **Anchor:** ${formatAnnotationAnchorSummary(anchor)}`,
+  ];
+  const note = thread.text.replace(/\r\n?/g, '\n').trim();
+  if (note) {
+    lines.push('', note);
+  }
+  if (thread.replies.length > 0) {
+    lines.push('');
+    for (const reply of thread.replies) {
+      const author = sanitizeSingleLineMarkdown(reply.author) || 'Unknown';
+      const replyText = reply.text
+        .replace(/\r\n?/g, '\n')
+        .trim()
+        .split('\n')
+        .map((line, i) => (i === 0 || line.length === 0 ? line : `  ${line}`))
+        .join('\n');
+      lines.push(`- **${author}:** ${replyText}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/** Formats a session's annotations as Markdown for copy or download. */
+export function formatAnnotationsMarkdown(
+  sessionId: string,
+  threads: readonly CommentThread[],
+): string {
+  const open = threads
+    .filter((t) => !t.resolved)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const resolved = threads
+    .filter((t) => t.resolved)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const cleanSessionId = sanitizeSingleLineMarkdown(sessionId);
+  const heading = cleanSessionId
+    ? `# Trace Annotations (${cleanSessionId})`
+    : '# Trace Annotations';
+  const sections = [heading, `${open.length} open · ${resolved.length} resolved`];
+  if (open.length > 0) {
+    sections.push('## Open', ...open.map(formatThreadMarkdown));
+  }
+  if (resolved.length > 0) {
+    sections.push('## Resolved', ...resolved.map(formatThreadMarkdown));
+  }
+  return `${sections.join('\n\n')}\n`;
 }
 
 /** Loads persisted comments for a trace session from localStorage. */

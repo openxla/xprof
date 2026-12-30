@@ -33,3 +33,23 @@
   overflow-wrap: break-word; // Modern equivalent of word-wrap
   white-space: normal;       // Explicitly ensures text will wrap. This is default for block elements, but good to be explicit.
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .message-container {
+    border-color: var(--mat-sys-outline-variant);
+    background-color: var(--mat-sys-surface-container-low);
+  }
+
+  .main-message {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .sub-message {
+    color: var(--mat-sys-on-surface-variant);
+  }
+}

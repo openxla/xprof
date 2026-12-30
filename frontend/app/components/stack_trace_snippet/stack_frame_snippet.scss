@@ -115,3 +115,55 @@ mat-progress-bar {
   padding-left: 0.5em;
   padding-right: 0.5em;
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .stack-frame-snippet {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .stack-frame-snippet .address,
+  .stack-frame-snippet .address:not(.mat-expanded):hover {
+    background-color: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
+
+    mat-panel-title {
+      color: var(--mat-sys-on-surface);
+    }
+
+    ::ng-deep [class*='mat-expansion-indicator']::after {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    ::ng-deep [class*='mat-expansion-indicator'] svg {
+      fill: var(--mat-sys-on-surface-variant);
+    }
+  }
+
+  .stack-frame-snippet .address .external-link-icon {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .stack-frame-snippet td:first-child {
+    border-right-color: var(--mat-sys-outline-variant);
+  }
+
+  .stack-frame-snippet th:nth-child(n + 3),
+  .stack-frame-snippet td:nth-child(n + 3) {
+    border-left-color: var(--mat-sys-outline-variant);
+  }
+
+  .stack-frame-snippet .line-number {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .stack-frame-snippet .line-selected {
+    background-color: var(--mat-sys-secondary-container);
+    color: var(--mat-sys-on-secondary-container);
+  }
+}

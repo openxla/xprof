@@ -615,16 +615,11 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
           emscripten::optional_override([](traceviewer::Application& app) {
             app.timeline().ResetView();
           }))
-      // Same as the 'f' key: zooms to the selected event, if any.
-      .function(
-          "zoomToSelection",
-          emscripten::optional_override([](traceviewer::Application& app) {
-            traceviewer::Timeline& timeline = app.timeline();
-            const int selected_event_index = timeline.selected_event_index();
-            if (selected_event_index != -1) {
-              timeline.ZoomEvent(selected_event_index);
-            }
-          }))
+      // Same as the 'f' key: zooms to the selected events, if any.
+      .function("zoomToSelection", emscripten::optional_override(
+                                       [](traceviewer::Application& app) {
+                                         app.timeline().ZoomToSelection();
+                                       }))
       // Same as Alt+Left and Alt+Right: go back and forward between the views
       // that the user visited. They do nothing if there is no such view.
       .function("goToPreviousView", emscripten::optional_override(

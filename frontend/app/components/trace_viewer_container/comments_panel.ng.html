@@ -52,6 +52,17 @@
     }
 
     @if (comments().length > 0) {
+      @if (showSearch()) {
+        <input
+          class="comments-search-input"
+          type="search"
+          placeholder="Search notes and event names"
+          aria-label="Search annotations"
+          [ngModel]="searchText()"
+          (ngModelChange)="onSearchTextChange($event)"
+          (focus)="onSearchFocus()"
+          (keydown.escape)="onSearchEscape($event)" />
+      }
       <div class="comments-filter-row">
         <span class="comments-muted">
           {{visibleComments().length}}
@@ -266,7 +277,11 @@
         </div>
       } @empty {
         <div class="comments-empty">
-          {{filter() === 'resolved' ? 'No resolved annotations.' : 'No open annotations.'}}
+          @if (searchText().trim()) {
+            {{filter() === 'resolved' ? 'No matching resolved annotations.' : 'No matching open annotations.'}}
+          } @else {
+            {{filter() === 'resolved' ? 'No resolved annotations.' : 'No open annotations.'}}
+          }
         </div>
       }
     } @else {

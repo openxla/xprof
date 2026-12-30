@@ -208,6 +208,7 @@ export declare interface CommentThread {
 export const COMMENTS_STORAGE_PREFIX = 'xprof_trace_comments_v1_';
 
 const MAX_STORED_THREADS = 200;
+const MIN_THREADS_FOR_SEARCH = 4;
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -1016,6 +1017,20 @@ export function updateCanvasAnnotationNoteWithResult(
   };
 }
 
+/**
+ * Returns the text by which a thread can be found: its notes and replies, and
+ * the names shown on its anchor and used by its events.
+ */
+function getSearchableText(thread: CommentThread): string {
+  const anchor = getThreadAnchor(thread);
+  return [
+    thread.text,
+    ...thread.replies.map((reply) => reply.text),
+    thread.anchorOp,
+    anchor ? formatAnnotationLabel(anchor) : '',
+  ].join('\n');
+}
+
 /** Formats how long before `nowMs` the time `timeMs` was, e.g. '5m ago'. */
 export function formatTimeAgo(timeMs: number, nowMs: number): string {
   const elapsedMs = nowMs - timeMs;
@@ -1169,11 +1184,39 @@ export class CommentsPanel {
     () => this.anchor()?.label || 'Current trace view',
   );
 
+  /** Text that the listed threads must contain. */
+  protected readonly searchText = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
+  /**
+   * Keeps the search input mounted once focused below 4 threads until Escape
+   * or all threads are removed, avoiding focus loss on clear and mid-click
+   * layout shifts on blur.
+   */
+  protected readonly searchRetained = linkedSignal<string, boolean>({
+    source: this.sessionId,
+    computation: () => false,
+  });
+  protected readonly showSearch = computed(
+    () =>
+      this.comments().length >= MIN_THREADS_FOR_SEARCH ||
+      this.searchText().length > 0 ||
+      (this.searchRetained() && this.comments().length > 0),
+  );
+
   protected readonly visibleComments = computed<readonly CommentThread[]>(
     () => {
       const showResolved = this.filter() === 'resolved';
+      const query = this.searchText().trim().toLowerCase();
       return this.comments()
-        .filter((c) => c.resolved === showResolved)
+        .filter(
+          (c) =>
+            c.resolved === showResolved &&
+            (!query ||
+              getSearchableText(c).toLowerCase().includes(query) ||
+              this.hasOpenBox(c.id)),
+        )
         .sort((a, b) => b.createdAtMs - a.createdAtMs);
     },
   );
@@ -1221,6 +1264,10 @@ export class CommentsPanel {
     // thread (preventing stale prompts from attaching to a reused thread ID).
     effect(() => {
       const current = this.comments();
+      if (current.length === 0) {
+        this.searchText.set('');
+        this.searchRetained.set(false);
+      }
       const delId = this.deletingId();
       if (delId !== undefined && !current.some((c) => c.id === delId)) {
         this.deletingId.set(undefined);
@@ -1249,6 +1296,15 @@ export class CommentsPanel {
     return formatTimeAgo(createdAtMs, Date.now());
   }
 
+  /** Returns whether the user is replying to, editing or deleting a thread. */
+  private hasOpenBox(threadId: number): boolean {
+    return (
+      this.replyingId() === threadId ||
+      this.editingId() === threadId ||
+      this.deletingId() === threadId
+    );
+  }
+
   /** Returns the current in-memory threads displayed by the panel. */
   currentThreads(): readonly CommentThread[] {
     return this.comments();
@@ -1275,6 +1331,40 @@ export class CommentsPanel {
     this.filter.set(filter);
   }
 
+  protected onSearchFocus(): void {
+    if (this.comments().length < MIN_THREADS_FOR_SEARCH) {
+      this.searchRetained.set(true);
+    }
+  }
+
+  protected onSearchTextChange(text: string): void {
+    if (this.comments().length < MIN_THREADS_FOR_SEARCH) {
+      this.searchRetained.set(true);
+    }
+    this.searchText.set(text);
+  }
+
+  protected onSearchEscape(event: Event): void {
+    if (event instanceof KeyboardEvent && event.isComposing) return;
+    event.stopPropagation();
+    // The browser clears a search input on Escape as well, which would report a
+    // text change after the search was dismissed.
+    event.preventDefault();
+    const hadText = this.searchText().length > 0;
+    const willUnmountSearch = this.comments().length < MIN_THREADS_FOR_SEARCH;
+    this.searchText.set('');
+    this.searchRetained.set(false);
+    if (willUnmountSearch) {
+      const target =
+        this.composerInput()?.nativeElement ??
+        this.host.nativeElement.querySelector<HTMLElement>(
+          '.comments-filter-btn',
+        );
+      target?.focus();
+    } else if (!hadText && event.currentTarget instanceof HTMLElement) {
+      event.currentTarget.blur();
+    }
+  }
   protected onComposerEnter(event: Event): void {
     // Enter that confirms an IME candidate (e.g. CJK input) must not post.
     if (event instanceof KeyboardEvent && event.isComposing) return;
@@ -1289,6 +1379,8 @@ export class CommentsPanel {
     this.draftText.set('');
     // The new thread is open, so leave the resolved threads to show it.
     this.setFilter('open');
+    this.searchText.set('');
+    this.searchRetained.set(false);
     const anchorInput = this.anchor();
     const rawAnchor: AnnotationAnchor | undefined =
       anchorInput?.annotation ??
@@ -1372,11 +1464,14 @@ export class CommentsPanel {
   }
 
   protected toggleResolve(thread: CommentThread, event: Event): void {
+    // Compute index before closing any open reply/edit/delete box, because
+    // closing a box on a non-matching thread during an active search removes
+    // it from `visibleComments()`.
+    const index = this.visibleComments().findIndex((c) => c.id === thread.id);
     // Resolving or reopening moves the thread out of the current view.
     if (this.replyingId() === thread.id) this.closeReplyBox();
     if (this.editingId() === thread.id) this.cancelEditNote();
     if (this.deletingId() === thread.id) this.deletingId.set(undefined);
-    const index = this.visibleComments().findIndex((c) => c.id === thread.id);
     // Only the focus that leaves the view with the thread is moved. E.g. the
     // focus stays in the composer when the button is clicked in a browser
     // that does not focus a button on click.
@@ -1507,9 +1602,13 @@ export class CommentsPanel {
   private focusEditButton(threadId: number): void {
     afterNextRender(
       () => {
-        const target = this.host.nativeElement.querySelector<HTMLElement>(
-          `.comments-edit-note-btn[data-thread-id="${threadId}"], .comments-add-note-btn[data-thread-id="${threadId}"]`,
-        );
+        const host = this.host.nativeElement;
+        const target =
+          host.querySelector<HTMLElement>(
+            `.comments-edit-note-btn[data-thread-id="${threadId}"], .comments-add-note-btn[data-thread-id="${threadId}"]`,
+          ) ??
+          host.querySelector<HTMLElement>('.comments-search-input') ??
+          host.querySelector<HTMLElement>('.comments-filter-btn');
         target?.focus();
       },
       {injector: this.injector},
@@ -1564,11 +1663,14 @@ export class CommentsPanel {
   private focusReplyLink(threadId: number): void {
     afterNextRender(
       () => {
-        this.host.nativeElement
-          .querySelector<HTMLElement>(
+        const host = this.host.nativeElement;
+        const target =
+          host.querySelector<HTMLElement>(
             `.comments-reply-link[data-thread-id="${threadId}"]`,
-          )
-          ?.focus();
+          ) ??
+          host.querySelector<HTMLElement>('.comments-search-input') ??
+          host.querySelector<HTMLElement>('.comments-filter-btn');
+        target?.focus();
       },
       {injector: this.injector},
     );

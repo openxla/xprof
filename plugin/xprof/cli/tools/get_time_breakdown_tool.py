@@ -36,14 +36,15 @@ def _planes_of_file(
   return planes, []
 
 
-def _planes_of_session(
+def _session_files(
     session_id: str, host: str, bypass_cache: bool
-) -> list[time_breakdown.RawPlane]:
+) -> list[_TraceFile]:
   """Reads the planes of a session from its trace files."""
   del host, bypass_cache
-  return time_breakdown.raw_planes_from_profile_data(
+  planes = time_breakdown.raw_planes_from_profile_data(
       xplane_tools.iter_planes(session_id)
   )
+  return [("", planes, [])]
 
 
 def _hlo_protos(
@@ -75,14 +76,13 @@ def _read_hosts(
   Returns:
     The trace files read, and their local paths (empty for a server session).
     The host label is the trace file stem for local sessions with several
-    files, else empty.
+    files, the host name for server sessions with several hosts, else empty.
   """
   client = xprof_client.get_client()
   trace = pathlib.Path(str(session_id)).expanduser()
   exists = trace.exists()
   if not exists and not client.is_local_session(str(session_id)):
-    planes = _planes_of_session(session_id, host, bypass_cache)
-    return [("", planes, [])], []
+    return _session_files(session_id, host, bypass_cache), []
   if (
       exists
       and trace.is_file()
@@ -139,8 +139,8 @@ def get_time_breakdown(
     session_id: The XProf session ID or path to a local XPlane file/directory.
     host: Optional host. It selects the host fetched from an XProf server, or
       one trace file (by file stem or `get_hosts` name) of a local trace
-      directory. Without it, every trace file is read; core keys are then
-      `<host>/<plane>` when there are several.
+      directory. Without it, every host or trace file is read; core keys are
+      then `<host>/<plane>` when there are several.
     bypass_cache: Whether to bypass cache and recompute metrics.
 
   Returns:

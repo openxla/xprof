@@ -48,3 +48,112 @@
   color: common.$content-secondary-color;
   margin-bottom: 5px;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']),
+:host-context([data-theme='dark']) {
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  .description,
+  .control-title,
+  .tooltip-icon {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .mat-headline,
+  .mat-title,
+  mat-expansion-panel-header,
+  mat-panel-title,
+  mat-select {
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-expansion-panel {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .table {
+    border-color: var(--mat-sys-outline-variant);
+  }
+
+  ::ng-deep {
+    chart,
+    flop-rate-chart {
+      color: var(--mat-sys-on-surface);
+    }
+
+    svg text[fill='#000000'],
+    svg text[fill='#222222'],
+    svg text[fill='#444444'] {
+      fill: var(--mat-sys-on-surface);
+    }
+
+    svg g.google-visualization-tooltip path,
+    svg g.google-visualization-tooltip rect {
+      fill: var(--mat-sys-surface-container-high);
+      stroke: var(--mat-sys-outline-variant);
+    }
+
+    svg rect[fill='#cccccc'],
+    svg rect[fill='#ebebeb'] {
+      fill: var(--mat-sys-outline-variant);
+    }
+
+    svg rect[fill='#333333'] {
+      fill: var(--mat-sys-outline);
+    }
+
+    svg rect[fill='#ffffff'] {
+      fill: transparent;
+    }
+
+    mat-label,
+    [class*='mat-mdc-floating-label'] {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    input[matInput] {
+      color: var(--mat-sys-on-surface);
+      caret-color: var(--mat-sys-primary);
+    }
+
+    mat-select > .mat-mdc-select-trigger span,
+    mat-select > .mat-mdc-select-trigger svg,
+    [class*='mat-mdc-select-placeholder'] {
+      color: var(--mat-sys-on-surface);
+      fill: currentColor;
+    }
+
+    [class*='mdc-notched-outline__'] {
+      border-color: var(--mat-sys-outline);
+    }
+
+    .google-visualization-table-table,
+    .google-chart-table-table-cell {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+      border-bottom: 1px solid var(--mat-sys-outline-variant);
+    }
+
+    .google-chart-table-header-cell {
+      background-color: var(--mat-sys-surface-container-high);
+      color: var(--mat-sys-on-surface);
+      border-bottom: 1px solid var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-over .google-chart-table-table-cell,
+    .google-visualization-table-tr-sel .google-chart-table-table-cell {
+      background-color: var(--mat-sys-surface-container-highest);
+    }
+  }
+
+  a,
+  ::ng-deep a {
+    color: var(--mat-sys-primary);
+  }
+}

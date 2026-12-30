@@ -1,4 +1,5 @@
 import {
+  AfterViewInit,
   ChangeDetectionStrategy,
   Component,
   DestroyRef,
@@ -132,11 +133,12 @@ function reconcileVisibleColumnIds(
   templateUrl: './hlo_stats.ng.html',
   styleUrls: ['./hlo_stats.scss'],
 })
-export class HloStats extends Dashboard implements OnDestroy {
+export class HloStats extends Dashboard implements AfterViewInit, OnDestroy {
   tool = 'hlo_op_stats';
   sessionId = '';
   host = '';
   private lastBaseSessionId = '';
+  private readonly hostElementRef = inject(ElementRef);
   private readonly injector = inject(Injector);
   private readonly dataService: DataServiceV2Interface = inject(
     DATA_SERVICE_INTERFACE_TOKEN,
@@ -1018,6 +1020,106 @@ export class HloStats extends Dashboard implements OnDestroy {
     this.flopRateChartYColumn = this.dataTable.getColumnIndex(
       MEASURED_FLOP_RATE_ID,
     );
+  }
+
+  ngAfterViewInit() {
+    this.updatePieChartThemeOptions(false);
+    this.observeThemeChanges();
+  }
+
+  private isDarkTheme(): boolean {
+    const docEl = document.documentElement;
+    const body = document.body;
+    if (
+      docEl.classList.contains('dark-theme') ||
+      docEl.classList.contains('dark') ||
+      docEl.getAttribute('data-theme') === 'dark' ||
+      body.classList.contains('dark-theme') ||
+      body.getAttribute('data-theme') === 'dark'
+    ) {
+      return true;
+    }
+    const hostEl = this.hostElementRef.nativeElement;
+    return (
+      hostEl instanceof Element && Boolean(hostEl.closest('[data-theme="dark"]'))
+    );
+  }
+
+  private lastThemeKey = '';
+
+  private updatePieChartThemeOptions(notify: boolean) {
+    const isDark = this.isDarkTheme();
+    let textColor = '';
+    let surfaceColor = '';
+    let options: google.visualization.PieChartOptions = PIE_CHART_OPTIONS;
+    if (isDark) {
+      const hostEl = this.hostElementRef.nativeElement;
+      const style = getComputedStyle(
+        hostEl instanceof Element ? hostEl : document.documentElement,
+      );
+      textColor =
+        style.getPropertyValue('--mat-sys-on-surface').trim() || '#e6e1e5';
+      surfaceColor =
+        style.getPropertyValue('--mat-sys-surface-container-low').trim() ||
+        '#191c20';
+      options = {
+        ...PIE_CHART_OPTIONS,
+        legend: {textStyle: {fontSize: 10, color: textColor}},
+        titleTextStyle: {color: textColor},
+        pieSliceBorderColor: surfaceColor,
+      };
+    }
+    const themeKey = `${isDark}|${textColor}|${surfaceColor}`;
+    if (notify && themeKey === this.lastThemeKey) {
+      return;
+    }
+    this.lastThemeKey = themeKey;
+    this.dataInfoCategoryChart.options = options;
+    this.dataInfoOpChart.options = options;
+    this.dataInfoOpReplicaGroupChart.options = options;
+    this.dataInfoRematerializationChart.options = options;
+    this.dataInfoRematerializationCategoryChart.options = options;
+    this.dataInfoOutsideCompilationChart.options = options;
+    if (notify) {
+      this.pieChartDataProvider.notifyCharts();
+      this.replicaGroupDataProvider.notifyCharts();
+    }
+  }
+
+  private observeThemeChanges() {
+    if (typeof MutationObserver === 'undefined') return;
+    this.zone.runOutsideAngular(() => {
+      const observer = new MutationObserver(() => {
+        this.updatePieChartThemeOptions(true);
+      });
+      const rootConfig = {
+        attributes: true,
+        attributeFilter: ['class', 'data-theme'],
+      };
+      observer.observe(document.documentElement, rootConfig);
+      if (document.body) {
+        observer.observe(document.body, rootConfig);
+      }
+      const ancestorConfig = {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      };
+      let current: Element | null =
+        this.hostElementRef.nativeElement instanceof Element
+          ? this.hostElementRef.nativeElement
+          : null;
+      while (
+        current &&
+        current !== document.body &&
+        current !== document.documentElement
+      ) {
+        observer.observe(current, ancestorConfig);
+        current = current.parentElement;
+      }
+      this.destroyRef.onDestroy(() => {
+        observer.disconnect();
+      });
+    });
   }
 
   ngOnDestroy() {

@@ -544,6 +544,8 @@ export interface SelectedEvent {
   hloModule?: string;
   hloOpName?: string;
   adjacentNodes?: AdjacentNodesResponse;
+  /** Set while the selected operation's full graph is loading. */
+  pendingGraphKey?: string;
   args?: Record<string, unknown>;
   pid?: number;
   tid?: number;

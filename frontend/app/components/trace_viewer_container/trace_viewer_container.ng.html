@@ -387,8 +387,9 @@
                 <as-split-area [size]="40" class="split-area-right">
                   <div class="split-area-inner">
                     <ng-template #hloMiniGraphTemplate>
-                      <div *ngIf="miniGraph" class="hlo-mini-graph-section" data-test-id="hlo-mini-graph">
+                      <div class="hlo-mini-graph-section" data-test-id="hlo-mini-graph">
                         <svg
+                          *ngIf="miniGraph"
                           class="hlo-mini-graph-svg"
                           [attr.viewBox]="'0 0 ' + miniGraph.width + ' ' + miniGraph.height"
                           role="img"
@@ -458,9 +459,14 @@
                               [attr.y]="node.y + 30">{{node.displaySubtitle}}</text>
                           </g>
                         </svg>
+                        @if (selectedEvent?.pendingGraphKey) {
+                          <div class="hlo-mini-graph-loading" role="status" aria-label="Loading HLO dependencies">
+                            <mat-progress-spinner mode="indeterminate" diameter="18" strokeWidth="2" aria-hidden="true"></mat-progress-spinner>
+                          </div>
+                        }
                       </div>
                     </ng-template>
-                    <ng-container *ngIf="!hasHloTextProperty() && miniGraph">
+                    <ng-container *ngIf="!hasHloTextProperty() && (miniGraph || selectedEvent.pendingGraphKey)">
                       <ng-container *ngTemplateOutlet="hloMiniGraphTemplate"></ng-container>
                     </ng-container>
                     <ng-container *ngFor="let prop of rightSideProperties; trackBy: trackByProperty">
@@ -499,7 +505,7 @@
                         <span class="detail-value hlo-preview" *ngIf="isPropCollapsed(prop)">{{getPropPreview(prop)}}</span>
                         <span class="detail-value" *ngIf="!isPropCollapsed(prop)">{{prop.value}}</span>
                       </div>
-                      <ng-container *ngIf="prop.property === 'HLO Text' && miniGraph">
+                      <ng-container *ngIf="prop.property === 'HLO Text' && (miniGraph || selectedEvent.pendingGraphKey)">
                         <ng-container *ngTemplateOutlet="hloMiniGraphTemplate"></ng-container>
                       </ng-container>
                     </ng-container>

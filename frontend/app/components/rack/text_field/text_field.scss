@@ -1,0 +1,223 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:host {
+  display: inline-flex;
+  vertical-align: middle;
+  width: 100%;
+}
+
+.rack-text-field-container {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  gap: 4px;
+}
+
+.rack-field-label {
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.rack-input-wrapper {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2, 8px);
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 var(--spacing-2, 8px);
+  border-radius: var(--radius-xs, 4px);
+  background-color: var(--mat-sys-surface);
+  border: 1px solid var(--mat-sys-outline);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.rack-text-field-container.filled .rack-input-wrapper {
+  background-color: var(--mat-sys-surface-container-highest);
+  border-color: transparent;
+  border-bottom: 1px solid var(--mat-sys-outline);
+  border-radius: var(--radius-xs, 4px) var(--radius-xs, 4px) 0 0;
+}
+
+.rack-input-wrapper:focus-within {
+  border-color: var(--mat-sys-primary);
+  box-shadow: 0 0 0 1px var(--mat-sys-primary);
+}
+
+.rack-text-field-container.filled .rack-input-wrapper:focus-within {
+  border-bottom-color: var(--mat-sys-primary);
+  border-bottom-width: 2px;
+  box-shadow: none;
+}
+
+.rack-text-field-container.error .rack-input-wrapper {
+  border-color: var(--mat-sys-error);
+}
+
+.rack-text-field-container.error .rack-input-wrapper:focus-within {
+  border-color: var(--mat-sys-error);
+  box-shadow: 0 0 0 1px var(--mat-sys-error);
+}
+
+.rack-text-field-container.filled.error .rack-input-wrapper {
+  border-color: transparent;
+  border-bottom: 1px solid var(--mat-sys-error);
+}
+
+.rack-text-field-container.filled.error .rack-input-wrapper:focus-within {
+  border-color: transparent;
+  border-bottom: 2px solid var(--mat-sys-error);
+  box-shadow: none;
+}
+
+.rack-text-field-container.disabled,
+.rack-search-bar.disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+:host([disabled]),
+:host([disabled]) *,
+.rack-text-field-container.disabled,
+.rack-text-field-container.disabled *,
+.rack-search-bar.disabled,
+.rack-search-bar.disabled * {
+  cursor: default;
+}
+
+input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+  color: var(--mat-sys-on-surface);
+}
+
+input::placeholder {
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.rack-search-bar input[type='search']::-webkit-search-cancel-button {
+  appearance: none;
+  display: none;
+}
+
+.affix {
+  font: var(--mat-sys-body-small);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.error-text {
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  color: var(--mat-sys-error);
+}
+
+.supporting-text {
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+// Search bar styling
+.rack-search-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-1, 4px);
+  height: 32px;
+  padding: 0 var(--spacing-2, 8px);
+  border-radius: var(--radius-xs, 4px);
+  background-color: var(--mat-sys-surface);
+  border: 1px solid var(--mat-sys-outline);
+  width: 100%;
+  box-sizing: border-box;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.rack-search-bar:focus-within {
+  border-color: var(--mat-sys-primary);
+  box-shadow: 0 0 0 1px var(--mat-sys-primary);
+}
+
+:host([data-density='comfortable']) .rack-input-wrapper,
+:host([data-density='comfortable']) .rack-search-bar {
+  height: 40px;
+  gap: var(--spacing-2, 8px);
+  padding: 0 var(--spacing-3, 12px);
+}
+
+:host([data-density='comfortable']) input {
+  font: var(--mat-sys-body-medium);
+  letter-spacing: var(--mat-sys-body-medium-tracking);
+}
+
+// Narrow :host + direct-child `>` ::ng-deep exception for projected icon slots
+// under Emulated encapsulation; moving to shared rack_theme/_icons.scss is
+// deferred to post-landing cleanup so the 18 parallel Rack CLs stay conflict-free.
+:host .rack-input-wrapper > ::ng-deep [slot='leading-icon'],
+:host .rack-input-wrapper > ::ng-deep [leading-icon],
+:host .rack-input-wrapper > ::ng-deep [slot='trailing-icon'],
+:host .rack-input-wrapper > ::ng-deep [trailing-icon],
+.search-icon,
+.clear-icon {
+  font-family: 'Google Symbols', 'Material Symbols Outlined', sans-serif;
+  font-variation-settings: var(--rack-icon-settings-sm);
+  font-size: var(--rack-icon-size-sm, 16px);
+  width: var(--rack-icon-size-sm, 16px);
+  height: var(--rack-icon-size-sm, 16px);
+  line-height: var(--rack-icon-size-sm, 16px);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--mat-sys-on-surface-variant);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: 'liga';
+}
+
+:host([data-density='comfortable']) .search-icon,
+:host([data-density='comfortable']) .clear-icon,
+:host([data-density='comfortable']) .rack-input-wrapper > ::ng-deep [slot='leading-icon'],
+:host([data-density='comfortable']) .rack-input-wrapper > ::ng-deep [leading-icon],
+:host([data-density='comfortable']) .rack-input-wrapper > ::ng-deep [slot='trailing-icon'],
+:host([data-density='comfortable']) .rack-input-wrapper > ::ng-deep [trailing-icon] {
+  font-variation-settings: var(--rack-icon-settings-md);
+  font-size: var(--rack-icon-size-md, 18px);
+  width: var(--rack-icon-size-md, 18px);
+  height: var(--rack-icon-size-md, 18px);
+  line-height: var(--rack-icon-size-md, 18px);
+}
+
+.clear-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}

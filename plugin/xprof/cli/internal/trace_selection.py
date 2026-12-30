@@ -66,6 +66,7 @@ TOOL_TRAITS: types.MappingProxyType[str, ToolTraits] = types.MappingProxyType({
     "get_hlo_neighborhood": ToolTraits(combine="none"),
     "get_hlo_text": ToolTraits(combine="none"),
     "get_hosts": ToolTraits(combine="none"),
+    "get_idle_gaps": ToolTraits(combine="none"),
     "get_kernel_stats": ToolTraits(
         combine="summed", all_traces_arg=("device_to_use", "all")
     ),

@@ -169,6 +169,21 @@ py_library(
 )
 
 py_library(
+    name = "get_idle_gaps_tool",
+    srcs = ["get_idle_gaps_tool.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:gap_labels",
+        "//plugin/xprof/cli/internal:gap_labels_xspace",
+        "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "@pypi//protobuf",
+    ],
+)
+
+py_library(
     name = "get_peak_allocations_tool",
     srcs = ["get_peak_allocations_tool.py"],
     # type_checking = True,

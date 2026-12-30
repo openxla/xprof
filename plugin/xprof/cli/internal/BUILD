@@ -77,6 +77,19 @@ py_library(
 )
 
 py_library(
+    name = "gap_labels",
+    srcs = ["gap_labels.py"],
+    # type_checking = True,
+    deps = [":gap_labels_xspace"],
+)
+
+py_library(
+    name = "gap_labels_xspace",
+    srcs = ["gap_labels_xspace.py"],
+    # type_checking = True,
+)
+
+py_library(
     name = "kernel_utilization_utils",
     srcs = ["kernel_utilization_utils.py"],
     # type_checking = True,

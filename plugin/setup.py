@@ -219,6 +219,7 @@ PACKAGE_DATA = {
         'xloop/scoring/default_policy.textproto',
         'xloop/scoring/testdata/*.json',
         'cli/internal/oss/hlo_descriptor_set.pb',
+        'cli/internal/oss/xplane_descriptor_set.pb',
     ],
 }
 # Namespace packages that do not ship. The test data that a wheel needs is

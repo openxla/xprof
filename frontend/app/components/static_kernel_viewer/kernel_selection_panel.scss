@@ -14,10 +14,10 @@
   letter-spacing: var(--mat-sys-body-small-tracking);
 }
 
-:host-context(.dark-theme),
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
 :host-context(html.dark),
-:host-context([data-theme='dark']),
-:host([data-theme='dark']) {
+:host-context([data-theme='dark']) {
   @include kernel_unit_palette.kernel-unit-tokens-dark;
 }
 

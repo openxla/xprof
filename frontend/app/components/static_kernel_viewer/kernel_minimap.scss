@@ -578,3 +578,47 @@
   border-left: 1px solid var(--minimap-pill-border, #ccc);
   padding-left: 6px;
 }
+
+// When the host page is in dark mode and the canvas still reports the default
+// light Catapult palette, style the minimap chrome with dark --mat-sys-* tokens
+// without overriding explicit dark canvas palettes such as Dracula.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .minimap-bar[data-palette='Catapult'] {
+    background: var(--mat-sys-surface-container-low);
+    border-bottom-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+
+    // Override inline Catapult --minimap-* bindings once on direct children so
+    // all ruler, lens, curtain, handle, hover pill, and button states adapt.
+    > .minimap-header,
+    > .minimap-viewport {
+      --minimap-bg: var(--mat-sys-surface-container-low);
+      --minimap-midtone: var(--mat-sys-outline-variant);
+      --minimap-expanded-header: var(--mat-sys-surface-container-high);
+      --minimap-ruler-line: var(--mat-sys-outline-variant);
+      --minimap-ink: var(--mat-sys-on-surface);
+      --minimap-ink-muted: var(--mat-sys-on-surface-variant);
+      --minimap-ruler-ink: var(--mat-sys-on-surface-variant);
+      --minimap-lens: var(--mat-sys-primary);
+      --minimap-on-lens: var(--mat-sys-on-primary);
+      --minimap-halo: var(--mat-sys-surface-container-lowest);
+      --minimap-curtain: color-mix(in srgb, var(--mat-sys-scrim) 45%, transparent);
+      --minimap-surface-raised: var(--mat-sys-surface-container-high);
+      --minimap-pill-ink: var(--mat-sys-on-surface);
+      --minimap-pill-ink-muted: var(--mat-sys-on-surface-variant);
+      --minimap-pill-border: var(--mat-sys-outline-variant);
+    }
+
+    .header-top,
+    .minimap-ruler {
+      background-color: var(--mat-sys-surface-container);
+    }
+
+    .fit-button {
+      --minimap-bg: var(--mat-sys-surface-container-high);
+    }
+  }
+}

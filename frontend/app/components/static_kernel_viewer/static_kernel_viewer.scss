@@ -1608,7 +1608,8 @@ trace-viewer-container.trace-loaded {
   }
 }
 
-:host-context(.dark-theme) .kernel-card,
+:host-context(html.dark-theme) .kernel-card,
+:host-context(body.dark-theme) .kernel-card,
 :host-context(html.dark) .kernel-card,
 :host-context([data-theme='dark']) .kernel-card {
   @include kernel_unit_palette.kernel-unit-tokens-dark;

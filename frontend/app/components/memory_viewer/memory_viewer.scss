@@ -1,6 +1,7 @@
 /** CSS for a memory viewer component. */
 
 @use 'frontend/app/styles/common';
+@use 'dark_mode';
 
 :host {
   display: block;
@@ -37,4 +38,25 @@ mat-progress-bar {
   width: 100%;
   margin: 300px 0;
   z-index: 1;
+}
+
+@include dark_mode.dark-mode {
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  mat-sidenav-container,
+  mat-sidenav-content {
+    background-color: var(--mat-sys-surface);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-sidenav {
+    background-color: var(--mat-sys-surface-container-low);
+    border-right-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .loading-message {
+    color: var(--mat-sys-on-surface-variant);
+  }
 }

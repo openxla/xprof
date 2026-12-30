@@ -1,6 +1,7 @@
 /** CSS for a side control component. */
 
 @use 'frontend/app/styles/common';
+@use '../dark_mode';
 
 .item-container {
   padding: 20px 20px 0;
@@ -17,4 +18,96 @@
 .row {
   display: flex;
   align-items: center;
+}
+
+@include dark_mode.dark-mode {
+  // Emit select and option tokens on the host so inline popover overlays
+  // (inserted inside mat-select on first open and mat-form-field on subsequent
+  // opens) inherit dark panel and option surfaces.
+  // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
+  --mat-select-panel-background-color: var(--mat-sys-surface-container);
+  --mat-option-label-text-color: var(--mat-sys-on-surface);
+  --mat-option-selected-state-label-text-color: var(
+    --mat-sys-on-secondary-container
+  );
+  --mat-option-selected-state-layer-color: var(--mat-sys-secondary-container);
+  --mat-option-hover-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 8%,
+    transparent
+  );
+  --mat-option-focus-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 12%,
+    transparent
+  );
+  // stylelint-enable ng-components/use-material-overrides
+
+  ::ng-deep {
+    mat-form-field:not(.mat-form-field-disabled):not(.mat-form-field-invalid)
+      mat-label,
+    mat-form-field:not(.mat-form-field-disabled):not(.mat-form-field-invalid)
+      [class*='mdc-floating-label'] {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    mat-form-field:not(.mat-form-field-disabled):not(
+        .mat-form-field-invalid
+      ):not(.mat-focused):hover
+      mat-label,
+    mat-form-field:not(.mat-form-field-disabled):not(
+        .mat-form-field-invalid
+      ):not(.mat-focused):hover
+      [class*='mdc-floating-label'] {
+      color: var(--mat-sys-on-surface);
+    }
+
+    mat-form-field.mat-focused:not(.mat-form-field-disabled):not(
+        .mat-form-field-invalid
+      )
+      mat-label,
+    mat-form-field.mat-focused:not(.mat-form-field-disabled):not(
+        .mat-form-field-invalid
+      )
+      [class*='mdc-floating-label'] {
+      color: var(--mat-sys-primary);
+    }
+
+    mat-form-field:not(.mat-form-field-disabled) mat-select,
+    mat-form-field:not(.mat-form-field-disabled)
+      [class*='mat-mdc-select-value'] {
+      color: var(--mat-sys-on-surface);
+    }
+
+    mat-form-field:not(.mat-form-field-disabled)
+      [class*='mat-mdc-select-arrow'] {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    mat-form-field.mat-focused:not(.mat-form-field-disabled):not(
+        .mat-form-field-invalid
+      )
+      [class*='mat-mdc-select-arrow'] {
+      color: var(--mat-sys-primary);
+    }
+
+    mat-form-field:not(.mat-form-field-disabled):not(.mat-form-field-invalid)
+      [class*='mdc-notched-outline__'] {
+      border-color: var(--mat-sys-outline);
+    }
+
+    mat-form-field:not(.mat-form-field-disabled):not(
+        .mat-form-field-invalid
+      ):not(.mat-focused):hover
+      [class*='mdc-notched-outline__'] {
+      border-color: var(--mat-sys-on-surface);
+    }
+
+    mat-form-field.mat-focused:not(.mat-form-field-disabled):not(
+        .mat-form-field-invalid
+      )
+      [class*='mdc-notched-outline__'] {
+      border-color: var(--mat-sys-primary);
+    }
+  }
 }

@@ -1,6 +1,7 @@
 /** CSS for a max heap chart view component. */
 
 @use 'frontend/app/styles/common';
+@use '../dark_mode';
 
 :host {
   display: block;
@@ -16,5 +17,26 @@
 :host ::ng-deep {
   svg > g > g.google-visualization-tooltip {
     pointer-events: none;
+  }
+}
+
+@include dark_mode.dark-mode {
+  .description {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  ::ng-deep {
+    svg > rect:first-of-type {
+      fill: transparent;
+    }
+
+    svg > g > g.google-visualization-tooltip > path {
+      fill: var(--mat-sys-surface-container-highest);
+      stroke: var(--mat-sys-outline-variant);
+    }
+
+    svg > g > g.google-visualization-tooltip text {
+      fill: var(--mat-sys-on-surface);
+    }
   }
 }

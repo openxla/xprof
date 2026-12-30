@@ -878,6 +878,210 @@ button:not(.checked) .settings-switch-icon {
   margin-top: 2px;
 }
 
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  mat-divider {
+    border-color: var(--mat-sys-outline-variant);
+  }
+
+  .trace-viewer-header {
+    color: var(--mat-sys-on-surface);
+
+    button[mat-button]:not([color]) {
+      color: var(--mat-sys-on-surface);
+    }
+
+    button[mat-icon-button]:not([color]) {
+      color: var(--mat-sys-on-surface-variant);
+    }
+  }
+
+  .filter-input {
+    color: var(--mat-sys-on-surface);
+    caret-color: var(--mat-sys-primary);
+
+    &::placeholder {
+      color: var(--mat-sys-on-surface-variant);
+    }
+  }
+
+  .filter-panel-description,
+  .upload-message {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .upload-overlay {
+    background-color: color-mix(
+      in srgb,
+      var(--mat-sys-surface) 85%,
+      transparent
+    );
+
+    mat-icon {
+      color: var(--mat-sys-primary);
+    }
+  }
+
+  .trace-viewer-header .settings-button-wrapper > button[mat-icon-button] {
+    color: var(--mat-sys-on-surface-variant);
+
+    &:hover,
+    &:focus-visible {
+      background-color: var(--mat-sys-surface-container-highest);
+      color: var(--mat-sys-on-surface);
+    }
+
+    &.active {
+      background-color: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+    }
+  }
+}
+
+// The Settings dialog template renders inside `.cdk-overlay-container` outside
+// `<trace-viewer>`, so root-scoped dark overrides pierce encapsulation here.
+::ng-deep
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) {
+  .settings-dialog-container {
+    background: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
+
+    .settings-dialog-header,
+    .settings-sidebar,
+    .settings-dialog-footer,
+    .settings-row,
+    .settings-contrast-row,
+    .feature-flag-row {
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .settings-sidebar,
+    .settings-speed-card {
+      background: var(--mat-sys-surface-container);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .settings-dialog-footer {
+      background: var(--mat-sys-surface-container-high);
+    }
+
+    .settings-dialog-header-title,
+    .settings-section-title,
+    .settings-row-label,
+    .settings-slider-title,
+    .settings-palette-name,
+    .feature-flag-name,
+    .settings-actions button[mat-button]:not([color]) {
+      color: var(--mat-sys-on-surface);
+    }
+
+    .settings-section-subtitle,
+    .settings-row-subtext,
+    .settings-slider-subtitle,
+    .feature-flag-description,
+    .custom-colors-hint {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    .settings-nav-item {
+      color: var(--mat-sys-on-surface-variant);
+
+      &:hover {
+        background: var(--mat-sys-surface-container-highest);
+        color: var(--mat-sys-on-surface);
+      }
+
+      &.active {
+        background: var(--mat-sys-secondary-container);
+        color: var(--mat-sys-on-secondary-container);
+      }
+    }
+
+    .settings-reset-btn {
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface-variant);
+
+      &.active {
+        border-color: var(--mat-sys-primary);
+        background: var(--mat-sys-secondary-container);
+        color: var(--mat-sys-on-secondary-container);
+      }
+    }
+
+    .settings-switch-btn {
+      background: var(--mat-sys-surface-container-highest);
+
+      .settings-switch-thumb {
+        background: var(--mat-sys-on-surface-variant);
+      }
+
+      &:not(.checked) .settings-switch-icon {
+        color: var(--mat-sys-surface-container-highest);
+      }
+
+      &.checked {
+        background: var(--mat-sys-primary);
+
+        .settings-switch-thumb {
+          background: var(--mat-sys-on-primary);
+        }
+
+        .settings-switch-icon {
+          color: var(--mat-sys-primary);
+        }
+      }
+    }
+
+    .settings-slider-input,
+    .settings-radio-input {
+      accent-color: var(--mat-sys-primary);
+    }
+
+    .settings-slider-badge {
+      color: var(--mat-sys-primary);
+    }
+
+    .settings-palette-option {
+      &:hover {
+        background: var(--mat-sys-surface-container);
+      }
+
+      &.selected {
+        background: var(--mat-sys-surface-container-highest);
+      }
+    }
+
+    .custom-color-input,
+    .custom-color-add-button {
+      border-color: var(--mat-sys-outline);
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    .custom-color-remove-button {
+      background-color: var(--mat-sys-surface-container-highest);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .feature-flag-warning {
+      color: var(--mat-sys-warning);
+    }
+
+    .feature-flag-badge {
+      background: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+    }
+
+    .settings-actions button[mat-flat-button]:disabled {
+      background-color: var(--mat-sys-surface-container-highest);
+      color: var(--mat-sys-on-surface-variant);
+    }
+  }
+}
+
 ::ng-deep .settings-dialog-mat-dialog-container {
   .mat-mdc-dialog-container,
   .mat-dialog-container {

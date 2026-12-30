@@ -126,3 +126,17 @@
   margin-left: var(--spacing-3);
   color: var(--mat-sys-on-surface-variant);
 }
+
+:host-context(html.dark-theme) .component-selection button.in-use:not(.is-selected):not(.has-error),
+:host-context(body.dark-theme) .component-selection button.in-use:not(.is-selected):not(.has-error),
+:host-context(html.dark) .component-selection button.in-use:not(.is-selected):not(.has-error),
+:host-context([data-theme='dark']) .component-selection button.in-use:not(.is-selected):not(.has-error) {
+  color: var(--mat-sys-tertiary);
+}
+
+:host-context(html.dark-theme) mat-hint,
+:host-context(body.dark-theme) mat-hint,
+:host-context(html.dark) mat-hint,
+:host-context([data-theme='dark']) mat-hint {
+  color: var(--mat-sys-on-surface-variant);
+}

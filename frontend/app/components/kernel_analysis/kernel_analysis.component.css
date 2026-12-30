@@ -60,3 +60,182 @@ app-kernel-analysis .kernel-analysis-container .mat-step-header .mat-step-label-
 app-kernel-analysis .kernel-analysis-container .mat-step-header.mat-step-header[aria-selected="true"] {
   background-color: var(--mat-sys-surface-container);
 }
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) {
+  /* stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import */
+  --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+  --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+  --mat-form-field-outlined-disabled-outline-color: var(--mat-sys-outline-variant);
+  --mat-form-field-outlined-label-text-color: var(--mat-sys-on-surface-variant);
+  --mat-form-field-outlined-hover-label-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-focus-label-text-color: var(--mat-sys-primary);
+  --mat-form-field-outlined-disabled-label-text-color: var(--mat-sys-outline);
+  --mat-form-field-outlined-input-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-disabled-input-text-color: var(--mat-sys-outline);
+  --mat-form-field-outlined-input-text-placeholder-color: var(--mat-sys-on-surface-variant);
+  --mat-form-field-outlined-caret-color: var(--mat-sys-primary);
+  --mat-form-field-enabled-select-arrow-color: var(--mat-sys-on-surface-variant);
+  --mat-form-field-error-text-color: var(--mat-sys-error);
+  --mat-form-field-outlined-error-outline-color: var(--mat-sys-error);
+  --mat-form-field-outlined-error-hover-outline-color: var(--mat-sys-error);
+  --mat-form-field-outlined-error-focus-outline-color: var(--mat-sys-error);
+  --mat-form-field-outlined-error-label-text-color: var(--mat-sys-error);
+  --mat-form-field-outlined-error-hover-label-text-color: var(--mat-sys-error);
+  --mat-form-field-outlined-error-focus-label-text-color: var(--mat-sys-error);
+  --mat-form-field-outlined-error-caret-color: var(--mat-sys-error);
+  --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+  --mat-select-placeholder-text-color: var(--mat-sys-on-surface-variant);
+  --mat-select-enabled-arrow-color: var(--mat-sys-on-surface-variant);
+  --mat-select-focused-arrow-color: var(--mat-sys-primary);
+  --mat-select-invalid-arrow-color: var(--mat-sys-error);
+  --mat-checkbox-label-text-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-icon-color: var(--mat-sys-outline);
+  --mat-checkbox-unselected-hover-icon-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-focus-icon-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-hover-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-focus-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-pressed-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-selected-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-hover-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-focus-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-pressed-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-checkmark-color: var(--mat-sys-on-primary);
+  --mat-checkbox-selected-hover-state-layer-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-focus-state-layer-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-pressed-state-layer-color: var(--mat-sys-primary);
+  --mat-button-outlined-label-text-color: var(--mat-sys-on-surface);
+  --mat-button-outlined-outline-color: var(--mat-sys-outline);
+  --mat-button-outlined-state-layer-color: var(--mat-sys-on-surface);
+  --mat-button-text-label-text-color: var(--mat-sys-on-surface);
+  --mat-button-text-disabled-label-text-color: var(--mat-sys-outline);
+  --mat-button-text-state-layer-color: var(--mat-sys-on-surface);
+  --mat-button-filled-container-color: var(--mat-sys-primary);
+  --mat-button-filled-label-text-color: var(--mat-sys-on-primary);
+  --mat-button-filled-disabled-container-color: var(--mat-sys-surface-container-high);
+  --mat-button-filled-disabled-label-text-color: var(--mat-sys-on-surface-variant);
+  --mat-list-list-item-label-text-color: var(--mat-sys-on-surface);
+  --mat-list-list-item-supporting-text-color: var(--mat-sys-on-surface-variant);
+  --mat-list-list-item-trailing-supporting-text-color: var(--mat-sys-on-surface-variant);
+  --mat-list-list-item-leading-icon-color: var(--mat-sys-on-surface-variant);
+  --mat-list-list-item-trailing-icon-color: var(--mat-sys-on-surface-variant);
+  --mat-list-list-item-hover-label-text-color: var(--mat-sys-on-surface);
+  --mat-list-list-item-hover-trailing-icon-color: var(--mat-sys-on-surface);
+  --mat-list-list-item-hover-state-layer-color: var(--mat-sys-on-surface);
+  --mat-list-list-item-focus-label-text-color: var(--mat-sys-on-surface);
+  --mat-list-list-item-focus-state-layer-color: var(--mat-sys-on-surface);
+  --mat-icon-button-icon-color: var(--mat-sys-on-surface-variant);
+  --mat-icon-button-disabled-icon-color: var(--mat-sys-outline);
+  --mat-icon-button-state-layer-color: var(--mat-sys-on-surface);
+  --mat-expansion-container-background-color: var(--mat-sys-surface);
+  --mat-expansion-container-text-color: var(--mat-sys-on-surface);
+  --mat-expansion-header-text-color: var(--mat-sys-on-surface);
+  --mat-expansion-header-description-color: var(--mat-sys-on-surface-variant);
+  --mat-expansion-header-indicator-color: var(--mat-sys-on-surface-variant);
+  --mat-expansion-header-hover-state-layer-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+  --mat-expansion-header-focus-state-layer-color: color-mix(in srgb, var(--mat-sys-on-surface) 12%, transparent);
+  --mat-expansion-header-disabled-state-text-color: var(--mat-sys-outline);
+  --mat-expansion-actions-divider-color: var(--mat-sys-outline-variant);
+  --mat-stepper-header-hover-state-layer-color: var(--mat-sys-surface-container-high);
+  --mat-stepper-header-focus-state-layer-color: var(--mat-sys-surface-container-high);
+  --mat-divider-color: var(--mat-sys-outline-variant);
+  /* stylelint-enable ng-components/use-material-overrides */
+
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis {
+  display: block;
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) div.kernel-analysis-select-panel.mat-mdc-select-panel {
+  /* stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode select overlay tokens without @angular/material sass import */
+  --mat-select-panel-background-color: var(--mat-sys-surface-container-high);
+  --mat-option-label-text-color: var(--mat-sys-on-surface);
+  --mat-option-selected-state-label-text-color: var(--mat-sys-primary);
+  --mat-option-hover-state-layer-color: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+  --mat-option-focus-state-layer-color: color-mix(in srgb, var(--mat-sys-on-surface) 12%, transparent);
+  --mat-option-selected-state-layer-color: color-mix(in srgb, var(--mat-sys-on-surface) 12%, transparent);
+  /* stylelint-enable ng-components/use-material-overrides */
+
+  background-color: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-stepper-horizontal,
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-stepper-vertical {
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header:hover:not([aria-disabled='true']),
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header.cdk-keyboard-focused,
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header.cdk-program-focused {
+  background-color: var(--mat-sys-surface-container-high);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header .mat-step-label {
+  color: var(--mat-sys-on-surface-variant);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header .mat-step-label-selected {
+  color: var(--mat-sys-on-surface);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header .mat-step-icon {
+  background-color: var(--mat-sys-surface-container-highest);
+  color: var(--mat-sys-on-surface);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header .mat-step-icon-selected,
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header .mat-step-icon-state-edit,
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-step-header .mat-step-icon-state-done {
+  background-color: var(--mat-sys-primary);
+  color: var(--mat-sys-on-primary);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .mat-stepper-horizontal-line {
+  border-top-color: var(--mat-sys-outline-variant);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis .stepper-actions button[matStepperPrevious],
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) app-kernel-analysis button[mat-stroked-button]:not(.mat-primary):not([color='primary']):not(.has-error):not(.in-use) {
+  color: var(--mat-sys-on-surface);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) button[mat-button].mat-primary:not([disabled]),
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) button[mat-button][color='primary']:not([disabled]) {
+  /* stylelint-disable ng-components/use-material-overrides -- Override light M2 .mat-primary button tokens directly on primary text buttons */
+  --mat-button-text-label-text-color: var(--mat-sys-primary);
+  --mat-button-text-state-layer-color: var(--mat-sys-primary);
+  /* stylelint-enable ng-components/use-material-overrides */
+  color: var(--mat-sys-primary);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) button[mat-stroked-button].mat-primary:not(.has-error),
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) button[mat-stroked-button][color='primary']:not(.has-error) {
+  /* stylelint-disable ng-components/use-material-overrides -- Override light M2 .mat-primary button tokens directly on primary stroked buttons */
+  --mat-button-outlined-label-text-color: var(--mat-sys-primary);
+  --mat-button-outlined-outline-color: var(--mat-sys-primary);
+  --mat-button-outlined-state-layer-color: var(--mat-sys-primary);
+  /* stylelint-enable ng-components/use-material-overrides */
+  color: var(--mat-sys-primary);
+  border-color: var(--mat-sys-primary);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) button[mat-flat-button].mat-primary:not([disabled]),
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) button[mat-flat-button][color='primary']:not([disabled]) {
+  /* stylelint-disable ng-components/use-material-overrides -- Override light M2 .mat-primary button tokens directly on primary filled buttons */
+  --mat-button-filled-container-color: var(--mat-sys-primary);
+  --mat-button-filled-label-text-color: var(--mat-sys-on-primary);
+  --mat-button-filled-state-layer-color: var(--mat-sys-on-primary);
+  /* stylelint-enable ng-components/use-material-overrides */
+  background-color: var(--mat-sys-primary);
+  color: var(--mat-sys-on-primary);
+}
+
+:is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) :is(app-kernel-analysis, .counter-selection-container) button[mat-flat-button][disabled] {
+  background-color: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface-variant);
+}

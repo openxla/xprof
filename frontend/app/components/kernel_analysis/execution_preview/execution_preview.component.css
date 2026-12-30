@@ -1,5 +1,12 @@
 :host {
   display: block;
+  --code-output-bg: var(--mat-sys-inverse-surface);
+  --code-output-border: none;
+  --code-header-border: color-mix(in srgb, var(--mat-sys-inverse-on-surface) 12%, transparent);
+  --code-label-color: var(--mat-sys-inverse-on-surface);
+  --code-block-color: var(--mat-sys-inverse-on-surface);
+  --copy-btn-color: var(--mat-sys-inverse-primary);
+  --copy-btn-hover-bg: color-mix(in srgb, var(--mat-sys-inverse-on-surface) 8%, transparent);
 }
 
 .section {
@@ -45,7 +52,8 @@
 }
 
 .code-output-container {
-  background-color: var(--mat-sys-inverse-surface);
+  background-color: var(--code-output-bg);
+  border: var(--code-output-border);
   border-radius: var(--spacing-2);
   overflow: hidden;
 }
@@ -56,11 +64,11 @@
   align-items: center;
   padding: var(--spacing-3) var(--spacing-4);
   /* Use a semi-transparent border to look good on the inverse surface */
-  border-bottom: 1px solid color-mix(in srgb, var(--mat-sys-inverse-on-surface) 12%, transparent);
+  border-bottom: 1px solid var(--code-header-border);
 }
 
 .code-label {
-  color: var(--mat-sys-inverse-on-surface);
+  color: var(--code-label-color);
   opacity: 0.7; /* Dim it slightly for visual hierarchy against the value */
   text-transform: uppercase;
 }
@@ -68,7 +76,7 @@
 .copy-btn {
   background: none;
   border: none;
-  color: var(--mat-sys-inverse-primary);
+  color: var(--copy-btn-color);
   cursor: pointer;
   padding: var(--spacing-1) var(--spacing-2);
   border-radius: var(--spacing-1);
@@ -77,13 +85,13 @@
 
 .copy-btn:hover {
   /* Typical state layer opacity for dark backgrounds */
-  background-color: color-mix(in srgb, var(--mat-sys-inverse-on-surface) 8%, transparent);
+  background-color: var(--copy-btn-hover-bg);
 }
 
 .code-block {
   padding: var(--spacing-4);
   margin: 0;
-  color: var(--mat-sys-inverse-on-surface);
+  color: var(--code-block-color);
   font-family: 'Roboto Mono', monospace;
   overflow-x: auto;
 }
@@ -111,4 +119,17 @@
 .has-tooltip {
   border-bottom: 1px dashed var(--mat-sys-outline-variant);
   cursor: help;
+}
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  --code-output-bg: var(--mat-sys-surface-container-lowest);
+  --code-output-border: 1px solid var(--mat-sys-outline-variant);
+  --code-header-border: var(--mat-sys-outline-variant);
+  --code-label-color: var(--mat-sys-on-surface-variant);
+  --code-block-color: var(--mat-sys-on-surface);
+  --copy-btn-color: var(--mat-sys-primary);
+  --copy-btn-hover-bg: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
 }

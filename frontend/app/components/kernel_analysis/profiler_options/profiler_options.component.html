@@ -3,7 +3,7 @@
   <div class="field-container" style="margin-bottom: var(--spacing-2);">
     <mat-form-field appearance="outline" class="full-width" style="width: 100%;">
       <mat-label>Device type</mat-label>
-      <mat-select formControlName="device_name">
+      <mat-select formControlName="device_name" panelClass="kernel-analysis-select-panel">
         <mat-option *ngFor="let gen of tpuGenerations" [value]="gen">{{ gen.name }}</mat-option>
       </mat-select>
     </mat-form-field>
@@ -91,7 +91,7 @@
         <div class="field-container">
           <mat-form-field appearance="outline" class="full-width" style="width: 100%;">
             <mat-label>Counter Size Bits</mat-label>
-            <mat-select formControlName="counter_size_bits">
+            <mat-select formControlName="counter_size_bits" panelClass="kernel-analysis-select-panel">
               <mat-option [value]="0">8 bits (0)</mat-option>
               <mat-option [value]="1">16 bits (1)</mat-option>
               <mat-option [value]="2">32 bits (2)</mat-option>

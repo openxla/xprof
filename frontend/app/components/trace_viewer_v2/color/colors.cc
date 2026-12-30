@@ -29,6 +29,7 @@ ColorPalette& ColorPalette::operator=(const ColorPalette::Preset& preset) {
   colors_[Key::kHloConsumerArrow] = preset.hlo_consumer_arrow;
   trace_colors_ = preset.trace_colors;
   flow_colors_ = preset.flow_colors;
+  has_custom_trace_colors_ = false;
   precomputed_on_surface_ = preset.on_surface;
   precomputed_inverse_on_surface_ = preset.inverse_on_surface;
   version_++;
@@ -102,6 +103,7 @@ absl::Status ColorPalette::SetTraceColor(int index, ImU32 color) {
                      " (size: ", trace_colors_.size(), ")"));
   }
   trace_colors_[index] = color;
+  has_custom_trace_colors_ = true;
   trace_version_++;
   return absl::OkStatus();
 }
@@ -115,6 +117,7 @@ absl::Status ColorPalette::SetTraceColors(absl::Span<const ImU32> colors) {
         absl::StrCat("Cannot set more than ", kMaxColors, " trace colors"));
   }
   trace_colors_.assign(colors.begin(), colors.end());
+  has_custom_trace_colors_ = true;
   trace_version_++;
   version_++;
   return absl::OkStatus();
@@ -126,6 +129,7 @@ absl::Status ColorPalette::PushTraceColor(ImU32 color) {
         absl::StrCat("Cannot add more than ", kMaxColors, " trace colors"));
   }
   trace_colors_.push_back(color);
+  has_custom_trace_colors_ = true;
   trace_version_++;
   return absl::OkStatus();
 }
@@ -138,6 +142,7 @@ absl::Status ColorPalette::PopTraceColor() {
     return absl::FailedPreconditionError("Cannot remove the last trace color");
   }
   trace_colors_.pop_back();
+  has_custom_trace_colors_ = true;
   trace_version_++;
   return absl::OkStatus();
 }

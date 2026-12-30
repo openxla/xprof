@@ -190,12 +190,16 @@ class ColorPalette {
   const std::string& GetCurrentPresetName() const {
     return current_preset_name_;
   }
+  // Returns true if the trace colors were replaced or edited after the current
+  // preset was applied, so they no longer match `GetCurrentPresetName()`.
+  bool HasCustomTraceColors() const { return has_custom_trace_colors_; }
 
  private:
   uint64_t version_ = 0;
   uint64_t trace_version_ = 0;
   uint64_t flow_version_ = 0;
   std::string current_preset_name_ = "Default";
+  bool has_custom_trace_colors_ = false;
   absl::flat_hash_map<Key, ImU32> colors_;
   absl::InlinedVector<ImU32, kMaxColors> trace_colors_;
   absl::InlinedVector<ImU32, kMaxColors> flow_colors_;

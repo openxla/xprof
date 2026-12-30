@@ -710,13 +710,50 @@ function persistCanvasThreads(
   };
 }
 
+/**
+ * Finds canvas anchors that match within `CANVAS_MATCH_TOLERANCE_US`. Buckets
+ * by normalized start time with width `2 * CANVAS_MATCH_TOLERANCE_US` and
+ * checks `[key - 1, key, key + 1]`, relying on `canvasAnchorsMatch` never
+ * matching anchors whose starts differ by more than `CANVAS_MATCH_TOLERANCE_US`.
+ */
+class CanvasAnchorIndex<
+  T extends TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+> {
+  private readonly buckets = new Map<number, T[]>();
+
+  add(anchor: T): void {
+    const key = this.getKey(anchor);
+    const bucket = this.buckets.get(key);
+    if (bucket) {
+      bucket.push(anchor);
+    } else {
+      this.buckets.set(key, [anchor]);
+    }
+  }
+
+  has(anchor: T): boolean {
+    const key = this.getKey(anchor);
+    // A match can be on the other side of a bucket boundary.
+    return [key - 1, key, key + 1].some((k) =>
+      this.buckets.get(k)?.some((item) => canvasAnchorsMatch(item, anchor)),
+    );
+  }
+
+  private getKey(anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor) {
+    const startUs =
+      anchor.kind === 'bookmark'
+        ? anchor.timeUs
+        : normalizeCanvasTimeRange(anchor).startUs;
+    return Math.floor(startUs / (2 * CANVAS_MATCH_TOLERANCE_US));
+  }
+}
+
 function syncCanvasAnchors<
   T extends TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
 >(
   sessionId: string,
   normalizedAnchors: readonly T[],
   isAnchor: (a: AnnotationAnchor | undefined) => a is T,
-  anchorsMatch: (a: T, b: T) => boolean,
   options?: {
     readonly beforeThreads?: readonly CommentThread[];
     readonly transformCurrent?: (
@@ -730,11 +767,15 @@ function syncCanvasAnchors<
   const transformed = options?.transformCurrent
     ? options.transformCurrent(current)
     : current;
+  const canvasIndex = new CanvasAnchorIndex<T>();
+  for (const anchor of normalizedAnchors) canvasIndex.add(anchor);
+  const listedIndex = new CanvasAnchorIndex<T>();
   const kept = transformed.flatMap((thread) => {
     if (thread.resolved) return [thread];
     const anchor = getThreadAnchor(thread);
     if (!isAnchor(anchor)) return [thread];
-    if (normalizedAnchors.some((item) => anchorsMatch(anchor, item))) {
+    if (canvasIndex.has(anchor)) {
+      listedIndex.add(anchor);
       return [thread];
     }
     // Closing a noted canvas mark resolves its thread so a reload does not
@@ -745,13 +786,11 @@ function syncCanvasAnchors<
   });
   const added: CommentThread[] = [];
   for (const anchor of normalizedAnchors) {
-    const matchesOpen = (thread: CommentThread): boolean => {
-      if (thread.resolved) return false;
-      const existing = getThreadAnchor(thread);
-      return isAnchor(existing) && anchorsMatch(existing, anchor);
-    };
-    if (!kept.some(matchesOpen) && !added.some(matchesOpen)) {
-      added.push(createCanvasThread(allocateThreadId(current), anchor));
+    if (!listedIndex.has(anchor)) {
+      listedIndex.add(anchor);
+      // `observeThreadIds(current)` already ran above, so avoid rescanning
+      // `current` on every added anchor (keeps sync O(N + M)).
+      added.push(createCanvasThread(allocateThreadId(), anchor));
     }
   }
   const updated = trimStoredThreads([...added.reverse(), ...kept]);
@@ -817,7 +856,6 @@ export function syncCanvasTimeRangesWithResult(
     sessionId,
     normalized,
     (a): a is TimeRangeAnnotationAnchor => a?.kind === 'time_range',
-    rangesMatch,
     {
       beforeThreads: options?.beforeThreads,
       transformCurrent: (threads) =>
@@ -865,7 +903,6 @@ export function syncCanvasBookmarksWithResult(
     sessionId,
     normalized,
     (a): a is BookmarkAnnotationAnchor => a?.kind === 'bookmark',
-    bookmarksMatch,
     {
       beforeThreads: options?.beforeThreads,
     },
@@ -1003,15 +1040,9 @@ function observeThreadIds(comments: readonly CommentThread[]): void {
   }
 }
 
-function allocateThreadId(comments: readonly CommentThread[]): number {
-  let max = lastAllocatedThreadId;
-  for (const thread of comments) {
-    if (thread.id > max) max = thread.id;
-    for (const reply of thread.replies) {
-      if (reply.id > max) max = reply.id;
-    }
-  }
-  lastAllocatedThreadId = max + 1;
+function allocateThreadId(comments: readonly CommentThread[] = []): number {
+  observeThreadIds(comments);
+  lastAllocatedThreadId += 1;
   return lastAllocatedThreadId;
 }
 

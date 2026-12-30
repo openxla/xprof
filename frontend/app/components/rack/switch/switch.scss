@@ -1,0 +1,121 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Scoped styling overrides for rack-switch
+// Compact Density -2: 44px x 24px, 16px handle
+
+:host {
+  display: inline-flex;
+  vertical-align: middle;
+  align-items: center;
+  justify-content: center;
+}
+
+:host mat-slide-toggle {
+  // stylelint-disable ng-components/use-material-overrides -- Portable M3 custom properties (OSS build has no material_sass mixin dep)
+  --mat-slide-toggle-track-width: 44px;
+  --mat-slide-toggle-track-height: 24px;
+  --mat-slide-toggle-track-shape: var(--radius-md, 12px);
+  --mat-slide-toggle-track-outline-width: 2px;
+  --mat-slide-toggle-selected-track-outline-width: 2px;
+  --mat-slide-toggle-disabled-unselected-track-outline-width: 2px;
+  --mat-slide-toggle-handle-width: 100%;
+  --mat-slide-toggle-handle-height: initial;
+  --mat-slide-toggle-handle-shape: var(--radius-md, 12px);
+  --mat-slide-toggle-selected-handle-size: 16px;
+  --mat-slide-toggle-unselected-handle-size: 12px;
+  --mat-slide-toggle-with-icon-handle-size: 16px;
+  --mat-slide-toggle-pressed-handle-size: 18px;
+  // Even 12px icon inside even 16px handle avoids 0.5px Blink snapping.
+  --mat-slide-toggle-selected-icon-size: 12px;
+  --mat-slide-toggle-unselected-icon-size: 12px;
+  --mat-slide-toggle-state-layer-size: 28px;
+  --mat-slide-toggle-touch-target-size: 32px;
+  --mat-slide-toggle-touch-target-display: none;
+  --mat-slide-toggle-selected-handle-horizontal-margin: 0 24px;
+  --mat-slide-toggle-unselected-handle-horizontal-margin: 0 4px;
+  --mat-slide-toggle-selected-with-icon-handle-horizontal-margin: 0 24px;
+  --mat-slide-toggle-unselected-with-icon-handle-horizontal-margin: 0 4px;
+  --mat-slide-toggle-selected-pressed-handle-horizontal-margin: 0 23px;
+  --mat-slide-toggle-unselected-pressed-handle-horizontal-margin: 0 3px;
+  --mat-slide-toggle-hidden-track-opacity: 0;
+  --mat-slide-toggle-visible-track-opacity: 1;
+  --mat-slide-toggle-hidden-track-transition: opacity 75ms;
+  --mat-slide-toggle-visible-track-transition: opacity 75ms;
+  --mat-slide-toggle-disabled-selected-handle-opacity: 1;
+  --mat-slide-toggle-disabled-unselected-handle-opacity: 0.38;
+  --mat-slide-toggle-disabled-selected-icon-opacity: 0.38;
+  --mat-slide-toggle-disabled-unselected-icon-opacity: 0.38;
+  --mat-slide-toggle-disabled-track-opacity: 0.12;
+  --mat-slide-toggle-handle-surface-color: transparent;
+  --mat-slide-toggle-handle-elevation-shadow: none;
+  --mat-slide-toggle-disabled-handle-elevation-shadow: none;
+  --mat-slide-toggle-selected-track-outline-color: transparent;
+  --mat-slide-toggle-track-outline-color: var(--mat-sys-outline);
+  --mat-slide-toggle-disabled-unselected-track-outline-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-selected-track-color: var(--mat-sys-primary);
+  --mat-slide-toggle-selected-hover-track-color: var(--mat-sys-primary);
+  --mat-slide-toggle-selected-focus-track-color: var(--mat-sys-primary);
+  --mat-slide-toggle-selected-pressed-track-color: var(--mat-sys-primary);
+  --mat-slide-toggle-selected-handle-color: var(--mat-sys-on-primary);
+  --mat-slide-toggle-selected-hover-handle-color: var(--mat-sys-primary-container);
+  --mat-slide-toggle-selected-focus-handle-color: var(--mat-sys-primary-container);
+  --mat-slide-toggle-selected-pressed-handle-color: var(--mat-sys-primary-container);
+  --mat-slide-toggle-selected-icon-color: var(--mat-sys-on-primary-container);
+  --mat-slide-toggle-selected-hover-state-layer-color: var(--mat-sys-primary);
+  --mat-slide-toggle-selected-focus-state-layer-color: var(--mat-sys-primary);
+  --mat-slide-toggle-selected-pressed-state-layer-color: var(--mat-sys-primary);
+  --mat-slide-toggle-selected-hover-state-layer-opacity: 0.08;
+  --mat-slide-toggle-selected-focus-state-layer-opacity: 0.12;
+  --mat-slide-toggle-selected-pressed-state-layer-opacity: 0.12;
+  --mat-slide-toggle-unselected-track-color: var(--mat-sys-surface-container-highest);
+  --mat-slide-toggle-unselected-hover-track-color: var(--mat-sys-surface-container-highest);
+  --mat-slide-toggle-unselected-focus-track-color: var(--mat-sys-surface-container-highest);
+  --mat-slide-toggle-unselected-pressed-track-color: var(--mat-sys-surface-container-highest);
+  --mat-slide-toggle-unselected-handle-color: var(--mat-sys-outline);
+  --mat-slide-toggle-unselected-hover-handle-color: var(--mat-sys-on-surface-variant);
+  --mat-slide-toggle-unselected-focus-handle-color: var(--mat-sys-on-surface-variant);
+  --mat-slide-toggle-unselected-pressed-handle-color: var(--mat-sys-on-surface-variant);
+  --mat-slide-toggle-unselected-icon-color: var(--mat-sys-surface-container-highest);
+  --mat-slide-toggle-unselected-hover-state-layer-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-unselected-focus-state-layer-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-unselected-pressed-state-layer-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-unselected-hover-state-layer-opacity: 0.08;
+  --mat-slide-toggle-unselected-focus-state-layer-opacity: 0.12;
+  --mat-slide-toggle-unselected-pressed-state-layer-opacity: 0.12;
+  --mat-slide-toggle-disabled-selected-track-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-disabled-selected-handle-color: var(--mat-sys-surface);
+  --mat-slide-toggle-disabled-selected-icon-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-disabled-unselected-track-color: var(--mat-sys-surface-container-highest);
+  --mat-slide-toggle-disabled-unselected-handle-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-disabled-unselected-icon-color: var(--mat-sys-surface-container-highest);
+  --mat-slide-toggle-label-text-color: var(--mat-sys-on-surface);
+  --mat-slide-toggle-disabled-label-text-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 38%,
+    transparent
+  );
+  --mat-slide-toggle-label-text-font: var(--mat-sys-body-small-font);
+  --mat-slide-toggle-label-text-size: var(--mat-sys-body-small-size);
+  --mat-slide-toggle-label-text-line-height: var(--mat-sys-body-small-line-height);
+  --mat-slide-toggle-label-text-tracking: var(--mat-sys-body-small-tracking);
+  --mat-slide-toggle-label-text-weight: var(--mat-sys-body-small-weight);
+  // stylelint-enable ng-components/use-material-overrides
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+  color: var(--mat-sys-on-surface);
+}

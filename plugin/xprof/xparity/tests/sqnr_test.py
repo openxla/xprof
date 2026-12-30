@@ -971,11 +971,11 @@ class CoreMetricsTest(parameterized.TestCase):
     e = cand - ref
     scale = np.dot(cand.ravel(), ref.ravel()) / np.dot(ref.ravel(), ref.ravel())
     resid = cand - scale * ref
-    self.assertAlmostEqual(
+    self.assertAlmostEqual(  # pyrefly: ignore[no-matching-overload]
         rep.sqnr_db, 10 * np.log10(np.sum(ref**2) / np.sum(e**2)), places=9
     )
     self.assertAlmostEqual(_nn(rep.best_fit_scale), scale, places=12)
-    self.assertAlmostEqual(
+    self.assertAlmostEqual(  # pyrefly: ignore[no-matching-overload]
         rep.si_snr_db,
         10 * np.log10(np.sum((scale * ref) ** 2) / np.sum(resid**2)),
         places=6,

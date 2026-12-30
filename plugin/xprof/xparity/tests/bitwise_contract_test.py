@@ -49,7 +49,7 @@ class CompareBitwiseTest(parameterized.TestCase):
   def test_single_ulp_change_is_located(self):
     ref = np.linspace(1.0, 2.0, 48, dtype=np.float32).reshape(6, 8)
     cand = ref.copy()
-    cand[3, 5] = _plus_one_ulp(cand[3, 5])
+    cand[3, 5] = _plus_one_ulp(cand[3, 5])  # pyrefly: ignore[bad-argument-type]
     cmp = numerical_validator.compare_bitwise(cand, ref)
     self.assertFalse(cmp.equal)
     self.assertEqual(cmp.diff_count, 1)

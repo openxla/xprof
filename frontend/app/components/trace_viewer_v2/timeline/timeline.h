@@ -1159,9 +1159,20 @@ class Timeline {
   // Animation is useful for smoothing out transitions caused by user actions
   // like zooming to a selection.
   void SetVisibleRange(const TimeRange& range, bool animate = false);
+  // Cancels any pending deferred counter reveal, constrains `range`, snaps the
+  // visible range without animation, and emits `kViewportChanged`. Used for
+  // direct user-driven viewport updates such as minimap gestures. Does nothing
+  // until trace data is loaded.
+  void SetUserVisibleRange(TimeRange range);
   // Animates to `range` (clamped to the loaded data range, without extra
   // padding) and emits `kViewportChanged` so the host URL/state stays in sync.
   void ShowTimeRange(TimeRange range);
+  // Animates the visible range back to the full loaded data range and cancels
+  // any pending deferred counter reveal when data is loaded.
+  void ResetView();
+  // Cancels any pending deferred counter reveal and focuses `range` as a
+  // user-initiated navigation (such as locating an annotation).
+  void FocusUserTimeRange(const TimeRange& range);
   const TimeRange& visible_range() const { return *visible_range_; }
   const TimeRange& visible_range_target() const {
     return visible_range_.target();
@@ -1647,7 +1658,12 @@ class Timeline {
 
   // Suppresses incremental refetch requests while the user is actively
   // dragging the minimap viewport lens or handles.
-  void set_minimap_dragging(bool dragging) { minimap_dragging_ = dragging; }
+  void set_minimap_dragging(bool dragging) {
+    minimap_dragging_ = dragging;
+    if (dragging) {
+      pending_counter_reveal_.reset();
+    }
+  }
   bool minimap_dragging() const { return minimap_dragging_; }
 
   // RAII guard that defers `SyncMinimapState()` until a batch update has
@@ -2660,6 +2676,18 @@ class Timeline {
   // applies, or clears it and falls back to `fallback_anchor`.
   void RestoreScrollAnchorForReload(
       const std::optional<ScrollAnchor>& fallback_anchor);
+
+  enum class PendingRevealCancelMode {
+    kAlways,
+    kIfTargetLeavesRange,
+  };
+
+  // Applies a user-initiated viewport change, canceling any pending deferred
+  // counter reveal according to `cancel_mode` so a later fetch does not jump
+  // back to it.
+  void ApplyUserVisibleRange(
+      const TimeRange& range, bool animate,
+      PendingRevealCancelMode cancel_mode = PendingRevealCancelMode::kAlways);
 
   // Applies snapping to selected time ranges for the given range.
   void ApplySnapping(TimeRange& range);
@@ -4073,6 +4101,10 @@ class Timeline {
   bool is_dragging_ = false;
   // True only while applying a direct mouse-drag pan via Pan().
   bool is_mouse_drag_panning_ = false;
+  // True only while applying an unmodified wheel/trackpad horizontal pan via
+  // Pan(), so incidental horizontal drift during vertical scrolling does not
+  // cancel a pending counter reveal while its target stays in view.
+  bool is_wheel_panning_ = false;
   // True when Timeline::Draw() already applied this frame's ongoing pan drag
   // before drawing so HandleMouseDrag() does not apply it twice.
   bool pan_drag_applied_this_frame_ = false;

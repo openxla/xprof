@@ -6674,6 +6674,290 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 150.0);
 }
 
+void ConfigureWindowedCounterRevealState(Timeline& timeline) {
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_full_trace_loaded(false);
+  timeline.set_is_incremental_loading(false);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+  timeline.set_last_fetch_request_range({0.0, 300.0});
+  timeline.SetTimelineData(MakeCounterRevealData(/*late_value=*/1.0));
+}
+
+TEST_F(RealTimelineImGuiFixture, RevealCounterSampleRetriesAfterFailedFetch) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  int fetch_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) ++fetch_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.MaybeRequestData();
+  ASSERT_EQ(fetch_count, 1);
+  timeline_.FailPendingRefetch();
+  // Still suppressed before an explicit retry.
+  timeline_.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 1);
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 2);
+}
+
+TEST_F(RealTimelineImGuiFixture, ManualPanCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.Pan(-50.0f, /*warn_at_boundary=*/false);
+  const TimeRange panned_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), panned_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, ManualZoomCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.zoom_for_test(2.0f, 750.0);
+  const TimeRange zoomed_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), zoomed_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, ResetViewCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_0, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_0, false);
+  const TimeRange reset_range = timeline_.visible_range_target();
+  ASSERT_EQ(reset_range, (TimeRange{0.0, 1000.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), reset_range);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ResetViewWithEmptyDataRangeDoesNotEmitViewportChanged) {
+  timeline_.set_data_time_range(TimeRange::Zero());
+  int viewport_changed_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kViewportChanged) ++viewport_changed_count;
+  });
+
+  timeline_.ResetView();
+  EXPECT_EQ(viewport_changed_count, 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SetUserVisibleRangeWithEmptyDataRangeKeepsViewAndEmitsNothing) {
+  timeline_.set_data_time_range(TimeRange::Zero());
+  timeline_.SetVisibleRange({10.0, 20.0});
+  int viewport_changed_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kViewportChanged) ++viewport_changed_count;
+  });
+
+  timeline_.SetUserVisibleRange({100.0, 300.0});
+  EXPECT_EQ(viewport_changed_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), TimeRange(10.0, 20.0));
+
+  // Neither does a range that is not finite.
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetUserVisibleRange(
+      {100.0, std::numeric_limits<Microseconds>::infinity()});
+  EXPECT_EQ(viewport_changed_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), TimeRange(10.0, 20.0));
+}
+
+TEST_F(RealTimelineImGuiFixture, ShowTimeRangeCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.ShowTimeRange({100.0, 200.0});
+  const TimeRange shown_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), shown_range);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       FocusUserTimeRangeCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.FocusUserTimeRange({100.0, 200.0});
+  const TimeRange focused_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), focused_range);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       IgnoredFocusUserTimeRangeKeepsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.FocusUserTimeRange(
+      {100.0, std::numeric_limits<Microseconds>::infinity()});
+  const TimeRange data_range = timeline_.data_time_range();
+  timeline_.set_data_time_range(TimeRange::Zero());
+  timeline_.FocusUserTimeRange({100.0, 200.0});
+  timeline_.set_data_time_range(data_range);
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture, SmallWheelDriftKeepsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  const TimeRange before_wheel = timeline_.visible_range_target();
+  // Tiny horizontal drift during vertical scrolling keeps 800.0 in view, so
+  // the deferred reveal still resolves once data arrives.
+  ImGui::GetIO().AddMouseWheelEvent(0.5f, 2.0f);
+  SimulateFrame();
+  ASSERT_NE(timeline_.visible_range_target(), before_wheel);
+  ASSERT_TRUE(timeline_.visible_range_target().Contains({800.0, 800.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LargeWheelPanMovingTargetOutOfViewCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  ImGui::GetIO().AddMouseWheelEvent(-1500.0f, 0.0f);
+  SimulateFrame();
+  const TimeRange panned_range = timeline_.visible_range_target();
+  ASSERT_FALSE(panned_range.Contains({800.0, 800.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), panned_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, ShiftWheelPanCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  const TimeRange before_wheel = timeline_.visible_range_target();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiMod_Shift, true);
+  io.AddMouseWheelEvent(0.0f, 1.0f);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiMod_Shift, false);
+  const TimeRange panned_range = timeline_.visible_range_target();
+  ASSERT_NE(panned_range, before_wheel);
+  ASSERT_TRUE(panned_range.Contains({800.0, 800.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), panned_range);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SetUserVisibleRangeCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.SetUserVisibleRange({100.0, 300.0});
+  EXPECT_EQ(timeline_.visible_range(), TimeRange(100.0, 300.0));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), TimeRange(100.0, 300.0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       MinimapDraggingCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.set_minimap_dragging(true);
+  timeline_.set_minimap_dragging(false);
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+}
+
 TEST_F(RealTimelineImGuiFixture,
        RevealCounterSampleRefocusesOnceAfterInitialUrlWindowIsApplied) {
   timeline_.set_incremental_fetch_enabled(true);

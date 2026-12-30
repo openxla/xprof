@@ -3015,11 +3015,51 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::ApplyUserVisibleRange(const TimeRange& range, bool animate,
+                                     PendingRevealCancelMode cancel_mode) {
+  const bool keep_pending_reveal =
+      cancel_mode == PendingRevealCancelMode::kIfTargetLeavesRange &&
+      pending_counter_reveal_.has_value() &&
+      range.Contains({pending_counter_reveal_->time_us,
+                      pending_counter_reveal_->time_us});
+  if (!keep_pending_reveal) {
+    pending_counter_reveal_.reset();
+  }
+  SetVisibleRange(range, animate);
+  EmitViewportChanged(range);
+}
+
+void Timeline::SetUserVisibleRange(TimeRange range) {
+  if (data_time_range_.duration() <= 0.0 || !std::isfinite(range.start()) ||
+      !std::isfinite(range.end())) {
+    return;
+  }
+  ConstrainTimeRange(range);
+  ApplyUserVisibleRange(range, /*animate=*/false);
+}
+
 void Timeline::ShowTimeRange(TimeRange range) {
   if (data_time_range_.duration() <= 0.0) return;
   ConstrainTimeRange(range);
-  SetVisibleRange(range, /*animate=*/true);
-  EmitViewportChanged(range);
+  ApplyUserVisibleRange(range, /*animate=*/true);
+}
+
+void Timeline::ResetView() {
+  if (data_time_range_.duration() <= 0.0) {
+    SetVisibleRange(data_time_range_, /*animate=*/true);
+    return;
+  }
+  ApplyUserVisibleRange(data_time_range_, /*animate=*/true);
+}
+
+void Timeline::FocusUserTimeRange(const TimeRange& range) {
+  // `FocusTimeRange` does not navigate in these cases either.
+  if (data_time_range_.duration() <= 0.0 || !std::isfinite(range.start()) ||
+      !std::isfinite(range.end())) {
+    return;
+  }
+  pending_counter_reveal_.reset();
+  FocusTimeRange(range);
 }
 
 bool Timeline::IsValidViewRange(const TimeRange& range) {
@@ -6974,6 +7014,9 @@ bool Timeline::RevealCounterSampleInternal(absl::string_view name,
                        (is_incremental_loading_ && !is_refetch_in_flight_),
     };
     pending_navigation_event_id_.reset();
+    // Only the public RevealCounterSample() passes allow_defer=true; automatic
+    // resolution passes allow_defer=false, so clearing this cannot retry-loop.
+    last_failed_fetch_.reset();
     if (in_data_range) {
       FocusTimeRange({time_us, time_us});
     }
@@ -7193,8 +7236,10 @@ void Timeline::Pan(Pixel pixel_amount, bool warn_at_boundary) {
 
   // Snap mouse drags directly so the timeline tracks the cursor without lag;
   // animate keyboard and wheel pans when smooth navigation is on.
-  SetVisibleRange(new_range, /*animate=*/!is_mouse_drag_panning_);
-  EmitViewportChanged(new_range);
+  ApplyUserVisibleRange(
+      new_range, /*animate=*/!is_mouse_drag_panning_,
+      is_wheel_panning_ ? PendingRevealCancelMode::kIfTargetLeavesRange
+                        : PendingRevealCancelMode::kAlways);
 }
 
 void Timeline::Scroll(Pixel pixel_amount) {
@@ -7297,8 +7342,7 @@ void Timeline::Zoom(float zoom_factor, Microseconds pivot) {
 
   // Update the target of the animated visible range. The timeline will animate
   // towards this new zoom level.
-  SetVisibleRange(new_range, /*animate=*/true);
-  EmitViewportChanged(new_range);
+  ApplyUserVisibleRange(new_range, /*animate=*/true);
 }
 
 void Timeline::ApplySnapping(TimeRange& range) {
@@ -10079,7 +10123,7 @@ bool Timeline::HandleKeyboard() {
 
   // Reset viewport zoom ('0')
   if (ImGui::IsKeyPressed(ImGuiKey_0)) {
-    SetVisibleRange(data_time_range_, /*animate=*/true);
+    ResetView();
     is_interacting = true;
   }
 
@@ -10203,7 +10247,9 @@ bool Timeline::HandleWheel() {
     // Pass warn_at_boundary = false to suppress warning toast notifications
     // caused by unintentional horizontal drift during trackpad or wheel
     // scrolling.
+    is_wheel_panning_ = !io.KeyShift;
     Pan(horizontal_pan_delta, /*warn_at_boundary=*/false);
+    is_wheel_panning_ = false;
   }
   if (vertical_scroll_delta != 0.0f) Scroll(vertical_scroll_delta);
 

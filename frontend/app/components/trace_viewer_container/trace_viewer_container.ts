@@ -987,9 +987,12 @@ export class TraceViewerContainer
 
   onMinimapVisibleRangeChange(range: {startUs: number; endUs: number}): void {
     this.commitCanvasLabelEdit();
-    this.traceViewerModule?.application
-      ?.instance()
-      ?.setVisibleRange?.(range.startUs, range.endUs);
+    const app = this.traceViewerModule?.application?.instance();
+    if (app?.setUserVisibleRange) {
+      app.setUserVisibleRange(range.startUs, range.endUs);
+    } else {
+      app?.setVisibleRange?.(range.startUs, range.endUs);
+    }
   }
 
   onMinimapDraggingChange(dragging: boolean): void {

@@ -978,6 +978,7 @@ TEST(TimelineTest, SelectAdjacentEventFocusesClosestOperand) {
       {.name = "selected", .start = 40.0, .dur = 10.0, .level = 0, .id = 3},
   }));
   timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({10.0, 60.0});
   timeline.set_selected_event_index_for_test(2);
   int emitted_index = -1;
   timeline.set_event_callback(
@@ -991,6 +992,8 @@ TEST(TimelineTest, SelectAdjacentEventFocusesClosestOperand) {
 
   EXPECT_EQ(timeline.selected_event_index(), 1);
   EXPECT_EQ(emitted_index, 1);
+  EXPECT_DOUBLE_EQ(timeline.visible_range_target().start(), 10.0);
+  EXPECT_DOUBLE_EQ(timeline.visible_range_target().end(), 60.0);
 }
 
 TEST(TimelineTest, SelectAdjacentEventFocusesClosestConsumer) {
@@ -1002,6 +1005,7 @@ TEST(TimelineTest, SelectAdjacentEventFocusesClosestConsumer) {
       {.name = "consumer", .start = 80.0, .dur = 10.0, .level = 0, .id = 3},
   }));
   timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({35.0, 55.0});
   timeline.set_selected_event_index_for_test(0);
   int emitted_index = -1;
   timeline.set_event_callback(
@@ -1015,6 +1019,9 @@ TEST(TimelineTest, SelectAdjacentEventFocusesClosestConsumer) {
 
   EXPECT_EQ(timeline.selected_event_index(), 1);
   EXPECT_EQ(emitted_index, 1);
+  EXPECT_DOUBLE_EQ(timeline.visible_range_target().duration(), 20.0);
+  EXPECT_LE(timeline.visible_range_target().start(), 60.0);
+  EXPECT_GE(timeline.visible_range_target().end(), 70.0);
 }
 
 TEST(TimelineTest, SelectAdjacentEventNoOpWhenNotFound) {

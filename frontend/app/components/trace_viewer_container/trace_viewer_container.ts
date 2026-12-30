@@ -271,6 +271,13 @@ interface ParsedBoxSelectionPayload {
   anchor: RegionAnnotationAnchor | null;
 }
 
+function preferFinite(
+  preferred: number | undefined,
+  fallback: unknown,
+): unknown {
+  return Number.isFinite(preferred) ? preferred : fallback;
+}
+
 /**
  * Parses an `events_selected_data` JSON payload once, identifying whether it
  * came from a Select-mode box selection (carrying `metrics`, `rawEvents`, or
@@ -279,6 +286,9 @@ interface ParsedBoxSelectionPayload {
  */
 function parseSelectModeBoxSelection(
   dataString?: string,
+  bounds?: Readonly<
+    Pick<EventsSelectedEventDetail, 'selectionStartUs' | 'selectionExtentUs'>
+  >,
 ): ParsedBoxSelectionPayload {
   if (!dataString) return {isBoxSelection: false, anchor: null};
   try {
@@ -292,8 +302,14 @@ function parseSelectModeBoxSelection(
     if (!isBoxSelection) {
       return {isBoxSelection: false, anchor: null};
     }
-    const startUs = obj['selectionStartUs'];
-    const extentUs = obj['selectionExtentUs'];
+    const startUs = preferFinite(
+      bounds?.selectionStartUs,
+      obj['selectionStartUs'],
+    );
+    const extentUs = preferFinite(
+      bounds?.selectionExtentUs,
+      obj['selectionExtentUs'],
+    );
     if (
       typeof startUs !== 'number' ||
       !Number.isFinite(startUs) ||
@@ -425,6 +441,8 @@ export const EVENTS_SELECTED_EVENT_NAME = 'events_selected';
 export declare interface EventsSelectedEventDetail {
   // tslint:disable-next-line:enforce-name-casing
   events_selected_data: string;
+  selectionStartUs?: number;
+  selectionExtentUs?: number;
 }
 
 // Type guard for the 'EventsSelected' custom event.
@@ -3179,6 +3197,7 @@ export class TraceViewerContainer
     if (isEventsSelectedEvent(e)) {
       const boxSelection = parseSelectModeBoxSelection(
         e.detail.events_selected_data,
+        e.detail,
       );
       if (boxSelection.isBoxSelection) {
         this.hasSelectedEvent = false;

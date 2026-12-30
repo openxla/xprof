@@ -12967,6 +12967,58 @@ TEST_F(TimelineDragSelectionTest,
   EXPECT_EQ(total_instructions, 1);
 }
 
+TEST_F(TimelineDragSelectionTest, SelectModeEmitsFullPrecisionSelectionBounds) {
+  timeline_.set_data_time_range({0.0, 100.0});
+  // Narrow window so pixel drags span sub-100 ns intervals.
+  timeline_.SetVisibleRange({10.0, 10.1});
+  SimulateFrame();
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+
+  FlameChartTimelineData data;
+  data.groups = {{.type = Group::Type::kFlame,
+                  .name = "Work",
+                  .start_level = 0,
+                  .nesting_level = kThreadNestingLevel,
+                  .expanded = true}};
+  AddEvents(data, {{.start = 10.0, .dur = 0.1, .level = 0}});
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.SetTimelineData(std::move(data));
+  SimulateFrame();
+
+  std::optional<double> emitted_start;
+  std::optional<double> emitted_extent;
+  timeline_.set_event_callback(
+      [&](absl::string_view event_type, const EventData& ev_data) {
+        if (event_type != kEventsSelected) return;
+        if (auto it = ev_data.find(std::string(kEventsSelectedStartUs));
+            it != ev_data.end()) {
+          emitted_start = std::any_cast<double>(it->second);
+        }
+        if (auto it = ev_data.find(std::string(kEventsSelectedExtentUs));
+            it != ev_data.end()) {
+          emitted_extent = std::any_cast<double>(it->second);
+        }
+      });
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 10.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 40.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(emitted_start.has_value());
+  ASSERT_TRUE(emitted_extent.has_value());
+  EXPECT_GT(*emitted_start, 10.0);
+  EXPECT_LT(*emitted_start, 10.1);
+  EXPECT_GT(*emitted_extent, 0.0);
+  EXPECT_LT(*emitted_extent, 0.05);
+}
+
 // =============================================================================
 // Fixture: TimelineImGuiFixture
 // =============================================================================

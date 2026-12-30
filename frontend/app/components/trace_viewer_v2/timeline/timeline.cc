@@ -10638,6 +10638,8 @@ bool Timeline::HandleSelectionOrTimeRangeAddition(
           dur_us);
       EventData event_data;
       event_data.try_emplace(kEventsSelectedData, json);
+      event_data.try_emplace(kEventsSelectedStartUs, start_us);
+      event_data.try_emplace(kEventsSelectedExtentUs, dur_us);
       PopulateMultiSelectionScheduleDetails(start_us, dur_us, event_data);
       event_callback_(kEventsSelected, event_data);
     }
@@ -12238,6 +12240,8 @@ void Timeline::CalculateAndEmitMetrics() {
 
   EventData event_data;
   event_data.try_emplace(kEventsSelectedData, json);
+  event_data.try_emplace(kEventsSelectedStartUs, selection_start_us);
+  event_data.try_emplace(kEventsSelectedExtentUs, selection_extent_us);
 
   if (!event_tooltip_enabled_) {
     PopulateMultiSelectionScheduleDetails(selection_start_us,

@@ -42,3 +42,56 @@ mat-progress-bar {
 .hlo-text-load-status {
   padding: 10px;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .hlo-text-view-panel {
+    background-color: var(--mat-sys-surface-container-low);
+    border-bottom-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+
+    > mat-expansion-panel-header {
+      // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
+      --mat-expansion-header-text-color: var(--mat-sys-on-surface);
+      --mat-expansion-header-indicator-color: var(--mat-sys-on-surface-variant);
+      // stylelint-enable ng-components/use-material-overrides
+
+      mat-panel-title {
+        color: var(--mat-sys-on-surface);
+      }
+
+      ::ng-deep [class*='mat-expansion-indicator']::after {
+        color: var(--mat-sys-on-surface-variant);
+      }
+    }
+  }
+
+  .hlo-text-load-button {
+    // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
+    --mat-button-filled-container-color: var(--mat-sys-primary);
+    --mat-button-filled-label-text-color: var(--mat-sys-on-primary);
+    --mat-button-filled-disabled-container-color: var(
+      --mat-sys-surface-container-high
+    );
+    --mat-button-filled-disabled-label-text-color: var(
+      --mat-sys-on-surface-variant
+    );
+    // stylelint-enable ng-components/use-material-overrides
+    background-color: var(--mat-sys-primary);
+    color: var(--mat-sys-on-primary);
+
+    &:disabled,
+    &[disabled] {
+      background-color: var(--mat-sys-surface-container-high);
+      color: var(--mat-sys-on-surface-variant);
+    }
+  }
+
+  .hlo-text-area {
+    background-color: var(--mat-sys-surface-container-lowest);
+    border-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+}

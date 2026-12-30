@@ -1716,6 +1716,31 @@ export class TraceViewerContainer
     return this.rightSidePanelEnabled && Boolean(this.commentsSessionId);
   }
 
+  /**
+   * Returns whether Annotations panel mutations may synchronize with the v2
+   * canvas and unified undo stack.
+   *
+   * After `commentsSessionId` changes, `ngOnChanges` clears
+   * `restoredAnnotationsSessionId` while the canvas still displays the outgoing
+   * session's overlays until `restoreCanvasAnnotations()` runs on the next
+   * `IDLE`/`STREAMING_DATA` update. Both guards are required:
+   * `!canvasShowsPreviousSession` blocks writes while an outgoing trace canvas
+   * is still mounted, and `restoredAnnotationsSessionId === commentsSessionId`
+   * blocks writes until overlays for the active session have been restored.
+   * Canvas-side listeners (`selectedTimeRangesChangedEventListener`,
+   * `bookmarksChangedEventListener`) intentionally check only
+   * `!canvasShowsPreviousSession` (and gate persistence in
+   * `recordCanvasOverlaySync`) so canvas-only undo keeps working when the right
+   * side panel is disabled.
+   */
+  private get canSyncAnnotationsWithCanvas(): boolean {
+    return (
+      this.isAnnotationsStorageActive &&
+      !this.canvasShowsPreviousSession &&
+      this.restoredAnnotationsSessionId === this.commentsSessionId
+    );
+  }
+
   private resetTraceUndoState(): void {
     this.traceUndoStack.clear();
     this.currentCanvasRanges = [];
@@ -1758,6 +1783,7 @@ export class TraceViewerContainer
 
   /** Removes the matching canvas primitive when deleted from the Annotations panel. */
   onDeleteAnnotation(anchor: AnnotationAnchor): void {
+    if (!this.canSyncAnnotationsWithCanvas) return;
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     this.withCanvasSyncSuppressed(() => {
@@ -1771,9 +1797,8 @@ export class TraceViewerContainer
 
   /** Records user-initiated Annotations panel edits in the unified undo stack. */
   onCommentsChanged(event: CommentsChangeEvent): void {
-    if (!this.useTraceViewerV2 || !this.isAnnotationsStorageActive) {
-      return;
-    }
+    this.cancelCanvasLabelEdit();
+    if (!this.useTraceViewerV2 || !this.canSyncAnnotationsWithCanvas) return;
     const before = {
       ranges: this.currentCanvasRanges,
       bookmarks: this.currentCanvasBookmarks,
@@ -1785,7 +1810,6 @@ export class TraceViewerContainer
       {...before, threads: event.previous},
       {...after, threads: event.current},
     );
-    this.cancelCanvasLabelEdit();
     this.syncCanvasAnnotationLabels(event.current);
   }
 
@@ -1887,6 +1911,7 @@ export class TraceViewerContainer
     readonly anchor: AnnotationAnchor;
     readonly resolved: boolean;
   }): void {
+    if (!this.canSyncAnnotationsWithCanvas) return;
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     const {anchor, resolved} = event;
@@ -3105,10 +3130,7 @@ export class TraceViewerContainer
   private readonly editAnnotationLabelEventListener = (e: Event) => {
     if (
       !this.useTraceViewerV2 ||
-      !this.rightSidePanelEnabled ||
-      !this.commentsSessionId ||
-      this.canvasShowsPreviousSession ||
-      this.restoredAnnotationsSessionId !== this.commentsSessionId ||
+      !this.canSyncAnnotationsWithCanvas ||
       !isEditAnnotationLabelEvent(e)
     ) {
       return;

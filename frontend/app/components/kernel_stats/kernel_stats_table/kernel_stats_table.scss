@@ -19,3 +19,93 @@ mat-icon {
 .table {
   border: 1px solid common.$border-color;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']),
+:host-context([data-theme='dark']) {
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  mat-icon {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .table {
+    background-color: var(--mat-sys-surface-container-low);
+    border-color: var(--mat-sys-outline-variant);
+  }
+
+  ::ng-deep {
+    [class*='mdc-text-field--filled'] {
+      background-color: var(--mat-sys-surface-container-high);
+    }
+
+    input[matInput] {
+      color: var(--mat-sys-on-surface);
+      caret-color: var(--mat-sys-primary);
+
+      &::placeholder {
+        color: var(--mat-sys-on-surface-variant);
+      }
+    }
+
+    .google-visualization-table-table {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-head,
+    .google-chart-table-header-cell {
+      background-color: var(--mat-sys-surface-container-high);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-even,
+    .google-visualization-table-tr-odd {
+      background-color: var(--mat-sys-surface-container-low);
+    }
+
+    .google-visualization-table-tr-over {
+      background-color: var(--mat-sys-surface-container-highest);
+    }
+
+    .google-chart-table-table-cell,
+    .google-visualization-table-td {
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-sel,
+    .google-visualization-table-tr-sel .google-chart-table-table-cell,
+    .google-visualization-table-tr-sel .google-visualization-table-td {
+      background-color: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+    }
+
+    .google-visualization-table-div-page {
+      background-color: var(--mat-sys-surface-container);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-page-number {
+      background-color: var(--mat-sys-surface-container-high);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-page-number.current {
+      background-color: var(--mat-sys-primary-container);
+      color: var(--mat-sys-on-primary-container);
+      border-color: var(--mat-sys-primary);
+    }
+  }
+}

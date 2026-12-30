@@ -3666,10 +3666,16 @@ export class TraceViewerContainer
     if (this.readFeatureFlag('enable_track_management')) {
       steps.push({
         id: 'track_management',
+        version: 2,
         eyebrow: 'Track Controls',
         isNew: true,
-        title: 'Expand/Collapse All & Track Controls',
-        body: 'Use the ALL header at the top to expand or collapse all processes, and drag the column divider to resize track names. Hover any process row to pin, hide, or drag to reorder it.',
+        title: 'Track Column & Controls',
+        body: 'Inspect and organize tracks directly from the left track-name column:',
+        details: [
+          'Drag the column divider to resize track names.',
+          'Click a track label (or right-click an expandable track) to copy its name.',
+          'Use the ALL header to expand or collapse all processes, and hover a process row to pin, hide, or drag to reorder it.',
+        ],
         placement: 'right',
         targetSelector: '.canvas-container canvas, canvas',
         spotlightRegion: 'left-labels',

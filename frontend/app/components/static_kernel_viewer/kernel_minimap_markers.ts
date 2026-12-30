@@ -157,3 +157,184 @@ export function combineMinimapAnnotationMarkers(
 
   return result;
 }
+
+/** Minimum projected pixel width to render a range marker as a span band. */
+export const MIN_RANGE_BAND_WIDTH_PX = 4;
+/** Horizontal pixel proximity within which point/narrow markers cluster. */
+export const MARKER_CLUSTER_RADIUS_PX = 6;
+
+/** Visual classification of a projected point marker or cluster. */
+export type ProjectedClusterKind =
+  | 'bookmark'
+  | 'annotation'
+  | 'range'
+  | 'mixed';
+
+/** A projected point marker or pixel-clustered group of dense markers. */
+export interface ProjectedMarkerCluster {
+  readonly id: string;
+  readonly xPx: number;
+  readonly leftPercent: number;
+  readonly kind: ProjectedClusterKind;
+  readonly markers: readonly MinimapAnnotationMarker[];
+}
+
+/** A wide range annotation projected as a horizontal span band. */
+export interface ProjectedRangeBand {
+  readonly id: string;
+  readonly startPx: number;
+  readonly endPx: number;
+  readonly widthPx: number;
+  readonly leftPercent: number;
+  readonly widthPercent: number;
+  readonly marker: MinimapAnnotationMarker;
+}
+
+/** Result of projecting all markers onto a track of width `trackWidthPx`. */
+export interface ProjectedMinimapMarkers {
+  readonly clusters: readonly ProjectedMarkerCluster[];
+  /**
+   * Wide range bands ordered widest-first (ties broken by `startPx`) so
+   * narrower overlapping bands paint on top and stay visible/clickable.
+   */
+  readonly rangeBands: readonly ProjectedRangeBand[];
+}
+
+/** Shared empty projection to avoid allocations when no markers are visible. */
+export const EMPTY_PROJECTED_MARKERS: ProjectedMinimapMarkers = Object.freeze({
+  clusters: Object.freeze([]),
+  rangeBands: Object.freeze([]),
+});
+
+interface ProjectedPoint {
+  readonly xPx: number;
+  readonly startUs: number;
+  readonly marker: MinimapAnnotationMarker;
+}
+
+function classifyClusterKind(
+  markers: readonly MinimapAnnotationMarker[],
+): ProjectedClusterKind {
+  let hasBookmark = false;
+  let hasRange = false;
+  let hasAnnotation = false;
+  for (const m of markers) {
+    if (m.kind === 'bookmark') hasBookmark = true;
+    else if (m.isRange) hasRange = true;
+    else hasAnnotation = true;
+  }
+  const distinct =
+    (hasBookmark ? 1 : 0) + (hasRange ? 1 : 0) + (hasAnnotation ? 1 : 0);
+  if (distinct > 1) return 'mixed';
+  if (hasBookmark) return 'bookmark';
+  return hasRange ? 'range' : 'annotation';
+}
+
+/**
+ * Greedily groups sorted projected points into bounded-span clusters: a point
+ * joins the active cluster while it is within `clusterRadiusPx` of the previous
+ * point and within `2 * clusterRadiusPx` of the cluster's first point.
+ */
+function clusterProjectedPoints(
+  points: readonly ProjectedPoint[],
+  clusterRadiusPx: number,
+  trackWidthPx: number,
+): ProjectedMarkerCluster[] {
+  const clusters: ProjectedMarkerCluster[] = [];
+  const maxSpanPx = Math.max(0, clusterRadiusPx * 2);
+  for (let i = 0; i < points.length; ) {
+    const first = points[i];
+    const group: MinimapAnnotationMarker[] = [first.marker];
+    let lastPx = first.xPx;
+    let j = i + 1;
+    while (
+      j < points.length &&
+      points[j].xPx - lastPx <= clusterRadiusPx &&
+      points[j].xPx - first.xPx <= maxSpanPx
+    ) {
+      group.push(points[j].marker);
+      lastPx = points[j].xPx;
+      j++;
+    }
+    // Use the span midpoint so every member stays within `clusterRadiusPx` of
+    // `xPx` and right-skewed clusters cannot drift into the following cluster.
+    const xPx = (first.xPx + lastPx) * 0.5;
+    clusters.push({
+      id:
+        group.length === 1
+          ? group[0].id
+          : `cluster:${group[0].id}:${group.length}`,
+      xPx,
+      leftPercent: (xPx / trackWidthPx) * 100,
+      kind: classifyClusterKind(group),
+      markers: group,
+    });
+    i = j;
+  }
+  return clusters;
+}
+
+/** Projects markers onto `[dataStartUs, dataEndUs]` with bounded pixel clustering. */
+export function projectMinimapMarkers(
+  markers: readonly MinimapAnnotationMarker[],
+  dataStartUs: number,
+  dataEndUs: number,
+  trackWidthPx: number,
+  clusterRadiusPx = MARKER_CLUSTER_RADIUS_PX,
+): ProjectedMinimapMarkers {
+  const totalSpan = dataEndUs - dataStartUs;
+  if (
+    markers.length === 0 ||
+    !(totalSpan > 0) ||
+    !Number.isFinite(totalSpan) ||
+    !(trackWidthPx > 0) ||
+    !Number.isFinite(trackWidthPx)
+  ) {
+    return EMPTY_PROJECTED_MARKERS;
+  }
+  const rangeBands: ProjectedRangeBand[] = [];
+  const points: ProjectedPoint[] = [];
+  for (const marker of markers) {
+    const span = normalizeSpan(marker.startUs, marker.endUs);
+    if (!span) continue;
+    if (
+      span.endUs < dataStartUs - MINIMAP_MARKER_MATCH_TOLERANCE_US ||
+      span.startUs > dataEndUs + MINIMAP_MARKER_MATCH_TOLERANCE_US
+    ) {
+      continue;
+    }
+    const clampedStartUs = Math.min(Math.max(span.startUs, dataStartUs), dataEndUs);
+    const clampedEndUs = Math.min(Math.max(span.endUs, dataStartUs), dataEndUs);
+    const startPx = ((clampedStartUs - dataStartUs) / totalSpan) * trackWidthPx;
+    const endPx = ((clampedEndUs - dataStartUs) / totalSpan) * trackWidthPx;
+    const widthPx = endPx - startPx;
+    if (marker.isRange && widthPx >= MIN_RANGE_BAND_WIDTH_PX) {
+      rangeBands.push({
+        id: marker.id,
+        startPx,
+        endPx,
+        widthPx,
+        leftPercent: (startPx / trackWidthPx) * 100,
+        widthPercent: (widthPx / trackWidthPx) * 100,
+        marker,
+      });
+    } else {
+      points.push({xPx: (startPx + endPx) * 0.5, startUs: span.startUs, marker});
+    }
+  }
+  if (rangeBands.length === 0 && points.length === 0) {
+    return EMPTY_PROJECTED_MARKERS;
+  }
+  // Draw wider bands underneath narrower overlapping bands.
+  rangeBands.sort((a, b) => b.widthPx - a.widthPx || a.startPx - b.startPx);
+  points.sort(
+    (a, b) =>
+      a.xPx - b.xPx ||
+      a.startUs - b.startUs ||
+      a.marker.id.localeCompare(b.marker.id),
+  );
+  return {
+    clusters: clusterProjectedPoints(points, clusterRadiusPx, trackWidthPx),
+    rangeBands,
+  };
+}

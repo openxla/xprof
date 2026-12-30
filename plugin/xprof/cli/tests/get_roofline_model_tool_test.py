@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import json
 from typing import Any
@@ -6,7 +6,10 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from xprof.cli.internal import decorators
+from xprof.cli.internal import hlo_op_loader
+from xprof.cli.internal import roofline_impact_loader
 from xprof.cli.internal.oss import xprof_client
+from xprof.cli.internal.oss import xplane_proto
 from xprof.cli.tools import get_roofline_model_tool
 
 _OCCURRENCE_SCALING_CASES = (
@@ -1952,6 +1955,489 @@ class GetRooflineModelToolTest(parameterized.TestCase):
         parsed["program"]["ops_self_time_ms"], expected_ops_self_time_ms
     )
     self.assertIn(expected_warning, parsed["program_time_warning"])
+
+  def test_default_group_by_skips_xspace_load(self):
+    self.mock_client.fetch.return_value = (
+        "application/json",
+        _make_step_table_json(include_steps=False),
+    )
+    with (
+        mock.patch.object(xplane_proto, "xspace_class", autospec=True) as xcls,
+        mock.patch.object(
+            hlo_op_loader, "open_session_stream", autospec=True
+        ) as open_stream,
+    ):
+      raw = get_roofline_model_tool.get_roofline_model("sess-default")
+
+    parsed = json.loads(raw)
+    xcls.assert_not_called()
+    open_stream.assert_not_called()
+    self.assertNotIn("roofline_impact", parsed)
+    self.assertNotIn("group_by", parsed)
+    self.assertIn("top_operations", parsed)
+
+  def test_group_by_step_returns_average_and_per_step_rows(self):
+    self.mock_client.fetch.return_value = (
+        "application/json",
+        _make_step_table_json(include_steps=True),
+    )
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model("sess-step", group_by="step")
+    )
+
+    self.assertEqual("step", parsed["group_by"])
+    self.assertNotIn("top_operations", parsed)
+    self.assertEqual(2, parsed["step_count"])
+    self.assertEqual("Average", parsed["average_step"]["step"])
+    self.assertEqual(1.2345, parsed["average_step"]["total_time_ms"])
+    self.assertEqual(0.61725, parsed["average_step"]["total_time_per_core_ms"])
+    self.assertEqual(
+        100.0, parsed["average_step"]["bound_by_ridge_point_flop_per_byte"]
+    )
+    self.assertEqual(["1", "2"], [row["step"] for row in parsed["steps"]])
+    self.assertEqual(1.5, parsed["steps"][0]["total_time_ms"])
+    self.assertEqual(
+        "50.00%", parsed["steps"][0]["roofline_efficiency_percent"]
+    )
+    self.assertEqual("Compute", parsed["steps"][1]["bound_by"])
+
+  def test_group_by_step_deduplicates_repeated_rank_zero_rows(self):
+    self.mock_client.fetch.return_value = (
+        "application/json",
+        _make_step_table_json(include_steps=True, repeat_steps=True),
+    )
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "sess-step-dup", group_by="step"
+        )
+    )
+
+    self.assertEqual(2, parsed["step_count"])
+    self.assertEqual(["1", "2"], [row["step"] for row in parsed["steps"]])
+    # First rank-0 row wins across repeated blocks and padded labels.
+    self.assertEqual(1.2345, parsed["average_step"]["total_time_ms"])
+    self.assertEqual(1.5, parsed["steps"][0]["total_time_ms"])
+    self.assertEqual("HBM", parsed["steps"][0]["bound_by"])
+    self.assertEqual(1.5, parsed["steps"][1]["total_time_ms"])
+    self.assertEqual("Compute", parsed["steps"][1]["bound_by"])
+
+  def test_group_by_step_without_step_rows_is_empty(self):
+    self.mock_client.fetch.return_value = (
+        "application/json",
+        _make_step_table_json(include_steps=False),
+    )
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "sess-no-step", group_by="step"
+        )
+    )
+
+    self.assertEqual("step", parsed["group_by"])
+    self.assertIsNone(parsed["average_step"])
+    self.assertEmpty(parsed["steps"])
+    self.assertEqual(0, parsed["step_count"])
+
+  def test_group_by_semantic_category_skips_client_fetch(self):
+    stub_impact = {"anomaly_count": 0, "has_above_peak": None}
+    with (
+        mock.patch.object(xplane_proto, "xspace_class", autospec=True) as xcls,
+        mock.patch.object(
+            hlo_op_loader,
+            "open_session_stream",
+            return_value=({}, iter(())),
+            autospec=True,
+        ) as open_stream,
+        mock.patch.object(
+            roofline_impact_loader,
+            "compute_roofline_impact_from_traces",
+            return_value=stub_impact,
+            autospec=True,
+        ) as compute_impact,
+    ):
+      parsed = json.loads(
+          get_roofline_model_tool.get_roofline_model(
+              "sess-sem", group_by="semantic_category"
+          )
+      )
+
+    xcls.assert_called_once()
+    open_stream.assert_called_once_with("sess-sem", host="", bypass_cache=False)
+    compute_impact.assert_called_once()
+    self.mock_client.fetch.assert_not_called()
+    self.assertEqual(
+        {
+            "group_by": "semantic_category",
+            "session_id": "sess-sem",
+            "roofline_impact": stub_impact,
+        },
+        parsed,
+    )
+
+  def test_group_by_semantic_category_forwards_bypass_cache(self):
+    with (
+        mock.patch.object(xplane_proto, "xspace_class", autospec=True),
+        mock.patch.object(
+            hlo_op_loader,
+            "open_session_stream",
+            return_value=({}, iter(())),
+            autospec=True,
+        ) as open_stream,
+    ):
+      parsed = json.loads(
+          get_roofline_model_tool.get_roofline_model(
+              "sess-bypass",
+              group_by="semantic_category",
+              bypass_cache=True,
+          )
+      )
+
+    open_stream.assert_called_once_with(
+        "sess-bypass", host="", bypass_cache=True
+    )
+    self.assertFalse(parsed["roofline_impact"]["anomalies_truncated"])
+
+  @parameterized.named_parameters(
+      dict(testcase_name="normal", payload_kind="normal"),
+      dict(testcase_name="empty_data", payload_kind="empty_data"),
+      dict(testcase_name="empty_rows", payload_kind="empty_rows"),
+  )
+  def test_include_impact_attaches_payload_before_fetch(self, payload_kind):
+    call_order: list[str] = []
+    stub_impact = {"anomaly_count": 1, "has_above_peak": True}
+    if payload_kind == "normal":
+      raw_payload = _make_step_table_json(include_steps=False)
+    elif payload_kind == "empty_rows":
+      raw_payload = json.dumps([{"cols": [], "rows": [], "p": {}}])
+    else:
+      raw_payload = ""
+
+    def fake_compute(
+        traces: Iterable[tuple[str, Any]],
+        hlo_protos: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+      del hlo_protos
+      list(traces)
+      call_order.append("impact")
+      return stub_impact
+
+    def fake_fetch(**kwargs: Any) -> tuple[str, str]:
+      del kwargs
+      call_order.append("fetch")
+      return ("application/json", raw_payload)
+
+    self.mock_client.fetch.side_effect = fake_fetch
+    with (
+        mock.patch.object(xplane_proto, "xspace_class", autospec=True),
+        mock.patch.object(
+            hlo_op_loader,
+            "open_session_stream",
+            return_value=({}, iter(())),
+            autospec=True,
+        ),
+        mock.patch.object(
+            roofline_impact_loader,
+            "compute_roofline_impact_from_traces",
+            side_effect=fake_compute,
+            autospec=True,
+        ),
+    ):
+      parsed = json.loads(
+          get_roofline_model_tool.get_roofline_model(
+              "sess-inc", include_impact=True
+          )
+      )
+
+    self.assertEqual("impact", call_order[0])
+    self.assertEqual(stub_impact, parsed["roofline_impact"])
+    if payload_kind == "normal":
+      self.assertIn("top_operations", parsed)
+    else:
+      self.assertEqual("NO_DATA", parsed["status"])
+
+  def test_invalid_group_by_raises_value_error(self):
+    with self.assertRaisesRegex(ValueError, "Unsupported group_by 'category'"):
+      get_roofline_model_tool.get_roofline_model(
+          "sess-bad", group_by="category"
+      )
+    self.mock_client.fetch.assert_not_called()
+
+  def test_missing_descriptor_set_propagates_file_not_found(self):
+    with mock.patch.object(
+        xplane_proto,
+        "xspace_class",
+        side_effect=FileNotFoundError("missing descriptor"),
+        autospec=True,
+    ):
+      with self.assertRaisesRegex(FileNotFoundError, "missing descriptor"):
+        get_roofline_model_tool.get_roofline_model(
+            "sess-desc", include_impact=True
+        )
+    self.mock_client.fetch.assert_not_called()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="invalid_trace",
+          error_kind="invalid_trace",
+          expected_reason="invalid_trace_file",
+      ),
+      dict(
+          testcase_name="os_error",
+          error_kind="os_error",
+          expected_reason="session_fetch_failed",
+      ),
+      dict(
+          testcase_name="rpc_error",
+          error_kind="rpc_error",
+          expected_reason="session_fetch_failed",
+      ),
+  )
+  def test_impact_load_errors_return_error_status(
+      self, error_kind, expected_reason
+  ):
+    if error_kind == "invalid_trace":
+      exc: Exception = hlo_op_loader.InvalidTraceError("bad wire bytes")
+    elif error_kind == "os_error":
+      exc = OSError("unreadable")
+    else:
+      rpc_error_cls = type("RPCException", (Exception,), {})
+      exc = rpc_error_cls("deadline exceeded")
+    with (
+        mock.patch.object(xplane_proto, "xspace_class", autospec=True),
+        mock.patch.object(
+            hlo_op_loader,
+            "open_session_stream",
+            side_effect=exc,
+            autospec=True,
+        ),
+    ):
+      parsed = json.loads(
+          get_roofline_model_tool.get_roofline_model(
+              "sess-err", group_by="semantic_category"
+          )
+      )
+
+    self.assertEqual("ERROR", parsed["status"])
+    self.assertEqual(expected_reason, parsed["null_reason"])
+    self.assertEqual("sess-err", parsed["session_id"])
+    self.assertIn(str(exc), parsed["note"])
+    self.mock_client.fetch.assert_not_called()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="stream_invalid_trace",
+          exc=hlo_op_loader.InvalidTraceError("truncated host1"),
+          expected_reason="invalid_trace_file",
+      ),
+      dict(
+          testcase_name="stream_os_error",
+          exc=OSError("host1 read failed"),
+          expected_reason="session_fetch_failed",
+      ),
+  )
+  def test_impact_stream_step_error_returns_error_status(
+      self, exc: Exception, expected_reason: str
+  ):
+    def failing_stream() -> Iterator[tuple[str, Any]]:
+      yield "host0.xplane.pb", xplane_proto.xspace_class()()
+      raise exc
+
+    with mock.patch.object(
+        hlo_op_loader,
+        "open_session_stream",
+        return_value=({}, failing_stream()),
+        autospec=True,
+    ):
+      parsed = json.loads(
+          get_roofline_model_tool.get_roofline_model(
+              "sess-stream-err", group_by="semantic_category"
+          )
+      )
+
+    self.assertEqual("ERROR", parsed["status"])
+    self.assertEqual(expected_reason, parsed["null_reason"])
+    self.assertIn(str(exc), parsed["note"])
+
+  def test_impact_compute_value_error_propagates(self):
+    with (
+        mock.patch.object(xplane_proto, "xspace_class", autospec=True),
+        mock.patch.object(
+            hlo_op_loader,
+            "open_session_stream",
+            return_value=({}, iter(())),
+            autospec=True,
+        ),
+        mock.patch.object(
+            roofline_impact_loader,
+            "compute_roofline_impact_from_traces",
+            side_effect=ValueError("invariant mismatch"),
+            autospec=True,
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "invariant mismatch"):
+        get_roofline_model_tool.get_roofline_model(
+            "sess-bug", group_by="semantic_category"
+        )
+
+
+def _make_step_table_json(
+    *, include_steps: bool, repeat_steps: bool = False
+) -> str:
+  """Builds a minimal roofline DataTable JSON with optional step rows."""
+  col_ids = (
+      "step",
+      "rank",
+      "category",
+      "operation",
+      "total_time",
+      "total_time_per_core",
+      "total_self_time",
+      "total_self_time_percent",
+      "roofline_efficiency",
+      "bound_by",
+  )
+
+  def make_row(values: Sequence[Any]) -> dict[str, Any]:
+    return {"c": [{"v": value} for value in values]}
+
+  rows = [
+      make_row(
+          ("Total", 0, "Program", "Total", 3000.0, 1500.0, 0.0, 1.0, 0.6, "HBM")
+      ),
+      make_row((
+          "Total",
+          1,
+          "loop fusion",
+          "fusion.1",
+          1000.0,
+          500.0,
+          1000.0,
+          0.5,
+          0.4,
+          "HBM",
+      )),
+  ]
+  if include_steps:
+    rows.extend([
+        make_row((
+            "Total (HW)",
+            0,
+            "Program",
+            "HW",
+            2900.0,
+            1450.0,
+            0.0,
+            0.0,
+            0.7,
+            "HBM",
+        )),
+        make_row((
+            "Average",
+            0,
+            "Program",
+            "Avg",
+            1234.5,
+            617.25,
+            0.0,
+            0.0,
+            0.55,
+            "HBM",
+        )),
+        make_row((
+            "Average",
+            0,
+            "Program",
+            "Avg2",
+            9999.0,
+            4999.5,
+            0.0,
+            0.0,
+            0.9,
+            "HBM",
+        )),
+        make_row(
+            ("1", 0, "Program", "Step 1", 1500.0, 750.0, 0.0, 0.0, 0.5, "HBM")
+        ),
+        make_row((
+            "1",
+            1,
+            "loop fusion",
+            "fusion.1",
+            1000.0,
+            500.0,
+            1000.0,
+            0.5,
+            0.4,
+            "HBM",
+        )),
+        make_row((
+            "2",
+            0,
+            "Program",
+            "Step 2",
+            1500.0,
+            750.0,
+            0.0,
+            0.0,
+            0.7,
+            "Compute",
+        )),
+        make_row((
+            "3",
+            None,
+            "loop fusion",
+            "no_rank",
+            500.0,
+            250.0,
+            0.0,
+            0.0,
+            0.1,
+            "HBM",
+        )),
+    ])
+  if repeat_steps:
+    rows.extend([
+        make_row((
+            " 1 ",
+            0,
+            "Program",
+            "Step 1 host1",
+            8888.0,
+            4444.0,
+            0.0,
+            0.0,
+            0.9,
+            "Compute",
+        )),
+        make_row((
+            "2",
+            0,
+            "Program",
+            "Step 2 host1",
+            7777.0,
+            3888.5,
+            0.0,
+            0.0,
+            0.2,
+            "HBM",
+        )),
+        make_row((
+            "2",
+            2,
+            "loop fusion",
+            "fusion.2",
+            400.0,
+            200.0,
+            400.0,
+            0.2,
+            0.3,
+            "HBM",
+        )),
+    ])
+  return json.dumps([{
+      "cols": [{"id": col_id} for col_id in col_ids],
+      "rows": rows,
+      "p": {"hbm_ridge_point": 100.0, "peak_flop_rate": 100000.0},
+  }])
 
 
 if __name__ == "__main__":

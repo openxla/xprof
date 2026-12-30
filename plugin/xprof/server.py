@@ -643,6 +643,7 @@ _CLI_SUBCOMMANDS = frozenset({
     "get_llo_dump_analysis",
     "get_llo_static_analysis",
     "get_memory_profile",
+    "get_op_categories",
     "get_overview",
     "get_peak_allocations",
     "get_profile_summary",

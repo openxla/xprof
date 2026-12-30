@@ -1,6 +1,7 @@
 """Tool to fetch and parse Roofline Model analysis from XProf."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import contextlib
 import json
 import logging
 import re
@@ -10,8 +11,12 @@ from typing import Any
 from google.protobuf import json_format
 
 from xprof.cli.internal import decorators
+from xprof.cli.internal import hlo_op_loader
 from xprof.cli.internal import hlo_shape_utils
+from xprof.cli.internal import roofline_impact_loader
+from xprof.cli.internal import roofline_impact_types
 from xprof.cli.internal.oss import xprof_client
+from xprof.cli.internal.oss import xplane_proto
 from xprof.protobuf import op_profile_pb2
 
 # Relative tolerance when checking whether summed op self times exceed the
@@ -333,12 +338,176 @@ def _check_program_time(
   )
 
 
+_VALID_GROUP_BY = frozenset({"program", "step", "semantic_category"})
+_NON_STEP_LABELS = frozenset({"", "Total", "Total (HW)", "Invalid", "Unknown"})
+
+
+def _to_percent_str(val: Any) -> str:
+  """Formats a fractional ratio as a percentage string with two decimals."""
+  return f"{_safe_float(val) * 100.0:.2f}%"
+
+
+def _format_step_record(
+    step_label: str,
+    row_dict: Mapping[str, Any],
+    ridge_point_for: Callable[[str], float | None],
+) -> dict[str, Any]:
+  """Formats one rank-0 step summary row from the roofline DataTable."""
+  bound_by = row_dict.get("bound_by") or "Unknown"
+  return {
+      "step": step_label,
+      "bound_by": bound_by,
+      "bound_by_ridge_point_flop_per_byte": ridge_point_for(bound_by),
+      "operational_intensity_flop_per_byte": round(
+          _safe_float(row_dict.get("operational_intensity")), 4
+      ),
+      "bottleneck_operational_intensity_flop_per_byte": round(
+          _safe_float(row_dict.get("bottleneck_operational_intensity")), 4
+      ),
+      "roofline_efficiency_percent": _to_percent_str(
+          row_dict.get("roofline_efficiency")
+      ),
+      "compute_efficiency_percent": _to_percent_str(
+          row_dict.get("compute_efficiency")
+      ),
+      "max_mem_bw_utilization_percent": _to_percent_str(
+          row_dict.get("max_mem_bw_utilization")
+      ),
+      "optimal_flop_rate_gflops": round(
+          _safe_float(row_dict.get("optimal_flop_rate")), 2
+      ),
+      "dma_stall_percent": _to_percent_str(row_dict.get("dma_stall_percent")),
+      "measured_flop_rate_gflops": round(
+          _safe_float(row_dict.get("measured_flop_rate")), 2
+      ),
+      "model_flop_rate_gflops": round(
+          _safe_float(row_dict.get("model_flop_rate")), 2
+      ),
+      "measured_memory_bw_gibs": round(
+          _safe_float(row_dict.get("measured_memory_bw")), 2
+      ),
+      "hbm_bw_gibs": round(_safe_float(row_dict.get("hbm_bw")), 2),
+      "total_time_ms": _safe_float(row_dict.get("total_time")) / 1000.0,
+      "total_time_per_core_ms": (
+          _safe_float(row_dict.get("total_time_per_core")) / 1000.0
+      ),
+  }
+
+
+def _collect_step_records(
+    rows: Sequence[Mapping[str, Any]],
+    row_to_dict: Callable[[Any], Mapping[str, Any]],
+    ridge_point_for: Callable[[str], float | None],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+  """Collects deduplicated Average and per-step rank-0 rows from `rows`."""
+  average_step: dict[str, Any] | None = None
+  steps: list[dict[str, Any]] = []
+  seen_steps: set[tuple[int, str]] = set()
+  for row in rows[1:]:
+    row_dict = row_to_dict(row.get("c", []))
+    rank = int(_safe_float(row_dict.get("rank"), default=-1.0))
+    if rank != 0:
+      continue
+    raw_step = row_dict.get("step")
+    step_label = "" if raw_step is None else str(raw_step).strip()
+    if step_label in _NON_STEP_LABELS:
+      continue
+    step_key = (rank, step_label)
+    if step_key in seen_steps:
+      continue
+    seen_steps.add(step_key)
+    record = _format_step_record(step_label, row_dict, ridge_point_for)
+    if step_label == "Average":
+      average_step = record
+      continue
+    steps.append(record)
+  return average_step, steps
+
+
+def _impact_error(reason: str, note: str, session_id: str) -> dict[str, Any]:
+  """Builds an error payload that the cache decorator does not store."""
+  return {
+      "status": "ERROR",
+      "null_reason": reason,
+      "note": note,
+      "session_id": str(session_id),
+  }
+
+
+class _SessionFetchError(Exception):
+  """A session trace or host list could not be read."""
+
+
+@contextlib.contextmanager
+def _wrap_fetch_errors() -> Iterator[None]:
+  """Converts session-read errors into `_SessionFetchError`."""
+  try:
+    yield
+  except hlo_op_loader.InvalidTraceError:
+    raise
+  except hlo_op_loader.REMOTE_FETCH_ERRORS as e:
+    raise _SessionFetchError(f"{e}") from e
+  # Remote RPC exception types are matched by name without importing a client
+  # transport module. Re-raise every other exception.
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    if not decorators.is_rpc_exception(e):
+      raise
+    raise _SessionFetchError(f"{e}") from e
+
+
+def _guard_trace_stream(
+    traces: Iterable[tuple[str, Any]],
+) -> Iterator[tuple[str, Any]]:
+  """Yields traces while wrapping only fetch errors from each stream step."""
+  with _wrap_fetch_errors():
+    iterator = iter(traces)
+  while True:
+    with _wrap_fetch_errors():
+      try:
+        name, xspace = next(iterator)
+      except StopIteration:
+        return
+    yield name, xspace
+    del xspace
+
+
+def _load_impact_or_error(
+    session_id: str, *, bypass_cache: bool = False
+) -> tuple[
+    roofline_impact_types.RooflineImpactResult | None, dict[str, Any] | None
+]:
+  """Streams roofline impact, returning `(result, None)` or `(None, error)`."""
+  # Resolve the descriptor set before catching session errors so a missing
+  # installation file propagates as FileNotFoundError.
+  xplane_proto.xspace_class()
+  try:
+    with _wrap_fetch_errors():
+      hlo_protos, traces = hlo_op_loader.open_session_stream(
+          session_id, host="", bypass_cache=bypass_cache
+      )
+    return (
+        roofline_impact_loader.compute_roofline_impact_from_traces(
+            _guard_trace_stream(traces), hlo_protos
+        ),
+        None,
+    )
+  except hlo_op_loader.InvalidTraceError as e:
+    return None, _impact_error("invalid_trace_file", f"{e}", session_id)
+  except _SessionFetchError as e:
+    return None, _impact_error(
+        "session_fetch_failed",
+        f"Could not read session {session_id!r}: {e}",
+        session_id,
+    )
+
+
 @decorators.cached(expire=86400)
 def get_roofline_model(
     session_id: str,
     *,
     top_n: int = 15,
     group_by: str = "program",
+    include_impact: bool = False,
     bypass_cache: bool = False,
 ) -> str:
   """Fetches and summarizes Roofline Model analysis for the session.
@@ -352,19 +521,59 @@ def get_roofline_model(
   Args:
       session_id: The unique XProf session ID or trace path.
       top_n: Number of top bottleneck operations to return (default is 15).
-      group_by: Grouping level ('program' or 'step'). Default is 'program'.
+      group_by: Grouping level: 'program' (default), 'step' (rank-0 Average and
+        per-step summary rows from the roofline table), or 'semantic_category'
+        (HBM-only roofline impact across the 12 semantic categories, computed
+        directly from XSpace traces without fetching roofline_model.json).
+      include_impact: When True, also loads XSpace traces and attaches the
+        HBM-only 'roofline_impact' payload to 'program' and 'step' outputs
+        (including NO_DATA responses). Default is False, which skips loading
+        XSpace traces.
+      bypass_cache: Whether to bypass the cache and recompute.
 
   Returns:
       A JSON-formatted string containing:
-        - 'program': Overall program roofline metrics (roofline_efficiency,
-          compute_efficiency, max_mem_bw_utilization, measured_flop_rate,
-          measured_memory_bw, operational_intensity, bound_by).
-        - 'device_info': Device hardware specs (device_type, peak_flop_rate,
-          peak_hbm_bw, ridge_points).
-        - 'top_operations': List of top N operations sorted by self-time with
-          per-op operational intensity, efficiencies, and bottleneck bounds.
+        - For 'program': 'program', 'device_info', 'top_operations', and
+          'total_operations_analyzed', plus 'roofline_impact' when
+          include_impact is True.
+        - For 'step': 'group_by', 'program', 'device_info', 'average_step',
+          'steps', and 'step_count', plus 'roofline_impact' when
+          include_impact is True.
+        - For 'semantic_category': 'group_by', 'session_id', and
+          'roofline_impact'.
+        - When XSpace loading fails for 'semantic_category' or include_impact:
+          an object with status='ERROR', null_reason, note, and session_id.
+
+  Raises:
+      ValueError: If group_by is not 'program', 'step', or
+        'semantic_category', or if the roofline table format is invalid.
+      FileNotFoundError: If the XSpace descriptor set is missing when impact
+        is requested, or if the roofline fetch reports a missing file.
+      RuntimeError: If fetching or parsing the roofline model fails.
   """
-  del group_by  # Standard roofline analysis processes full session op stats.
+  if group_by not in _VALID_GROUP_BY:
+    raise ValueError(
+        f"Unsupported group_by {group_by!r}. Expected 'program', 'step', or"
+        " 'semantic_category'."
+    )
+  impact_payload: roofline_impact_types.RooflineImpactResult | None = None
+  if group_by == "semantic_category" or include_impact:
+    # Load XSpace before client.fetch so conversion cannot write sidecar files
+    # first and a missing descriptor set fails immediately.
+    impact_payload, impact_error = _load_impact_or_error(
+        session_id, bypass_cache=bypass_cache
+    )
+    if impact_error is not None:
+      return json.dumps(impact_error, indent=2)
+    if group_by == "semantic_category":
+      return json.dumps(
+          {
+              "group_by": "semantic_category",
+              "session_id": str(session_id),
+              "roofline_impact": impact_payload,
+          },
+          indent=2,
+      )
   client = xprof_client.get_client()
   try:
     result = client.fetch(
@@ -385,15 +594,13 @@ def get_roofline_model(
       data = result
 
     if not data:
-      return json.dumps(
-          dict(
-              status="NO_DATA",
-              message=(
-                  f"No roofline model data found for session {session_id!r}."
-              ),
-          ),
-          indent=2,
+      no_data: dict[str, Any] = dict(
+          status="NO_DATA",
+          message=f"No roofline model data found for session {session_id!r}.",
       )
+      if impact_payload is not None:
+        no_data["roofline_impact"] = impact_payload
+      return json.dumps(no_data, indent=2)
 
     if isinstance(data, bytes):
       data = data.decode("utf-8", errors="replace")
@@ -445,14 +652,14 @@ def get_roofline_model(
       device_info["units"] = units_map
 
     if not rows:
-      return json.dumps(
-          dict(
-              status="NO_DATA",
-              message="Roofline model table has no rows",
-              device_info=device_info,
-          ),
-          indent=2,
+      no_rows: dict[str, Any] = dict(
+          status="NO_DATA",
+          message="Roofline model table has no rows",
+          device_info=device_info,
       )
+      if impact_payload is not None:
+        no_rows["roofline_impact"] = impact_payload
+      return json.dumps(no_rows, indent=2)
 
     def row_to_dict(row_cells: Any) -> dict[str, Any]:
       vals = [c.get("v") if isinstance(c, dict) else c for c in row_cells]
@@ -928,12 +1135,25 @@ def get_roofline_model(
       if program_metrics.get("bound_by") in ("Unknown", "", None):
         program_metrics["bound_by"] = "CustomCall (opaque)"
 
-    output: dict[str, Any] = {
-        "program": program_metrics,
-        "device_info": device_info,
-        "top_operations": top_ops,
-        "total_operations_analyzed": len(unique_op_records),
-    }
+    if group_by == "step":
+      average_step, steps = _collect_step_records(
+          rows, row_to_dict, ridge_point_for
+      )
+      output: dict[str, Any] = {
+          "group_by": "step",
+          "program": program_metrics,
+          "device_info": device_info,
+          "average_step": average_step,
+          "steps": steps,
+          "step_count": len(steps),
+      }
+    else:
+      output = {
+          "program": program_metrics,
+          "device_info": device_info,
+          "top_operations": top_ops,
+          "total_operations_analyzed": len(unique_op_records),
+      }
     time_warning = _check_program_time(program_metrics, unique_op_records)
     if time_warning:
       output["program_time_warning"] = time_warning
@@ -947,6 +1167,8 @@ def get_roofline_model(
           " get_llo_analysis, get_llo_debug_string, and aggregate_xplane_events"
           " for Pallas kernels."
       )
+    if impact_payload is not None:
+      output["roofline_impact"] = impact_payload
 
     return json.dumps(output, indent=2)
 

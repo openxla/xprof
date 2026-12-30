@@ -154,6 +154,59 @@ py_test(
     ],
 )
 
+py_library(
+    name = "op_category_test_utils",
+    testonly = True,
+    srcs = ["op_category_test_utils.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+    ],
+)
+
+py_test(
+    name = "hlo_op_loader_test",
+    srcs = ["hlo_op_loader_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "op_category_test",
+    srcs = ["op_category_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "get_op_categories_tool_test",
+    srcs = ["get_op_categories_tool_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "//plugin/xprof/cli/tools:get_op_categories_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
 py_test(
     name = "get_peak_allocations_tool_test",
     srcs = ["get_peak_allocations_tool_test.py"],
@@ -251,6 +304,9 @@ py_test(
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:roofline_impact_loader",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:get_roofline_model_tool",
         "@absl_py//absl/testing:absltest",
@@ -627,6 +683,25 @@ py_test(
         "//plugin/xprof/cli/tools:detect_unfused_updates_tool",
         "//plugin/xprof/cli/tools:detect_unnecessary_convert_dynamic_scale_tool",
         "//plugin/xprof/cli/tools:detect_unnecessary_convert_reduce_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "roofline_impact_test",
+    srcs = ["roofline_impact_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:roofline_gpu_bytes",
+        "//plugin/xprof/cli/internal:roofline_gpu_cost",
+        "//plugin/xprof/cli/internal:roofline_impact",
+        "//plugin/xprof/cli/internal:roofline_impact_loader",
+        "//plugin/xprof/cli/internal:roofline_impact_types",
+        "//plugin/xprof/cli/internal:roofline_shape_cost",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/protobuf:op_metrics_proto_py",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],

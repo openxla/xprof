@@ -11,6 +11,7 @@ xprof_ng_module(
         "//:node_modules/@angular/core",
         "@org_xprof//frontend/app/common/interfaces:chart",
         "@org_xprof//frontend/app/common/utils",
+        "@org_xprof//frontend/app/common/utils:chart_theme",
     ],
 )
 

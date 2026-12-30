@@ -8,6 +8,7 @@ import {
   inject,
   Input,
   NgModule,
+  NgZone,
   OnChanges,
   OnInit,
   Output,
@@ -20,6 +21,10 @@ import {
   CustomChartDataProcessor,
   DataTableOrDataView,
 } from 'org_xprof/frontend/app/common/interfaces/chart';
+import {
+  applyChartThemeOptions,
+  observeDarkThemeChanges,
+} from 'org_xprof/frontend/app/common/utils/chart_theme';
 import {loadGoogleChartPackages} from 'org_xprof/frontend/app/common/utils/utils';
 
 /** A common chart component. */
@@ -57,6 +62,7 @@ export class Chart implements OnChanges, OnInit {
 
   private readonly elementRef: ElementRef = inject(ElementRef);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly ngZone = inject(NgZone);
   private isSmallScreen = window.innerWidth < 960;
 
   @HostListener('window:resize')
@@ -70,6 +76,17 @@ export class Chart implements OnChanges, OnInit {
 
   ngOnInit() {
     this.loadGoogleChart();
+    if (this.chartType === ChartType.TABLE) {
+      return;
+    }
+    const stopObserving = this.ngZone.runOutsideAngular(() =>
+      observeDarkThemeChanges(() => {
+        this.ngZone.run(() => {
+          this.draw();
+        });
+      }, this.elementRef.nativeElement),
+    );
+    this.destroyRef.onDestroy(stopObserving);
   }
 
   ngOnChanges(changes: SimpleChanges) {
@@ -107,10 +124,15 @@ export class Chart implements OnChanges, OnInit {
 
     const options =
       this.dataInfo.dataProvider.getOptions() || this.dataInfo.options;
-    const drawOptions =
+    const responsiveOptions =
       this.isSmallScreen && options && 'tooltip' in options && options.tooltip
         ? {...options, tooltip: {...options.tooltip, ignoreBounds: false}}
         : options;
+    const drawOptions = applyChartThemeOptions(
+      responsiveOptions,
+      this.elementRef.nativeElement,
+      this.chartType,
+    );
 
     if (processedData) {
       // tslint:disable-next-line:no-any

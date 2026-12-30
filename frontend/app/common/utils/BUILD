@@ -38,6 +38,17 @@ ts_library(
 )
 
 ts_library(
+    name = "chart_theme",
+    srcs = [
+        "chart_theme.ts",
+    ],
+    deps = [
+        "//:node_modules/@types/google.visualization",
+        "@org_xprof//frontend/app/common/interfaces:chart",
+    ],
+)
+
+ts_library(
     name = "chart_utils",
     srcs = [
         "chart_utils.ts",

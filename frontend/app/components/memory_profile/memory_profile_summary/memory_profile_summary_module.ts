@@ -8,8 +8,12 @@ import {MemoryProfileSummary} from './memory_profile_summary';
 
 @NgModule({
   declarations: [MemoryProfileSummary],
-  imports: [CommonModule, MatCardModule, MatTooltipModule, MatIconModule],
-  exports: [MemoryProfileSummary]
+  imports: [
+    CommonModule,
+    MatCardModule,
+    MatIconModule,
+    MatTooltipModule,
+  ],
+  exports: [MemoryProfileSummary],
 })
-export class MemoryProfileSummaryModule {
-}
+export class MemoryProfileSummaryModule {}

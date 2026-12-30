@@ -8,6 +8,7 @@ import {ActivatedRoute, Params} from '@angular/router';
 import {Store} from '@ngrx/store';
 import {Throbber} from 'org_xprof/frontend/app/common/classes/throbber';
 import {MemoryProfileProto} from 'org_xprof/frontend/app/common/interfaces/data_table';
+import {GM3_ROOT_CLASS} from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import {
   createSessionIdResolver,
   getSessionIdFromParams,
@@ -37,6 +38,14 @@ export class MemoryProfile extends MemoryProfileBase implements OnDestroy {
   private readonly dataService = inject(DATA_SERVICE_INTERFACE_TOKEN);
   private readonly route = inject(ActivatedRoute);
   private readonly store = inject(Store<{}>);
+
+  /** Follows the application shell's active Material 3 root class. */
+  get gm3Enabled(): boolean {
+    return (
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains(GM3_ROOT_CLASS)
+    );
+  }
 
   sessionId = '';
   host = '';

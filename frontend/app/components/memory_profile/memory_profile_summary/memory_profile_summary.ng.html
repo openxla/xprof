@@ -67,6 +67,7 @@
     <ul>
       <li class="primary-content">Timestamp: {{ timestampAtPeakMs }} ms
         <mat-icon
+          #tooltipAnchor
           class="tooltip-icon"
           matTooltip="Where this happens on the Timeline Graph."
           matTooltipPosition="above">
@@ -75,6 +76,7 @@
       </li>
       <li class="primary-content">Stack Reservation: {{ stackAtPeak }}
         <mat-icon
+          #tooltipAnchor
           class="tooltip-icon"
           matTooltip="Amount of memory (in GiBs) reserved on the stack"
           matTooltipPosition="above">
@@ -83,6 +85,7 @@
       </li>
       <li class="primary-content">Heap Allocation: {{ heapAtPeak }}
         <mat-icon
+          #tooltipAnchor
           class="tooltip-icon"
           matTooltip="Amount of memory (in GiBs) allocated on the heap"
           matTooltipPosition="above">
@@ -91,6 +94,7 @@
       </li>
       <li class="primary-content">Free Memory: {{ freeAtPeak }}
         <mat-icon
+          #tooltipAnchor
           class="tooltip-icon"
           matTooltip="Amount of memory (in GiBs) that is free (so Stack Reservation + Heap Allocation + Free Memory = Memory Capacity)."
           matTooltipPosition="above">
@@ -98,12 +102,13 @@
         </mat-icon>
       </li>
       <li class="primary-content">Fragmentation: {{ fragmentationAtPeakPct }}
-      <mat-icon
-        class="tooltip-icon"
-        matTooltip="The percentage of fragmentation (lower is better), It is defined as: Fragmentation = 100% * (1 - largest-chunk-of-free-memory / total-free-memory)"
-        matTooltipPosition="above">
-        info
-      </mat-icon>
+        <mat-icon
+          #tooltipAnchor
+          class="tooltip-icon"
+          matTooltip="The percentage of fragmentation (lower is better), It is defined as: Fragmentation = 100% * (1 - largest-chunk-of-free-memory / total-free-memory)"
+          matTooltipPosition="above">
+          info
+        </mat-icon>
       </li>
     </ul>
   </mat-card-content>

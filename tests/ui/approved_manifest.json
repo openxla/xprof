@@ -320,9 +320,9 @@
     },
     "theme.gm3_light_and_dark:02_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d32c7f205ef5a374",
-      "rationale": "Intentional Material 3 RackButton migration on Memory Timeline Graph sort buttons when enable_gm3=true (Sort by ID and Sort by Start Time outlined buttons with trailing directional icons; 9,521 px, 0.8265%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T19:50:00+00:00"
+      "diff_hash": "eef3270ff0d83753",
+      "rationale": "Intentional Material 3 RackTooltip migration on the 5 Memory Profile Summary info triggers when enable_gm3=true (9,856 px, 0.8556%, +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-30T22:43:00+00:00"
     },
     "theme.gm3_light_and_dark:03_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",

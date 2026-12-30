@@ -1,3 +1,9 @@
 /** CSS for a memory profile component. */
 
 @use 'frontend/app/components/memory_profile/memory_profile_common';
+
+.loading-progress-bar {
+  display: block;
+  width: 200px;
+  margin: 0 auto;
+}

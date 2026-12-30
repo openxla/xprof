@@ -42,7 +42,16 @@
   <div class="progress-container" *ngIf="loading">
     <div class="loading-message">Loading memory profile data...</div>
     <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
-    <mat-progress-bar color="primary" mode="indeterminate" aria-label="Loading"></mat-progress-bar>
+    @if (gm3Enabled) {
+      <rack-progress-bar
+        class="loading-progress-bar"
+        indeterminate
+        variant="primary"
+        aria-label="Loading memory profile data">
+      </rack-progress-bar>
+    } @else {
+      <mat-progress-bar color="primary" mode="indeterminate" aria-label="Loading"></mat-progress-bar>
+    }
   </div>
   <div class="error-message" *ngIf="!hasMemoryData && !loading">
     <span>There is no memory profile to display because there were no memory activity data in the captured

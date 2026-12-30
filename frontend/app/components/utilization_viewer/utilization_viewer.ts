@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   inject,
+  NgZone,
   OnDestroy,
 } from '@angular/core';
 import {ActivatedRoute, Params} from '@angular/router';
@@ -75,6 +76,37 @@ const HBM_CHART_OPTIONS: google.visualization.PieChartOptions = {
   height: 400,
 };
 
+function getDarkThemeRoot(): Element | null {
+  if (typeof document === 'undefined') return null;
+  const body = document.body;
+  if (
+    body &&
+    (body.classList.contains('dark-theme') ||
+      body.getAttribute('data-theme') === 'dark')
+  ) {
+    return body;
+  }
+  const html = document.documentElement;
+  if (
+    html.classList.contains('dark-theme') ||
+    html.classList.contains('dark') ||
+    html.getAttribute('data-theme') === 'dark'
+  ) {
+    return html;
+  }
+  return null;
+}
+
+function getTooltipTextStyle(
+  themeRoot: Element | null = getDarkThemeRoot(),
+): google.visualization.ChartTextStyle | undefined {
+  if (!themeRoot) return undefined;
+  const color = getComputedStyle(themeRoot)
+    .getPropertyValue('--mat-sys-on-surface')
+    .trim();
+  return {color: color || '#e6e1e5'};
+}
+
 const CORE_ID = 'node';
 const NAME_ID = 'name';
 const ACHIEVED_ID = 'achieved';
@@ -99,23 +131,24 @@ export interface DeltaInfo {
 /** Computes the percentage difference, formatted delta string, and color. */
 export function getDeltaInfo(activePct: number, basePct: number): DeltaInfo {
   const diffPct = activePct - basePct;
+  const isDark = Boolean(getDarkThemeRoot());
   if (Math.abs(diffPct) < DELTA_THRESHOLD) {
     return {
       diffPct: 0,
       formattedDelta: (0).toFixed(DISPLAY_PRECISION) + '%',
-      color: '#70757a',
+      color: isDark ? 'var(--mat-sys-on-surface-variant)' : '#70757a',
     };
   } else if (diffPct > 0) {
     return {
       diffPct,
       formattedDelta: `+${diffPct.toFixed(DISPLAY_PRECISION)}%`,
-      color: '#137333',
+      color: isDark ? 'var(--mat-sys-success)' : '#137333',
     };
   } else {
     return {
       diffPct,
       formattedDelta: `${diffPct.toFixed(DISPLAY_PRECISION)}%`,
-      color: '#c5221f',
+      color: isDark ? 'var(--mat-sys-error)' : '#c5221f',
     };
   }
 }
@@ -158,6 +191,11 @@ export class UtilizationViewer extends Dashboard implements OnDestroy {
   private readonly destroyed = new ReplaySubject<void>(1);
   private dataSubscription?: Subscription;
   private readonly throbber = new Throbber(this.tool);
+  private readonly ngZone = inject(NgZone);
+  private themeObserver?: MutationObserver;
+  private lastDarkThemeRoot: Element | null = null;
+  private appliedTooltipColor: string | undefined;
+  private hasBaseline = false;
 
   sessionId = '';
   host = '';
@@ -188,6 +226,96 @@ export class UtilizationViewer extends Dashboard implements OnDestroy {
         this.update();
       });
     this.store.dispatch(setCurrentToolStateAction({currentTool: this.tool}));
+    this.observeThemeChanges();
+  }
+
+  private observeThemeChanges() {
+    if (
+      typeof MutationObserver === 'undefined' ||
+      typeof document === 'undefined'
+    ) {
+      return;
+    }
+    this.lastDarkThemeRoot = getDarkThemeRoot();
+    this.ngZone.runOutsideAngular(() => {
+      this.themeObserver = new MutationObserver(() => {
+        const nextDarkRoot = getDarkThemeRoot();
+        if (nextDarkRoot === this.lastDarkThemeRoot) {
+          return;
+        }
+        this.lastDarkThemeRoot = nextDarkRoot;
+        this.applyTooltipThemeOptions(nextDarkRoot);
+      });
+      const config = {
+        attributes: true,
+        attributeFilter: ['class', 'data-theme'],
+      };
+      this.themeObserver.observe(document.documentElement, config);
+      if (document.body) {
+        this.themeObserver.observe(document.body, config);
+      }
+    });
+  }
+
+  private withTooltipTheme<
+    T extends
+      | google.visualization.BarChartOptions
+      | google.visualization.PieChartOptions,
+  >(base: T, textStyle: google.visualization.ChartTextStyle | undefined): T {
+    if (!textStyle) return base;
+    return {
+      ...base,
+      tooltip: {
+        ...base.tooltip,
+        isHtml: true,
+        textStyle,
+      },
+    };
+  }
+
+  private buildThemedChartOptions(
+    hasBaseline: boolean,
+    textStyle: google.visualization.ChartTextStyle | undefined,
+  ) {
+    return {
+      unitOptions: this.withTooltipTheme(
+        hasBaseline ? UNIT_CHART_OPTIONS_BASELINE : UNIT_CHART_OPTIONS,
+        textStyle,
+      ),
+      bandwidthOptions: this.withTooltipTheme(
+        hasBaseline
+          ? BANDWIDTH_CHART_OPTIONS_BASELINE
+          : BANDWIDTH_CHART_OPTIONS,
+        textStyle,
+      ),
+      hbmOptions: this.withTooltipTheme(HBM_CHART_OPTIONS, textStyle),
+    };
+  }
+
+  private applyTooltipThemeOptions(themeRoot: Element | null) {
+    if (this.coreIndexes.length === 0) return;
+    const textStyle = getTooltipTextStyle(themeRoot);
+    if (textStyle?.color === this.appliedTooltipColor) return;
+    this.ngZone.run(() => {
+      this.appliedTooltipColor = textStyle?.color;
+      const {unitOptions, bandwidthOptions, hbmOptions} =
+        this.buildThemedChartOptions(this.hasBaseline, textStyle);
+      for (const index of this.coreIndexes) {
+        const unitInfo = this.dataInfoTensorNodesUnit[index];
+        if (unitInfo) {
+          unitInfo.options = unitOptions;
+        }
+        const bandwidthInfo = this.dataInfoTensorNodesBandwidth[index];
+        if (bandwidthInfo) {
+          bandwidthInfo.options = bandwidthOptions;
+        }
+        const hbmInfo = this.dataInfoHBMRatio[index];
+        if (hbmInfo) {
+          hbmInfo.options = hbmOptions;
+        }
+      }
+      this.dataProvider.notifyCharts();
+    });
   }
 
   processQueryParams(params: Params, prevSessionId = this.sessionId) {
@@ -218,12 +346,13 @@ export class UtilizationViewer extends Dashboard implements OnDestroy {
   }
 
   initDataProcessors(hasBaseline = false) {
-    const unitOptions = hasBaseline
-      ? UNIT_CHART_OPTIONS_BASELINE
-      : UNIT_CHART_OPTIONS;
-    const bandwidthOptions = hasBaseline
-      ? BANDWIDTH_CHART_OPTIONS_BASELINE
-      : BANDWIDTH_CHART_OPTIONS;
+    this.hasBaseline = hasBaseline;
+    const themeRoot = getDarkThemeRoot();
+    this.lastDarkThemeRoot = themeRoot;
+    const textStyle = getTooltipTextStyle(themeRoot);
+    this.appliedTooltipColor = textStyle?.color;
+    const {unitOptions, bandwidthOptions, hbmOptions} =
+      this.buildThemedChartOptions(hasBaseline, textStyle);
     this.coreIndexes.forEach((index: number) => {
       this.dataInfoTensorNodesUnit[index] = {
         data: null,
@@ -240,7 +369,7 @@ export class UtilizationViewer extends Dashboard implements OnDestroy {
       this.dataInfoHBMRatio[index] = {
         data: null,
         dataProvider: this.dataProvider,
-        options: HBM_CHART_OPTIONS,
+        options: hbmOptions,
       };
       this.dataProcessorHBMRatio[index] = null;
     });
@@ -548,6 +677,7 @@ export class UtilizationViewer extends Dashboard implements OnDestroy {
 
   ngOnDestroy() {
     // Unsubscribes all pending subscriptions.
+    this.themeObserver?.disconnect();
     this.pendingData = null;
     setLoadingState(false, this.store);
     this.destroyed.next();

@@ -23,3 +23,64 @@
 .flex-space {
   flex: 1;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']) {
+  // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
+  --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+  --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+  --mat-form-field-outlined-label-text-color: var(--mat-sys-on-surface-variant);
+  --mat-form-field-outlined-hover-label-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-focus-label-text-color: var(--mat-sys-primary);
+  --mat-form-field-outlined-input-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-enabled-select-arrow-color: var(
+    --mat-sys-on-surface-variant
+  );
+  --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+  --mat-select-placeholder-text-color: var(--mat-sys-on-surface-variant);
+  --mat-select-enabled-arrow-color: var(--mat-sys-on-surface-variant);
+  --mat-select-focused-arrow-color: var(--mat-sys-primary);
+  // stylelint-enable ng-components/use-material-overrides
+
+  display: block;
+  min-height: 100%;
+  flex-shrink: 0;
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  ::ng-deep {
+    // Scope SVG text recoloring to dark axis/legend/title fills and outside-bar
+    // series datum labels so high-contrast #404040 annotations inside light
+    // #adc6fa baseline bars remain legible.
+    svg text[fill='#222222'],
+    svg text[fill='#444444'],
+    svg text[fill='#000000'],
+    svg text[fill='#3366cc' i],
+    svg text[fill='#1a73e8' i] {
+      fill: var(--mat-sys-on-surface);
+    }
+
+    svg rect[fill='#cccccc'],
+    svg rect[fill='#ebebeb'] {
+      fill: var(--mat-sys-outline-variant);
+    }
+
+    svg rect[fill='#333333'] {
+      fill: var(--mat-sys-outline);
+    }
+
+    svg rect[fill='#ffffff'] {
+      fill: transparent;
+    }
+
+    .google-visualization-tooltip {
+      background-color: var(--mat-sys-surface-container-high);
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+  }
+}

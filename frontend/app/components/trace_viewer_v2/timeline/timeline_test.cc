@@ -24248,6 +24248,59 @@ TEST(TimelineTest, MinimapScopedDeferAndMidStreamScheduleDeferral) {
   EXPECT_EQ(schedule_rebuilds, 2);
 }
 
+TEST(TimelineTest, MinimapRefreshesScheduleOnSparseFullOverviewFinalFlush) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  int schedule_rebuilds = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated && detail.contains("lanes")) {
+          ++schedule_rebuilds;
+        }
+      });
+
+  // Frame 0: full timespan metadata is [0, 1000] while observed events cover
+  // only [0, 200].
+  timeline.set_is_incremental_loading(true);
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.set_data_time_range({0.0, 1000.0});
+    timeline.set_fetched_data_time_range({0.0, 200.0});
+    timeline.SetTimelineData(BuildMinimapTestData({{.type = Group::Type::kFlame,
+                                                    .name = "TPU:0",
+                                                    .start_level = 0,
+                                                    .nesting_level = 0,
+                                                    .expanded = true}},
+                                                  {{{"op1", 0.0, 200.0}}}));
+    timeline.SetVisibleRange({0.0, 1000.0});
+  }
+  EXPECT_EQ(schedule_rebuilds, 1);
+
+  // Final sparse flush appends events up to 600 (<80% of 1000) and marks the
+  // dataset as the full overview before ending incremental loading.
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.set_fetched_data_time_range({0.0, 600.0});
+    timeline.UpdateTimelineData([&] {
+      return BuildMinimapTestData(
+          {{.type = Group::Type::kFlame,
+            .name = "TPU:0",
+            .start_level = 0,
+            .nesting_level = 0,
+            .expanded = true}},
+          {{{"op1", 0.0, 200.0}, {"op2", 200.0, 400.0}}});
+    });
+    timeline.MarkCurrentDataAsFullOverview();
+  }
+  EXPECT_EQ(schedule_rebuilds, 1);
+
+  // Ending incremental loading must flush the full sparse overview schedule
+  // rather than remaining stuck on Frame-0 lanes.
+  timeline.set_is_incremental_loading(false);
+  EXPECT_EQ(schedule_rebuilds, 2);
+}
+
 TEST(TimelineTest, MinimapPaletteChangeDeferredOnPartialFetchAndResetClears) {
   ColorPalette palette = ColorPalette::Default();
   Timeline timeline(palette);
@@ -24278,19 +24331,40 @@ TEST(TimelineTest, MinimapPaletteChangeDeferredOnPartialFetchAndResetClears) {
   EXPECT_TRUE(updates.back().contains("lanes"));
   updates.clear();
 
-  // Partial fetch (<80% of full range): palette change defers schedule rebuild.
+  // Partial fetch (<80% of full range): zoom in first so the subsequent palette
+  // switch syncs with an unchanged viewport (`viewport_changed == false`),
+  // emitting a theme-only update immediately while deferring lane rebuild.
   timeline.set_fetched_data_time_range({0.0, 200.0});
+  timeline.SetVisibleRange({0.0, 200.0});
+  updates.clear();
+
   ASSERT_TRUE(palette.FromPreset("Dracula").ok());
   timeline.SetVisibleRange({0.0, 200.0});
   ASSERT_FALSE(updates.empty());
   EXPECT_FALSE(updates.back().contains("lanes"));
+  ASSERT_TRUE(updates.back().contains("theme"));
+  const auto& partial_theme =
+      std::any_cast<const EventData&>(updates.back().at("theme"));
+  EXPECT_EQ(std::any_cast<const std::string&>(partial_theme.at("paletteName")),
+            "Dracula");
   updates.clear();
 
-  // Once full range is fetched again, the deferred palette rebuild runs.
+  // Subsequent syncs on the same zoomed range and palette must not re-emit
+  // duplicate theme-only payloads.
+  timeline.SetVisibleRange({0.0, 200.0});
+  EXPECT_TRUE(updates.empty());
+
+  // Once full range is fetched again, the deferred palette rebuild runs and
+  // re-emits both lanes (recolored for Dracula) and theme.
   timeline.set_fetched_data_time_range({0.0, 1000.0});
   timeline.SetVisibleRange({0.0, 1000.0});
   ASSERT_FALSE(updates.empty());
   EXPECT_TRUE(updates.back().contains("lanes"));
+  ASSERT_TRUE(updates.back().contains("theme"));
+  const auto& rebuilt_theme =
+      std::any_cast<const EventData&>(updates.back().at("theme"));
+  EXPECT_EQ(std::any_cast<const std::string&>(rebuilt_theme.at("paletteName")),
+            "Dracula");
   updates.clear();
 
   // ResetForNewDataset zeroes bounds and emits a (0, 0, 0, 0) clear payload.

@@ -318,6 +318,53 @@ void PopulateMeanCounterUtilization(const FlameChartTimelineData& timeline_data,
   }
 }
 
+void PopulateMinimapTheme(const ColorPalette& palette, EventData& payload) {
+  const ImU32 on_surface_color =
+      palette.GetColor(ColorPalette::Key::kOnSurface).value_or(kOnSurfaceColor);
+  const ImU32 inverse_on_surface_color =
+      palette.GetColor(ColorPalette::Key::kInverseOnSurface)
+          .value_or(kInverseOnSurfaceColor);
+
+  auto get_hex_color = [&](ColorPalette::Key key, ImU32 fallback) {
+    return FormatCssHexColor(palette.GetColor(key).value_or(fallback));
+  };
+  EventData theme;
+  theme.try_emplace("paletteName", palette.GetCurrentPresetName());
+  theme.try_emplace("background",
+                    get_hex_color(ColorPalette::Key::kBackground, 0xFFFFFFFF));
+  theme.try_emplace("foreground",
+                    get_hex_color(ColorPalette::Key::kForeground, 0xFF000000));
+  theme.try_emplace("midtone", get_hex_color(ColorPalette::Key::kMidtone,
+                                             kInverseOnSurfaceColor));
+  theme.try_emplace("flameHeader",
+                    get_hex_color(ColorPalette::Key::kFlameHeader, kBlue70));
+  theme.try_emplace("collapsedHeader",
+                    get_hex_color(ColorPalette::Key::kCollapsedHeader,
+                                  kInverseOnSurfaceColor));
+  theme.try_emplace("expandedHeader",
+                    get_hex_color(ColorPalette::Key::kExpandedHeader,
+                                  kSecondaryContainerColor));
+  theme.try_emplace("subtitle", get_hex_color(ColorPalette::Key::kSubtitle,
+                                              kOnSecondaryFixedVariantColor));
+  theme.try_emplace(
+      "rulerText", get_hex_color(ColorPalette::Key::kRulerText, kOutlineColor));
+  theme.try_emplace("rulerLine", get_hex_color(ColorPalette::Key::kRulerLine,
+                                               kOutlineVariantColor));
+  theme.try_emplace("selection",
+                    get_hex_color(ColorPalette::Key::kSelection, 0xFFFFC9A1));
+  theme.try_emplace("onSurface", FormatCssHexColor(on_surface_color));
+  theme.try_emplace("inverseOnSurface",
+                    FormatCssHexColor(inverse_on_surface_color));
+  std::vector<std::string> trace_colors;
+  const absl::Span<const ImU32> raw_trace_colors = palette.GetTraceColors();
+  trace_colors.reserve(raw_trace_colors.size());
+  for (ImU32 tc : raw_trace_colors) {
+    trace_colors.push_back(FormatCssHexColor(tc));
+  }
+  theme.try_emplace("traceColors", std::move(trace_colors));
+  payload.try_emplace("theme", std::move(theme));
+}
+
 }  // namespace
 
 Microseconds Timeline::GetScheduleEndBundle() const {
@@ -1084,7 +1131,7 @@ void Timeline::SyncMinimapState() {
       palette_.GetTraceVersion() != last_minimap_trace_version_;
   const bool fetched_covers_full_range =
       !saved_full_overview_.has_value() &&
-      (fetched_data_time_range_.duration() <= 0.0 ||
+      (is_full_overview_data_ || fetched_data_time_range_.duration() <= 0.0 ||
        fetched_data_time_range_.duration() >= (data_end - data_start) * 0.8);
   // Defer redundant mid-stream minimap schedule rebuilds once an initial
   // summary is visible; `set_is_incremental_loading(false)` flushes
@@ -1097,7 +1144,10 @@ void Timeline::SyncMinimapState() {
       (!defer_mid_stream_schedule &&
        (palette_changed || minimap_schedule_dirty_) &&
        fetched_covers_full_range);
-  if (palette_changed && !include_schedule) {
+  const bool include_theme_only = palette_changed && !include_schedule;
+  if (include_theme_only) {
+    // Emit updated minimap chrome/theme tokens immediately while zoomed, and
+    // defer lane/bin recoloring until the full-range schedule is rebuilt.
     minimap_schedule_dirty_ = true;
   }
   const bool viewport_changed =
@@ -1105,7 +1155,7 @@ void Timeline::SyncMinimapState() {
       std::abs(visible_end - last_minimap_visible_end_) > 1e-3 ||
       std::abs(label_width_ - last_minimap_label_width_) > 0.5f;
 
-  if (!include_schedule && !viewport_changed) {
+  if (!include_schedule && !include_theme_only && !viewport_changed) {
     return;
   }
 
@@ -1127,11 +1177,14 @@ void Timeline::SyncMinimapState() {
           ? std::string("unitless")
           : std::string("time"));
 
+  if (include_schedule || include_theme_only) {
+    last_minimap_palette_version_ = palette_.GetVersion();
+    last_minimap_trace_version_ = palette_.GetTraceVersion();
+    PopulateMinimapTheme(palette_, payload);
+  }
   if (include_schedule) {
     minimap_schedule_dirty_ = false;
     has_minimap_schedule_ = true;
-    last_minimap_palette_version_ = palette_.GetVersion();
-    last_minimap_trace_version_ = palette_.GetTraceVersion();
     PopulateMinimapScheduleSummary(data_start, data_end, payload);
   }
 
@@ -1173,45 +1226,6 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
   const ImU32 inverse_on_surface_color =
       palette_.GetColor(ColorPalette::Key::kInverseOnSurface)
           .value_or(kInverseOnSurfaceColor);
-
-  auto get_hex_color = [&](ColorPalette::Key key, ImU32 fallback) {
-    return FormatCssHexColor(palette_.GetColor(key).value_or(fallback));
-  };
-  EventData theme;
-  theme.try_emplace("paletteName", palette_.GetCurrentPresetName());
-  theme.try_emplace("background",
-                    get_hex_color(ColorPalette::Key::kBackground, 0xFFFFFFFF));
-  theme.try_emplace("foreground",
-                    get_hex_color(ColorPalette::Key::kForeground, 0xFF000000));
-  theme.try_emplace("midtone", get_hex_color(ColorPalette::Key::kMidtone,
-                                             kInverseOnSurfaceColor));
-  theme.try_emplace("flameHeader",
-                    get_hex_color(ColorPalette::Key::kFlameHeader, kBlue70));
-  theme.try_emplace("collapsedHeader",
-                    get_hex_color(ColorPalette::Key::kCollapsedHeader,
-                                  kInverseOnSurfaceColor));
-  theme.try_emplace("expandedHeader",
-                    get_hex_color(ColorPalette::Key::kExpandedHeader,
-                                  kSecondaryContainerColor));
-  theme.try_emplace("subtitle", get_hex_color(ColorPalette::Key::kSubtitle,
-                                              kOnSecondaryFixedVariantColor));
-  theme.try_emplace(
-      "rulerText", get_hex_color(ColorPalette::Key::kRulerText, kOutlineColor));
-  theme.try_emplace("rulerLine", get_hex_color(ColorPalette::Key::kRulerLine,
-                                               kOutlineVariantColor));
-  theme.try_emplace("selection",
-                    get_hex_color(ColorPalette::Key::kSelection, 0xFFFFC9A1));
-  theme.try_emplace("onSurface", FormatCssHexColor(on_surface_color));
-  theme.try_emplace("inverseOnSurface",
-                    FormatCssHexColor(inverse_on_surface_color));
-  std::vector<std::string> trace_colors;
-  const absl::Span<const ImU32> raw_trace_colors = palette_.GetTraceColors();
-  trace_colors.reserve(raw_trace_colors.size());
-  for (ImU32 tc : raw_trace_colors) {
-    trace_colors.push_back(FormatCssHexColor(tc));
-  }
-  theme.try_emplace("traceColors", std::move(trace_colors));
-  payload.try_emplace("theme", std::move(theme));
 
   const Microseconds bin_width = total_span / kNumMinimapBins;
   const int total_levels = timeline_data_.total_levels();

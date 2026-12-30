@@ -116,7 +116,11 @@ py_library(
     # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
         "//plugin/xprof/cli/internal:hlo_shape_utils",
+        "//plugin/xprof/cli/internal:roofline_impact_loader",
+        "//plugin/xprof/cli/internal:roofline_impact_types",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/protobuf:op_profile_proto_py",
         "@pypi//protobuf",
@@ -143,6 +147,21 @@ py_library(
     deps = [
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xprof_client",
+    ],
+)
+
+py_library(
+    name = "get_op_categories_tool",
+    srcs = ["get_op_categories_tool.py"],
+    # type_checking = True,
+    visibility = [
+        "//plugin/xprof:__subpackages__",
+    ],
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
     ],
 )
 

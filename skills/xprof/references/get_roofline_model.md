@@ -29,17 +29,37 @@ xprof get_roofline_model --logdir=<path> \
 
 | flag | default | what it does |
 |---|---|---|
-| `--top_n` | `15` | Number of operations returned in `top_operations`. |
+| `--top_n` | `15` | Number of operations returned in `top_operations` (for `--group_by=program`). |
 | `--bypass_cache` | `False` | Re-fetches instead of serving cached result. |
-| `--group_by` | `"program"` | **Inert.** Accepted and immediately discarded. |
+| `--group_by` | `"program"` | Grouping level: `"program"`, `"step"`, or `"semantic_category"`. Unknown values raise `ValueError`. |
+| `--include_impact` | `False` | Loads XSpace traces and attaches `roofline_impact` to `"program"` and `"step"` outputs, including `NO_DATA` responses. |
 
-> [!WARNING]
->
-> **`--group_by` does nothing.** It appears in `xprof get_roofline_model -h` and
-> advertises `'program'` or `'step'`, but the implementation discards it before
-> use (`del group_by`). Passing `--group_by=step` returns whole-session program
-> metrics, not per-step ones, and reports no error. Do not build a per-step
-> analysis on it — use `list_xplane_events --max_events=200000` instead.
+Grouping modes and impact output:
+
+-   `--group_by=program` (default): returns `program`, `device_info`,
+    `top_operations`, and `total_operations_analyzed`. With
+    `--include_impact=False`, it skips loading XSpace traces.
+-   `--group_by=step`: returns `group_by`, `program`, `device_info`,
+    `average_step`, `steps`, and `step_count` from rank-0 rows of the roofline
+    table. The tool deduplicates repeated `Average` and per-step rows by
+    `(rank, step)` and keeps the first row. `total_time_ms` and
+    `total_time_per_core_ms` are unrounded milliseconds.
+-   `--group_by=semantic_category`: computes the HBM-only `roofline_impact`
+    rollup across the 12 semantic categories directly from XSpace traces without
+    fetching `roofline_model.json`. It returns `group_by`, `session_id`, and
+    `roofline_impact`.
+-   `roofline_impact` uses HBM-only bytes (`device.bytes_basis: "hbm_only"`) and
+    raw FLOPs with no self-time floor. It excludes collectives and async phases
+    (including `copy-start` and `copy-done`) before peak checks, and flags
+    `above_peak` anomalies strictly above 1.10x peak. `ops` holds at most 50
+    rows (`ops_truncated`, full count in `totals.op_count`). `anomalies` holds
+    at most 50 rows sorted by efficiency descending (`anomalies_truncated`, full
+    count in `anomaly_count`).
+-   When XSpace loading fails for `--group_by=semantic_category` or
+    `--include_impact=True`, the tool returns an uncached JSON object with
+    `status: "ERROR"`, `null_reason` (`"invalid_trace_file"` or
+    `"session_fetch_failed"`), `note`, and `session_id`. A missing XSpace
+    descriptor set raises `FileNotFoundError`.
 
 > [!WARNING]
 >

@@ -7,7 +7,8 @@
   @include rack-theme.all-theme-tokens;
 }
 
-.dark-theme,
+html.dark-theme,
+body.dark-theme,
 html.dark,
 [data-theme='dark'] {
   @include rack-theme.dark-theme-colors;
@@ -35,25 +36,7 @@ $theme: mat.m2-define-light-theme(
 );
 
 @include mat.all-component-themes($theme);
-@include mat.fab-theme($theme);
-@include mat.button-theme($theme);
-@include mat.icon-button-theme($theme);
-@include mat.card-theme($theme);
-@include mat.autocomplete-theme($theme);
-@include mat.core-theme($theme);
-@include mat.input-theme($theme);
-@include mat.form-field-theme($theme);
-@include mat.checkbox-theme($theme);
-@include mat.select-theme($theme);
-@include mat.menu-theme($theme);
-@include mat.dialog-theme($theme);
-@include mat.progress-spinner-theme($theme);
-@include mat.progress-bar-theme($theme);
 @include mat.slide-toggle-theme(map.merge($theme, (density: -5)));
-@include mat.radio-theme($theme);
-@include mat.snack-bar-theme($theme);
-@include mat.slider-theme($theme);
-@include mat.tooltip-theme($theme);
 
 // Use none instead of contain to eliminate rubber-band bounce as well as
 // scroll chaining. Tradeoff: this disables two-finger horizontal trackpad

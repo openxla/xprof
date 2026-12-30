@@ -40,3 +40,23 @@ mat-card-title {
     margin: -16px -16px 16px;
   }
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  border-bottom-color: var(--mat-sys-outline-variant);
+  border-right-color: var(--mat-sys-outline-variant);
+
+  mat-card {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-card-title {
+    background-color: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
+    padding: 16px;
+    margin: -16px -16px 16px;
+  }
+}

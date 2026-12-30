@@ -53,3 +53,30 @@
 .job-information-level2 {
   padding-left: 40px;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']),
+:host-context([data-theme='dark']) {
+  color: var(--mat-sys-on-surface);
+
+  .full-column {
+    border-right-color: var(--mat-sys-outline-variant);
+  }
+
+  a {
+    color: var(--mat-sys-primary);
+  }
+
+  button[mat-raised-button] {
+    background-color: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
+  }
+
+  button[mat-stroked-button] {
+    border-color: var(--mat-sys-outline);
+    color: var(--mat-sys-primary);
+  }
+}

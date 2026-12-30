@@ -62,3 +62,45 @@ ul {
     margin-top: 18px;
   }
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']),
+:host-context([data-theme='dark']) {
+  mat-expansion-panel {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-expansion-panel-header {
+    background-color: var(--mat-sys-surface-container-high);
+    margin: 0;
+  }
+
+  mat-panel-title {
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-expansion-panel-header.cdk-keyboard-focused,
+  mat-expansion-panel:not(.mat-expanded) mat-expansion-panel-header:hover {
+    /* stylelint-disable-next-line declaration-no-important -- override Material hover */
+    background-color: var(--mat-sys-surface-container-highest) !important;
+  }
+
+  ::ng-deep {
+    a {
+      color: var(--mat-sys-primary);
+    }
+
+    .mat-expansion-indicator::after {
+      color: var(--mat-sys-on-surface-variant);
+      border-color: var(--mat-sys-on-surface-variant);
+    }
+
+    .mat-expansion-indicator svg {
+      fill: var(--mat-sys-on-surface-variant);
+    }
+  }
+}

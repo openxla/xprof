@@ -3615,6 +3615,7 @@ void Timeline::ReleaseTimelineEntriesPreservingState() {
 
 void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
     bool preserve_groups) {
+  ++data_epoch_;
   observed_track_levels_.SyncSingleTecExpandedStates(timeline_data_.groups);
   CaptureSelectionStateIfNeeded();
   ClearZoomMipCache();
@@ -4600,6 +4601,7 @@ bool Timeline::RestoreSavedFullOverview() {
   mip_local_color_lut_group_ = nullptr;
   ClearZoomMipCache();
   UpdateLevelPositions(saved_full_overview_->data);
+  ++data_epoch_;
   timeline_data_.ReleaseEntryMemory();
   timeline_data_ = std::move(saved_full_overview_->data);
   timeline_data_.RebuildLevelToGroupIndex();
@@ -4770,6 +4772,7 @@ void Timeline::ResetForNewDataset() {
   selected_counter_points_.clear();
   hovered_event_index_ = -1;
   last_reported_hovered_event_index_ = -1;
+  temporary_highlights_.clear();
   event_index_to_scroll_to_ = -1;
   group_index_to_scroll_to_ = -1;
 

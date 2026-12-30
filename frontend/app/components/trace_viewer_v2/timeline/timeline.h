@@ -939,6 +939,28 @@ struct FlameChartTimelineData {
   }
 };
 
+// What Timeline::SetTemporaryHighlight() highlights.
+struct TemporaryHighlightTarget {
+  enum class Kind {
+    // The time range that starts at `start_us` and lasts `duration_us`, or the
+    // timestamp `start_us` if the duration is zero.
+    kTimeRange,
+    // The event with this name, start and duration, see EventIdentity.
+    kEvent,
+    // The sample at `start_us` of the counter track `name`.
+    kCounter,
+  };
+  Kind kind = Kind::kTimeRange;
+  Microseconds start_us = 0.0;
+  Microseconds duration_us = 0.0;
+  // The name of the event or of the counter track.
+  std::string name;
+  // The process of the event or of the counter track, if known.
+  std::optional<ProcessId> pid;
+  // The name of the track of the event, if known.
+  std::string track_name;
+};
+
 // Renders an interactive timeline visualization for trace events, handling
 // zooming, panning, and rendering of events grouped into lanes.
 class Timeline {
@@ -1924,6 +1946,29 @@ class Timeline {
   // matches, see FindEventByIdentity(). Returns whether one did, so that the
   // caller can tell the user.
   EventLookupStatus RevealEventByIdentity(const EventIdentity& identity);
+
+  // At most this many targets are highlighted at a time.
+  static constexpr size_t kMaxTemporaryHighlightTargets = 16;
+
+  // Highlights `targets` until they are replaced or cleared, for example while
+  // the user hovers an annotation or an HLO mini graph node. The event of an
+  // event target is the loaded event that matches it, if exactly one does.
+  // Highlighting does not change the selection, the visible time range, the
+  // scroll position, the view history or the search. Targets beyond
+  // `kMaxTemporaryHighlightTargets` are dropped.
+  void SetTemporaryHighlight(std::vector<TemporaryHighlightTarget> targets);
+
+  void ClearTemporaryHighlight();
+
+  // The events of the targets of the temporary highlight, in the order of the
+  // targets: -1 for a target without an event.
+  std::vector<int> temporary_highlight_event_indices_for_test() {
+    std::vector<int> indices;
+    for (TemporaryHighlight& highlight : temporary_highlights_) {
+      indices.push_back(FindTemporaryHighlightEvent(highlight));
+    }
+    return indices;
+  }
 
   // Navigates to and selects the event with the given index, zooming to it.
   void ZoomEvent(int event_index);
@@ -3189,6 +3234,21 @@ class Timeline {
   // Draws all the bookmarks as vertical lines.
   void DrawBookmarks(Pixel timeline_width, double px_per_time_unit_val);
 
+  // A target of the temporary highlight and the event that it identifies.
+  struct TemporaryHighlight {
+    TemporaryHighlightTarget target;
+    // The index of the event, or -1 if `target` is not an event target or if
+    // not exactly one loaded event matched it.
+    int event_index = -1;
+    // The value of `data_epoch_` when `event_index` was looked up, if it was.
+    std::optional<uint64_t> data_epoch;
+  };
+
+  // Returns the index of the event of `highlight`, or -1 if it has none. Looks
+  // the event up again if the timeline data changed since it was last looked
+  // up, and only then.
+  int FindTemporaryHighlightEvent(TemporaryHighlight& highlight);
+
   // Draws a close (x) button visual without side effects.
   void DrawCloseButtonVisual(ImDrawList* draw_list, const ImVec2& button_pos,
                              ImU32 bg_color, ImU32 hover_color,
@@ -4218,6 +4278,12 @@ class Timeline {
   // non-empty leaf non-process flame tracks across incremental trace tile
   // reloads, preventing vertical track collapse and layout shifts.
   ObservedTrackLevels observed_track_levels_;
+
+  // See SetTemporaryHighlight().
+  std::vector<TemporaryHighlight> temporary_highlights_;
+  // Incremented whenever the events of `timeline_data_` are replaced, released
+  // or compacted, after which an event index may refer to another event.
+  uint64_t data_epoch_ = 0;
 
  protected:
   absl::flat_hash_set<std::string> hidden_track_names_;

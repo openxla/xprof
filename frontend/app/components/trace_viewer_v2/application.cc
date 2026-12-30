@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,8 @@
 #include "frontend/app/components/trace_viewer_v2/scheduler.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/saved_expanded_states.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_event_lookup.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/webgpu_render_platform.h"
 
 namespace traceviewer {
@@ -362,6 +365,33 @@ EMSCRIPTEN_KEEPALIVE void SelectAdjacentEvent(const std::string& op_name,
   Application::Instance().SelectAdjacentEvent(op_name, is_operand);
 }
 
+// Selects the event with this name, start and duration and brings it into
+// view (see `Timeline::RevealEventByIdentity`). A negative `pid` and an empty
+// `track_name` match any process and any track. Returns "found", or
+// "not_found" or "ambiguous" if no event or several events match, in which
+// case none is selected.
+EMSCRIPTEN_KEEPALIVE std::string RevealEventByIdentity(
+    const std::string& name, double start_us, double duration_us, double pid,
+    const std::string& track_name) {
+  auto& app = Application::Instance();
+  std::optional<ProcessId> parsed_pid;
+  if (!app.IsInitialized() || !ParseProcessId(pid, parsed_pid)) {
+    return "not_found";
+  }
+  const EventIdentity identity = {.name = name,
+                                  .start_us = start_us,
+                                  .duration_us = duration_us,
+                                  .pid = parsed_pid,
+                                  .track_name = track_name};
+  const EventLookupStatus status =
+      app.timeline().RevealEventByIdentity(identity);
+  if (status == EventLookupStatus::kFound) {
+    app.RequestRedraw();
+    return "found";
+  }
+  return status == EventLookupStatus::kAmbiguous ? "ambiguous" : "not_found";
+}
+
 EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetPalette", &SetPalette);
   emscripten::function("SetColor", &SetColor);
@@ -399,6 +429,7 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetSelectedEventDependencies",
                        &SetSelectedEventDependencies);
   emscripten::function("SelectAdjacentEvent", &SelectAdjacentEvent);
+  emscripten::function("RevealEventByIdentity", &RevealEventByIdentity);
 }
 
 EMSCRIPTEN_BINDINGS(colors) {

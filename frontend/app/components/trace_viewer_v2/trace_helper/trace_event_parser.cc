@@ -799,16 +799,10 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
           emscripten::optional_override([](traceviewer::Application& app,
                                            const std::string& name,
                                            Microseconds time_us, double pid) {
-            if (!app.IsInitialized() || !std::isfinite(time_us) ||
-                !std::isfinite(pid) || std::trunc(pid) != pid) {
-              return false;
-            }
             std::optional<ProcessId> maybe_pid;
-            if (pid >= 0.0) {
-              if (pid >= kTwoPow64) {
-                return false;
-              }
-              maybe_pid = static_cast<ProcessId>(pid);
+            if (!app.IsInitialized() || !std::isfinite(time_us) ||
+                !ParseProcessId(pid, maybe_pid)) {
+              return false;
             }
             return app.timeline().RevealCounterSample(name, time_us, maybe_pid);
           }))

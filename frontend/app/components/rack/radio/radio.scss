@@ -1,0 +1,58 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Scoped styling overrides for rack-radio
+// Aligns MDC Radio Button with label and centers touch/click target
+
+:host {
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+:host mat-radio-button {
+  // stylelint-disable ng-components/use-material-overrides -- Portable M3 custom properties (OSS build has no material_sass mixin dep)
+  --mat-radio-state-layer-size: 32px;
+  --mat-radio-touch-target-display: none;
+  --mat-radio-selected-icon-color: var(--mat-sys-primary);
+  --mat-radio-selected-hover-icon-color: var(--mat-sys-primary);
+  --mat-radio-selected-focus-icon-color: var(--mat-sys-primary);
+  --mat-radio-selected-pressed-icon-color: var(--mat-sys-primary);
+  --mat-radio-checked-ripple-color: var(--mat-sys-primary);
+  --mat-radio-unselected-icon-color: var(--mat-sys-on-surface-variant);
+  --mat-radio-unselected-hover-icon-color: var(--mat-sys-on-surface);
+  --mat-radio-unselected-focus-icon-color: var(--mat-sys-on-surface);
+  --mat-radio-unselected-pressed-icon-color: var(--mat-sys-on-surface);
+  --mat-radio-ripple-color: var(--mat-sys-on-surface);
+  --mat-radio-label-text-color: var(--mat-sys-on-surface);
+  --mat-radio-disabled-selected-icon-color: var(--mat-sys-on-surface);
+  --mat-radio-disabled-unselected-icon-color: var(--mat-sys-on-surface);
+  --mat-radio-disabled-label-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 38%,
+    transparent
+  );
+  --mat-radio-label-text-font: var(--mat-sys-body-small-font);
+  --mat-radio-label-text-size: var(--mat-sys-body-small-size);
+  --mat-radio-label-text-line-height: var(--mat-sys-body-small-line-height);
+  --mat-radio-label-text-tracking: var(--mat-sys-body-small-tracking);
+  --mat-radio-label-text-weight: var(--mat-sys-body-small-weight);
+  // stylelint-enable ng-components/use-material-overrides
+  min-height: 24px;
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+  color: var(--mat-sys-on-surface);
+}

@@ -24,7 +24,10 @@ import {
   CaptureProfileResponse,
   ProfilerConfig,
 } from 'org_xprof/frontend/app/common/interfaces/capture_profile';
-import {DataTable} from 'org_xprof/frontend/app/common/interfaces/data_table';
+import {
+  DataTable,
+  SimpleDataTable,
+} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {type Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
 import {HostMetadata} from 'org_xprof/frontend/app/common/interfaces/hosts';
 import {type SmartSuggestionReport} from 'org_xprof/frontend/app/common/interfaces/smart_suggestion.jsonpb_decls';
@@ -36,7 +39,7 @@ import {
 import {DataServiceV2Interface} from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
 import {setErrorMessageStateAction} from 'org_xprof/frontend/app/store/actions';
 import {Observable, of} from 'rxjs';
-import {catchError} from 'rxjs/operators';
+import {catchError, map} from 'rxjs/operators';
 import {windowOpen} from 'safevalues/dom';
 
 const CAPTURE_STANDARD_KEYS = new Set([
@@ -201,7 +204,9 @@ export class DataServiceV2 implements DataServiceV2Interface {
       params = params.set(key, value);
     });
 
-    this.disableCacheRegeneration();
+    if (updateSearchParams) {
+      this.disableCacheRegeneration();
+    }
     return params;
   }
 
@@ -567,8 +572,21 @@ export class DataServiceV2 implements DataServiceV2Interface {
   }
 
   getXPlaneDiagnostics(sessionId: string): Observable<Diagnostics> {
-    // Not implemented in open source.
-    return of({info: [], warnings: [], errors: []});
+    const diagnosticsTableIndex = 6;
+    return this.getData(sessionId, 'overview_page', '', undefined, {
+      ignoreError: true,
+      updateSearchParams: false,
+    }).pipe(
+      map((data) => {
+        if (!Array.isArray(data) || data.length <= diagnosticsTableIndex) {
+          return {info: [], warnings: [], errors: []};
+        }
+        return utils.parseDiagnosticsDataTable(
+          data[diagnosticsTableIndex] as SimpleDataTable | null,
+        );
+      }),
+      catchError(() => of({info: [], warnings: [], errors: []})),
+    );
   }
 
   getSearchParams(): URLSearchParams {

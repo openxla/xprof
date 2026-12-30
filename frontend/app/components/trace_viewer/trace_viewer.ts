@@ -42,6 +42,7 @@ import {
   LLO_DEBUG_TAG,
   PLUGIN_NAME,
 } from 'org_xprof/frontend/app/common/constants/constants';
+import {type Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
 import {HostMetadata} from 'org_xprof/frontend/app/common/interfaces/hosts';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {
@@ -309,6 +310,9 @@ function getDefaultSmoothNavigation(): boolean {
 export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly datasetReset = new Subject<void>();
+  private readonly xplaneDiagnosticsReset$ = new Subject<void>();
+  private xplaneDiagnosticsSessionId = '';
+  xplaneDiagnostics: Diagnostics = {info: [], warnings: [], errors: []};
   private isDestroyed = false;
   private isInitializing = false;
   private navigationEvent: NavigationEvent = {};
@@ -858,6 +862,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
           this.isUploadMode = true;
           // The uploaded trace does not belong to the session shown before.
           this.commentsSessionId = '';
+          this.resetXPlaneDiagnostics();
           this.updateFlowCategories();
           this.updateWasmFlowCategories();
           this.updateWasmProcessMappings();
@@ -929,6 +934,9 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       event.session_path ||
       event.run_path ||
       '';
+    const diagnosticsSessionId =
+      event.run || (event as Record<string, string>)['sessionId'] || '';
+    this.loadXPlaneDiagnostics(diagnosticsSessionId);
     const isStreaming = event.tag === 'trace_viewer@';
     const {currentHost, hostsString, isEmptyHostFilter} =
       this.resolveHostSelection(event, isStreaming);
@@ -1163,6 +1171,30 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private resetXPlaneDiagnostics(): void {
+    this.xplaneDiagnosticsSessionId = '';
+    this.xplaneDiagnostics = {info: [], warnings: [], errors: []};
+    this.xplaneDiagnosticsReset$.next();
+  }
+
+  private loadXPlaneDiagnostics(sessionId: string): void {
+    if (!sessionId || this.isUploadMode) {
+      this.resetXPlaneDiagnostics();
+      return;
+    }
+    if (sessionId === this.xplaneDiagnosticsSessionId) {
+      return;
+    }
+    this.resetXPlaneDiagnostics();
+    this.xplaneDiagnosticsSessionId = sessionId;
+    this.dataService
+      .getXPlaneDiagnostics(sessionId)
+      .pipe(takeUntil(this.xplaneDiagnosticsReset$), takeUntil(this.destroyed))
+      .subscribe((diagnostics) => {
+        this.xplaneDiagnostics = diagnostics;
+      });
+  }
+
   private resetPerDatasetState(): void {
     this.selectedEvent = null;
     this.selectedEventProperties = [];
@@ -1201,6 +1233,8 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       // Unsubscribes all pending subscriptions.
       this.advanceDatasetGeneration();
       this.datasetReset.complete();
+      this.xplaneDiagnosticsReset$.next();
+      this.xplaneDiagnosticsReset$.complete();
       this.destroyed.next();
       this.destroyed.complete();
       window.removeEventListener(

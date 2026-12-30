@@ -318,6 +318,12 @@
       "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
       "timestamp": "2026-12-22T08:15:26.156399+00:00"
     },
+    "theme.gm3_light_and_dark:02_switch_tool_Memory Profile": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "d32c7f205ef5a374",
+      "rationale": "Intentional Material 3 RackButton migration on Memory Timeline Graph sort buttons when enable_gm3=true (Sort by ID and Sort by Start Time outlined buttons with trailing directional icons; 9,521 px, 0.8265%, +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-30T19:50:00+00:00"
+    },
     "triage.pipeline_and_hardware_bounds:00_overview_page": {
       "decision": "INTENTIONAL",
       "diff_hash": "bce668e0b647971f",

@@ -11,12 +11,11 @@ import {MemoryTimelineGraph} from './memory_timeline_graph';
   declarations: [MemoryTimelineGraph],
   imports: [
     CommonModule,
-    MatCardModule,
     MatButtonModule,
+    MatCardModule,
     MatFormFieldModule,
     MatInputModule,
   ],
-  exports: [MemoryTimelineGraph]
+  exports: [MemoryTimelineGraph],
 })
-export class MemoryTimelineGraphModule {
-}
+export class MemoryTimelineGraphModule {}

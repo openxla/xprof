@@ -8,7 +8,7 @@
     <div *ngIf="allHloModules.length > 0">
       <div class="hlo-title-bar">
         <div class="mat-headline">HLO Modules</div>
-        <div>
+        <div #sortControls>
           <mat-form-field>
             <input
               matInput
@@ -22,7 +22,7 @@
           <button mat-stroked-button color="primary" (click)="sortHloModulesById()">
             Sort by ID {{ sortByIdAscending ? '▲' : '▼' }}
           </button>
-          <button mat-stroked-button color="primary" (click)="sortHloModulesByStartTime()">
+          <button #sortAnchor mat-stroked-button color="primary" (click)="sortHloModulesByStartTime()">
             Sort by Start Time {{ sortByStartTimeAscending ? '▲' : '▼' }}
           </button>
         </div>

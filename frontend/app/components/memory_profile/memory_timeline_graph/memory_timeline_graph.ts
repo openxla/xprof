@@ -1,26 +1,35 @@
 import {
+  AfterViewChecked,
   AfterViewInit,
   ChangeDetectionStrategy,
   Component,
+  ComponentRef,
   DestroyRef,
   ElementRef,
   HostListener,
   inject,
   Input,
+  inputBinding,
   OnChanges,
+  OnDestroy,
+  signal,
   SimpleChanges,
+  viewChild,
   ViewChild,
+  ViewContainerRef,
 } from '@angular/core';
 import {
   type HloModule,
   type MemoryProfileProto,
   MemoryProfileSnapshot,
 } from 'org_xprof/frontend/app/common/interfaces/data_table';
+import {GM3_ROOT_CLASS} from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import {
   bytesToGiBs,
   loadGoogleChartPackages,
   picoToMilli,
 } from 'org_xprof/frontend/app/common/utils/utils';
+import {RackButton} from 'org_xprof/frontend/app/components/rack/button/index';
 
 const MAX_CHART_WIDTH = 1500;
 
@@ -32,7 +41,9 @@ const MAX_CHART_WIDTH = 1500;
   templateUrl: './memory_timeline_graph.ng.html',
   styleUrls: ['./memory_timeline_graph.scss'],
 })
-export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
+export class MemoryTimelineGraph
+  implements AfterViewInit, AfterViewChecked, OnChanges, OnDestroy
+{
   /** The memory profile data. */
   @Input() memoryProfileProto: MemoryProfileProto | null = null;
 
@@ -41,6 +52,36 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
 
   @ViewChild('chart', {static: false}) chartRef!: ElementRef;
   private readonly destroyRef = inject(DestroyRef);
+  private readonly sortControlsEl =
+    viewChild<ElementRef<HTMLElement>>('sortControls');
+
+  /**
+   * Hosts Material 3 sort buttons. Angular adds a comment node to the DOM when
+   * this query is first read, so read it only while GM3 is active.
+   */
+  private readonly sortAnchor = viewChild('sortAnchor', {
+    read: ViewContainerRef,
+  });
+  private sortIdButtonRef?: ComponentRef<RackButton>;
+  private sortStartButtonRef?: ComponentRef<RackButton>;
+  private legacyButtons: HTMLButtonElement[] = [];
+  private renderedGm3 = false;
+  private readonly sortByIdAscSignal = signal(true);
+  private readonly sortByStartAscSignal = signal(true);
+  private readonly handleSortIdClick = () => {
+    this.sortHloModulesById();
+  };
+  private readonly handleSortStartClick = () => {
+    this.sortHloModulesByStartTime();
+  };
+
+  /** Follows the application shell's active Material 3 root class. */
+  get gm3Enabled(): boolean {
+    return (
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains(GM3_ROOT_CLASS)
+    );
+  }
 
   title = 'Memory Timeline Graph';
   height = 465;
@@ -58,6 +99,15 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
 
   ngAfterViewInit() {
     this.loadGoogleChart();
+    this.syncSortButtons();
+  }
+
+  ngAfterViewChecked() {
+    this.syncSortButtons();
+  }
+
+  ngOnDestroy() {
+    this.destroyRackButtons();
   }
 
   ngOnChanges(changes: SimpleChanges) {
@@ -348,5 +398,110 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
       this.drawChart();
     });
     this.destroyRef.onDestroy(cancelLoad);
+  }
+
+  private syncSortButtons(): void {
+    this.sortByIdAscSignal.set(this.sortByIdAscending);
+    this.sortByStartAscSignal.set(this.sortByStartTimeAscending);
+
+    const controlsEl = this.sortControlsEl()?.nativeElement;
+    if (!controlsEl) {
+      this.destroyRackButtons();
+      this.renderedGm3 = false;
+      this.legacyButtons = [];
+      return;
+    }
+
+    const enabled = this.gm3Enabled;
+    if (enabled === this.renderedGm3) {
+      return;
+    }
+    this.renderedGm3 = enabled;
+
+    if (enabled) {
+      if (this.legacyButtons.length === 0) {
+        this.legacyButtons = Array.from(
+          controlsEl.querySelectorAll<HTMLButtonElement>(
+            'button[mat-stroked-button]',
+          ),
+        );
+      }
+      const anchor = this.sortAnchor();
+      if (anchor) {
+        this.sortIdButtonRef = this.createSortButton(
+          anchor,
+          'sort-by-id-button',
+          'Sort by ID',
+          () => (this.sortByIdAscSignal() ? 'arrow_upward' : 'arrow_downward'),
+          () =>
+            'Sort by ID ' +
+            (this.sortByIdAscSignal() ? 'descending' : 'ascending'),
+          this.handleSortIdClick,
+        );
+        this.sortStartButtonRef = this.createSortButton(
+          anchor,
+          'sort-by-start-time-button',
+          'Sort by Start Time',
+          () =>
+            this.sortByStartAscSignal() ? 'arrow_upward' : 'arrow_downward',
+          () =>
+            'Sort by Start Time ' +
+            (this.sortByStartAscSignal() ? 'descending' : 'ascending'),
+          this.handleSortStartClick,
+        );
+      }
+      for (const btn of this.legacyButtons) {
+        btn.remove();
+      }
+    } else {
+      this.destroyRackButtons();
+      for (const btn of this.legacyButtons) {
+        if (!btn.isConnected) {
+          controlsEl.appendChild(btn);
+        }
+      }
+    }
+  }
+
+  private createSortButton(
+    anchor: ViewContainerRef,
+    className: string,
+    label: string,
+    trailingIcon: () => string,
+    ariaLabel: () => string,
+    onClick: () => void,
+  ): ComponentRef<RackButton> {
+    const ref = anchor.createComponent(RackButton, {
+      bindings: [
+        inputBinding('variant', () => 'outlined'),
+        inputBinding('size', () => 'compact'),
+        inputBinding('color', () => 'primary'),
+        inputBinding('label', () => label),
+        inputBinding('trailingIcon', trailingIcon),
+        inputBinding('aria-label', ariaLabel),
+      ],
+    });
+    const host = ref.location.nativeElement as HTMLElement;
+    host.classList.add(className);
+    host.addEventListener('click', onClick);
+    ref.changeDetectorRef.detectChanges();
+    return ref;
+  }
+
+  private destroyRackButtons(): void {
+    if (this.sortIdButtonRef) {
+      (
+        this.sortIdButtonRef.location.nativeElement as HTMLElement
+      ).removeEventListener('click', this.handleSortIdClick);
+      this.sortIdButtonRef.destroy();
+      this.sortIdButtonRef = undefined;
+    }
+    if (this.sortStartButtonRef) {
+      (
+        this.sortStartButtonRef.location.nativeElement as HTMLElement
+      ).removeEventListener('click', this.handleSortStartClick);
+      this.sortStartButtonRef.destroy();
+      this.sortStartButtonRef = undefined;
+    }
   }
 }

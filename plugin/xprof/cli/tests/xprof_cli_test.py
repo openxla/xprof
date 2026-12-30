@@ -57,6 +57,24 @@ def _dummy_tool_session_only(session_id: str):
   return {'session_id': session_id}
 
 
+_LLO_DATA_ABSENT_PAYLOAD = {
+    'status': 'UNAVAILABLE',
+    'reason': 'LLO_DATA_ABSENT',
+    'error': 'LLO trace data is not available in this session.',
+}
+
+
+def _payload_tool(session_id: str, status: str = '') -> str:
+  """A tool that returns a JSON payload with the given `status`."""
+  del session_id
+  if status == 'UNAVAILABLE':
+    return json.dumps(_LLO_DATA_ABSENT_PAYLOAD, indent=2)
+  payload: dict[str, Any] = {'rows': [1, 2]}
+  if status:
+    payload['status'] = status
+  return json.dumps(payload, indent=2)
+
+
 class XProfCliTest(parameterized.TestCase):
 
   def setUp(self):
@@ -174,6 +192,98 @@ class XProfCliTest(parameterized.TestCase):
     xprof_cli.main([])
     mock_fire.assert_called_once_with(mock.ANY, command=None, name='xprof')
     self.assertIsInstance(mock_fire.call_args[0][0], xprof_cli.XProfCli)
+
+  @parameterized.named_parameters(
+      ('unset', {}, '3'),
+      ('user_value_kept', {'TF_CPP_MIN_LOG_LEVEL': '0'}, '0'),
+  )
+  def test_native_log_level_default(self, environ, expected_level):
+    xprof_cli._set_native_log_level_default(environ)
+    self.assertEqual(environ['TF_CPP_MIN_LOG_LEVEL'], expected_level)
+
+  @parameterized.named_parameters(
+      ('tool', ['get_overview', 'session_1'], True),
+      ('dashed_tool', ['get-overview', 'session_1'], True),
+      ('server', ['server', '--logdir=/tmp'], False),
+      ('bare_flags', ['--logdir=/tmp'], False),
+      ('no_args', [], False),
+  )
+  def test_is_tool_command(self, command, expected):
+    self.assertEqual(
+        xprof_cli._is_tool_command(command, {'get_overview'}), expected
+    )
+
+  def test_registration_does_not_load_tool_modules(self):
+    tool = mock.MagicMock(__name__='lazy_tool')
+    type(tool).__doc__ = mock.PropertyMock(side_effect=AssertionError('loaded'))
+
+    lazy_tool = xprof_cli._LazyWrappedTool(tool)
+    cli_class = type('Cli', (), {'lazy_tool': lazy_tool})
+
+    self.assertEqual(
+        (
+            getattr(cli_class, 'lazy_tool'),
+            getattr(cli_class(), 'lazy_tool'),
+        ),
+        (lazy_tool, lazy_tool),
+    )
+
+  def test_tools_are_registered_as_lazy_descriptors(self):
+    # Read the class dict directly so that no descriptor runs and no tool
+    # module loads. A `staticmethod` wrapper here would read each tool's
+    # `__doc__` at import time.
+    for name in xprof_cli._TOOLS:
+      with self.subTest(name=name):
+        self.assertIsInstance(
+            xprof_cli.XProfCli.__dict__[name], xprof_cli._LazyWrappedTool
+        )
+
+  @parameterized.named_parameters(
+      ('tool', ['xprof', 'get_llo_analysis', 'session_1'], '3'),
+      (
+          'alias_before_tool',
+          ['xprof', '--session_dir=/tmp/trace', 'get_llo_analysis'],
+          '3',
+      ),
+  )
+  def test_main_sets_native_log_level_before_tool_runs(self, argv, expected):
+    levels_seen_by_tool = []
+
+    def recording_tool(session_id: str = ''):
+      del session_id
+      levels_seen_by_tool.append(os.environ.get('TF_CPP_MIN_LOG_LEVEL'))
+      return '{}'
+
+    clean_environ = {
+        key: value
+        for key, value in os.environ.items()
+        if key != 'TF_CPP_MIN_LOG_LEVEL'
+    }
+    with (
+        mock.patch.dict(os.environ, clean_environ, clear=True),
+        mock.patch.object(
+            xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(recording_tool)
+        ),
+        mock.patch.object(sys, 'stdout', io.StringIO()),
+    ):
+      xprof_cli.main(argv)
+
+    self.assertEqual(levels_seen_by_tool, [expected])
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=False)
+  @mock.patch.object(server, server.start_server.__name__, autospec=True)
+  def test_main_server_keeps_native_log_level(self, mock_start_server, _):
+    clean_environ = {
+        key: value
+        for key, value in os.environ.items()
+        if key != 'TF_CPP_MIN_LOG_LEVEL'
+    }
+    with mock.patch.dict(os.environ, clean_environ, clear=True):
+      xprof_cli.main(['xprof', 'server', '--logdir=/tmp/log'])
+      level = os.environ.get('TF_CPP_MIN_LOG_LEVEL')
+
+    mock_start_server.assert_called_once()
+    self.assertIsNone(level)
 
   @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=False)
   @mock.patch.object(server, server.start_server.__name__, autospec=True)
@@ -847,6 +957,54 @@ class XProfCliTest(parameterized.TestCase):
     self.assertEqual(payload['status'], 'ERROR')
     self.assertEqual(payload['reason'], 'INTERNAL_ERROR')
     mock_stderr.write.assert_called()
+
+  @parameterized.named_parameters(
+      ('unavailable', 'UNAVAILABLE'),
+      ('error', 'ERROR'),
+      ('lowercase_error', 'error'),
+  )
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_failed_payload_exits_failed_precondition(self, status):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      with self.assertRaises(SystemExit) as cm:
+        xprof_cli.main(
+            ['xprof', 'get_llo_analysis', 'session_1', f'--status={status}']
+        )
+    self.assertEqual(cm.exception.code, xprof_cli.EXIT_CODE_FAILED_PRECONDITION)
+    self.assertEqual(json.loads(stdout_buf.getvalue())['status'], status)
+
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_llo_data_absent_prints_full_payload(self):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      with self.assertRaises(SystemExit):
+        xprof_cli.main(
+            ['xprof', 'get_llo_analysis', 'session_1', '--status=UNAVAILABLE']
+        )
+    self.assertEqual(
+        json.loads(stdout_buf.getvalue()), _LLO_DATA_ABSENT_PAYLOAD
+    )
+
+  @parameterized.named_parameters(
+      ('no_status', []),
+      ('success', ['--status=success']),
+      ('saved_to_file', ['--status=SAVED_TO_FILE']),
+      ('no_data', ['--status=NO_DATA']),
+      ('non_string_status', ['--status=[1]']),
+  )
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_other_payload_does_not_exit(self, status_flags):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      xprof_cli.main(['xprof', 'get_llo_analysis', 'session_1', *status_flags])
+    self.assertEqual(json.loads(stdout_buf.getvalue())['rows'], [1, 2])
 
   def test_empty_session_id_raises_value_error(self):
     """Ensures empty session_id is rejected with ValueError."""

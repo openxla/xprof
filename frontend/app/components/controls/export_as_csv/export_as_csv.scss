@@ -2,13 +2,18 @@
 
 @use 'frontend/app/styles/common';
 
-.save-button {
+:host:has(> rack-button) {
+  display: inline-flex;
+  align-items: center;
+}
+
+div.save-button {
   padding-top: 8px;
   text-align: center;
   width: 130px;
 }
 
-.save-button:hover {
+div.save-button:hover {
   color: common.$button-focus-color;
   cursor: pointer;
 }

@@ -4,7 +4,7 @@ import {MatIconModule} from '@angular/material/icon';
 
 import {ExportAsCsv} from './export_as_csv';
 
-/** A export-to-csv button module. */
+/** An export-to-csv button module. */
 @NgModule({
   declarations: [ExportAsCsv],
   imports: [
@@ -13,5 +13,4 @@ import {ExportAsCsv} from './export_as_csv';
   ],
   exports: [ExportAsCsv],
 })
-export class ExportAsCsvModule {
-}
+export class ExportAsCsvModule {}

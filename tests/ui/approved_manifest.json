@@ -324,6 +324,30 @@
       "rationale": "Intentional Material 3 RackButton migration on Memory Timeline Graph sort buttons when enable_gm3=true (Sort by ID and Sort by Start Time outlined buttons with trailing directional icons; 9,521 px, 0.8265%, +1/-1 DOM lines); 0 flag-off or network diff.",
       "timestamp": "2026-12-30T19:50:00+00:00"
     },
+    "theme.gm3_light_and_dark:03_switch_tool_Framework Op Stats": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "83a100111576446a",
+      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button replacing stacked save_alt container, shifting page content up slightly; 87,360 px, 7.5833%, +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-30T21:08:00+00:00"
+    },
+    "theme.gm3_light_and_dark:06_switch_tool_Roofline Model": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "583ffa7b42a70a11",
+      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,424 px, 0.1236%, +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-30T21:08:00+00:00"
+    },
+    "theme.gm3_light_and_dark:07_switch_tool_HLO Op Stats": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "0fa5ee4e9ac46201",
+      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,430 px, 0.1241%, +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-30T21:08:00+00:00"
+    },
+    "theme.gm3_light_and_dark:08_set_theme_light": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "b1130cf0f6cf7c3a",
+      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,450 px, 0.1259%, +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-30T20:33:00+00:00"
+    },
     "triage.pipeline_and_hardware_bounds:00_overview_page": {
       "decision": "INTENTIONAL",
       "diff_hash": "bce668e0b647971f",

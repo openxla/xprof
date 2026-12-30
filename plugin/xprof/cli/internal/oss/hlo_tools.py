@@ -16,56 +16,99 @@ from google.protobuf import descriptor_pool
 from google.protobuf import message
 from google.protobuf import message_factory
 
-# pylint: disable=g-import-not-at-top,g-direct-tensorflow-import
-try:
-  from xprof.convert import raw_to_tool_data as convert  # pyrefly: ignore[missing-import]
-except ImportError:
-  from xprof.convert import raw_to_tool_data as convert  # pyrefly: ignore[missing-import]
-
 from xprof.cli.internal import decorators
 from xprof.cli.internal import hlo_graph_db
 
 from . import xprof_client
 
 
+_HLO_CACHE_UNAVAILABLE_MESSAGE = "HLO proto cache unavailable."
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _ResolvedHloProtos:
+  """Session HLO proto files and whether this call generated them."""
+
+  files: Sequence[pathlib.Path]
+  generated: bool
+
+
+def _optional_xspace_paths(
+    client: xprof_client.LocalXprofClient, session_id: str
+) -> Sequence[str]:
+  """Returns trace paths for `session_id`, or empty when none exist."""
+  try:
+    return tuple(client.get_xspace_paths(session_id))
+  except FileNotFoundError:
+    return ()
+
+
+def _resolve_hlo_proto_files(session_id: str) -> _ResolvedHloProtos:
+  """Finds or prepares and lists session HLO proto files in a single pass."""
+  client = xprof_client.get_client()
+  session_key = str(session_id)
+  run_dir = client.get_run_dir(session_key)
+  xspace_paths = _optional_xspace_paths(client, session_key)
+  existing = xprof_client.find_session_hlo_proto_files(run_dir, xspace_paths)
+  if existing:
+    return _ResolvedHloProtos(files=existing, generated=False)
+  if not xspace_paths:
+    xspace_paths = client.get_xspace_paths(session_key)
+  try:
+    cached = xprof_client.prepare_hlo_proto_cache(run_dir, xspace_paths)
+  except xprof_client.HloProtoCacheError as err:
+    # Some callers (such as get_time_breakdown) catch OSError without logging.
+    logging.warning("%s", err)
+    wrapped = xprof_client.HloProtoCacheError(
+        f"{_HLO_CACHE_UNAVAILABLE_MESSAGE} {err}"
+    )
+    wrapped.errno = err.errno
+    raise wrapped from err
+  if cached is None:
+    raise xprof_client.HloProtoCacheError(_HLO_CACHE_UNAVAILABLE_MESSAGE)
+  return _ResolvedHloProtos(
+      files=list(cached.hlo_proto_files), generated=cached.generated
+  )
+
+
 def generate_hlo_protos(session_id: str) -> str:
-  """Generates local <module_name>.hlo_proto.pb files from the XPlane traces.
+  """Generates cached <module_name>.hlo_proto.pb files from the XPlane traces.
+
+  Reads existing real HLO proto files in the session directory without writing
+  to it. Otherwise generates HLO proto files in the CLI cache directory.
 
   Args:
     session_id: The unique XProf session ID.
 
   Returns:
-    A string indicating if the HLO protos were generated or already existed.
+    A status string indicating whether the HLO protos were generated, already
+    existed, or were skipped because the cache was unavailable (with the cause
+    when known).
   """
-  client = xprof_client.get_client()
-  run_dir = client.get_run_dir(session_id)
-
-  if any(run_dir.glob("*.hlo_proto.pb")) or any(
-      run_dir.glob("**/*.hlo_proto.pb")
-  ):
-    return "Skipped: Already exist."
-
-  xspace_paths = client.get_xspace_paths(session_id)
-  convert.xspace_to_tool_names(xspace_paths)
-  return "Generated HLO protos."
+  try:
+    resolved = _resolve_hlo_proto_files(session_id)
+  except xprof_client.HloProtoCacheError as err:
+    return f"Skipped: {err}"
+  if resolved.generated:
+    return "Generated HLO protos."
+  return "Skipped: Already exist."
 
 
 def get_hlo_proto_files(session_id: str) -> Sequence[pathlib.Path]:
-  """Finds all HLO proto files for the session.
+  """Finds all real HLO proto files for the session.
 
   Args:
     session_id: The unique XProf session ID.
 
   Returns:
-    A sequence of pathlib.Path objects pointing to the found HLO proto files.
+    A sorted sequence of pathlib.Path objects for the found HLO proto files.
+
+  Raises:
+    FileNotFoundError: If the session directory or trace files are missing.
+    xprof_client.HloProtoCacheError: If no existing HLO proto files are present
+      and the HLO proto cache could not be prepared or used.
   """
-  generate_hlo_protos(session_id)
-  client = xprof_client.get_client()
-  run_dir = client.get_run_dir(str(session_id))
-  files = list(run_dir.glob("*.hlo_proto.pb"))
-  if not files:
-    files = list(run_dir.glob("**/*.hlo_proto.pb"))
-  return sorted(set(f for f in files if f.name != "NO_MODULE.hlo_proto.pb"))
+  return _resolve_hlo_proto_files(session_id).files
 
 
 _get_hlo_proto_files = get_hlo_proto_files
@@ -171,6 +214,7 @@ def fetch_debug_info(session_id: str) -> _DebugInfoCollection:
     FileNotFoundError: If the session has no HLO protos or the HLO descriptor
       set is missing.
     ValueError: If none of the HLO protos could be parsed.
+    xprof_client.HloProtoCacheError: If the HLO proto cache is unavailable.
   """
   files = _get_hlo_proto_files(session_id)
   if not files:
@@ -244,6 +288,7 @@ def resolve_module_name(session_id: str, module_name: str | None = None) -> str:
   Raises:
     FileNotFoundError: If no HLO proto files are found.
     ValueError: If module_name is not found or ambiguous.
+    xprof_client.HloProtoCacheError: If the HLO proto cache is unavailable.
   """
   files = _get_hlo_proto_files(session_id)
   if not files:
@@ -264,6 +309,12 @@ def list_hlo_modules(session_id: str) -> str:
 
   Returns:
     A JSON-formatted string containing the list of module names.
+
+  Raises:
+    FileNotFoundError: If the session directory or trace files are missing.
+    ValueError: If the session cannot be resolved.
+    xprof_client.HloProtoCacheError: If the HLO proto cache is unavailable.
+    RuntimeError: If listing HLO modules fails.
   """
   try:
     files = _get_hlo_proto_files(session_id)
@@ -276,7 +327,7 @@ def list_hlo_modules(session_id: str) -> str:
         },
         indent=2,
     )
-  except (ValueError, FileNotFoundError):
+  except (ValueError, FileNotFoundError, xprof_client.HloProtoCacheError):
     raise
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.exception(
@@ -315,6 +366,7 @@ def get_hlo_module_content(
   Raises:
     FileNotFoundError: If no HLO proto files are found.
     ValueError: If module_name is not found or fmt is unsupported.
+    xprof_client.HloProtoCacheError: If the HLO proto cache is unavailable.
     RuntimeError: If fetching HLO content fails.
   """
   try:
@@ -355,7 +407,7 @@ def get_hlo_module_content(
         },
         indent=2,
     )
-  except (ValueError, FileNotFoundError):
+  except (ValueError, FileNotFoundError, xprof_client.HloProtoCacheError):
     raise
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.exception(
@@ -399,6 +451,7 @@ def get_hlo_text(
   Raises:
     FileNotFoundError: If no HLO proto is found.
     ValueError: If the requested module is not found.
+    xprof_client.HloProtoCacheError: If the HLO proto cache is unavailable.
     RuntimeError: If fetching HLO module content or neighborhood fails.
   """
   try:
@@ -484,7 +537,7 @@ def get_hlo_text(
         },
         indent=2,
     )
-  except (ValueError, FileNotFoundError):
+  except (ValueError, FileNotFoundError, xprof_client.HloProtoCacheError):
     raise
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.exception(
@@ -621,6 +674,10 @@ def get_hlo_neighborhood(
 
   Returns:
     A textual description of the neighborhood with high-fidelity formatting.
+
+  Raises:
+    ValueError: If arguments are missing, conflicting, or invalid.
+    xprof_client.HloProtoCacheError: If the HLO proto cache is unavailable.
   """
   if instruction_name is not None and op_name is not None:
     if instruction_name != op_name:
@@ -669,6 +726,8 @@ def get_hlo_neighborhood(
         max_nodes=max_nodes,
     )
 
+  except xprof_client.HloProtoCacheError:
+    raise
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.exception(
         "Error analyzing neighborhood for session_id: %s, instruction_name: %s,"
@@ -716,6 +775,12 @@ def query_hlo_graph(
 
   Returns:
     A JSON-formatted string containing the structured query results.
+
+  Raises:
+    FileNotFoundError: If no HLO proto files are found.
+    ValueError: If the module name or query is invalid.
+    xprof_client.HloProtoCacheError: If the HLO proto cache is unavailable.
+    RuntimeError: If querying the HLO graph fails.
   """
   try:
     target_module = resolve_module_name(session_id, module_name)
@@ -733,7 +798,7 @@ def query_hlo_graph(
         sort_by=sort_by,
     )
     return json.dumps(result, indent=2)
-  except (ValueError, FileNotFoundError):
+  except (ValueError, FileNotFoundError, xprof_client.HloProtoCacheError):
     raise
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.exception("Error querying HLO graph in session %s", session_id)

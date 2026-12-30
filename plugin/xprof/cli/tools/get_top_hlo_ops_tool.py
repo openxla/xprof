@@ -4,11 +4,12 @@ This tool flattens the HLO operation profile tree and returns the top operations
 sorted by Self Time, FLOPs, and Bytes Accessed.
 """
 
+from collections.abc import Mapping, Sequence
 import heapq
 import json
 import logging
 import re
-from typing import Any, Dict, Generator
+from typing import Any, Dict, Generator, Literal
 
 from google.protobuf import json_format
 from google.protobuf import message
@@ -35,6 +36,14 @@ _NO_OP_PROFILE_FOUND_MESSAGE = (
 
 # Canonical NOT_FOUND status code.
 _NOT_FOUND_CODE = 5
+
+# Keys of the three ranked lists in a top-ops payload.
+_RANKED_LIST_KEYS = ("top_by_time", "top_by_flops", "top_by_bytes_accessed")
+
+# In the summary view, a `stack_frame` keeps this many frames (lines) and at
+# most this many characters.
+_SUMMARY_STACK_FRAMES = 3
+_SUMMARY_MAX_TEXT_CHARS = 512
 
 
 def _is_not_found_error(error: BaseException) -> bool:
@@ -267,7 +276,7 @@ def _matches_op_name(
 
 
 @decorators.cached(expire=86400)
-def get_top_hlo_ops(
+def _get_full_top_hlo_ops(
     session_id: str,
     *,
     limit: int = 10,
@@ -276,6 +285,9 @@ def get_top_hlo_ops(
     bypass_cache: bool = False,
 ) -> str:
   """Fetches top HLO operations sorted by Time, FLOPs, and Bytes Accessed.
+
+  This is the uncut result of `get_top_hlo_ops` (`detail="full"`,
+  `max_rows=0`).
 
   Args:
       session_id: The unique XProf session ID.
@@ -648,3 +660,170 @@ def get_top_hlo_ops(
     )
 
   return json.dumps(result_payload, indent=2)
+
+
+def _shorten_stack_frame(stack_frame: str) -> str:
+  """Keeps the first frames of a newline-separated stack, with a marker.
+
+  Args:
+    stack_frame: The `stack_frame` value of one op row.
+
+  Returns:
+    `stack_frame` unchanged if it has at most `_SUMMARY_STACK_FRAMES` frames
+    and `_SUMMARY_MAX_TEXT_CHARS` characters. Otherwise the first complete
+    frames that fit in both limits, and a last line that gives the number of
+    frames left out. If the first frame alone is too long, it is cut.
+  """
+  frames = stack_frame.splitlines()
+  if (
+      len(frames) <= _SUMMARY_STACK_FRAMES
+      and len(stack_frame) <= _SUMMARY_MAX_TEXT_CHARS
+  ):
+    return stack_frame
+  kept: list[str] = []
+  kept_chars = 0
+  for frame in frames[:_SUMMARY_STACK_FRAMES]:
+    added_chars = len(frame) + (1 if kept else 0)
+    if kept_chars + added_chars > _SUMMARY_MAX_TEXT_CHARS:
+      break
+    kept.append(frame)
+    kept_chars += added_chars
+  first_frame_cut = not kept
+  if first_frame_cut:
+    kept = [frames[0][:_SUMMARY_MAX_TEXT_CHARS]]
+  omitted = len(frames) - len(kept)
+  parts = []
+  if first_frame_cut:
+    parts.append("first frame cut")
+  if omitted:
+    parts.append(f"{omitted} more frames")
+  parts.append(f"{len(stack_frame)} characters in total")
+  return (
+      "\n".join(kept)
+      + f"\n... ({', '.join(parts)}; pass --detail=full for the complete stack)"
+  )
+
+
+def _summarize_row(row: Mapping[str, Any]) -> dict[str, Any]:
+  """Returns a copy of one op row with a shortened `stack_frame`."""
+  summary = dict(row)
+  stack_frame = summary.get("stack_frame")
+  if isinstance(stack_frame, str):
+    summary["stack_frame"] = _shorten_stack_frame(stack_frame)
+  return summary
+
+
+def _cap_total_rows(
+    ranked_lists: Sequence[Sequence[Any]], max_rows: int
+) -> list[list[Any]]:
+  """Keeps at most `max_rows` rows over all lists, taking rows in turn.
+
+  Row 1 of each list comes first, then row 2 of each list, and so on, so
+  every non-empty list keeps its best rows.
+
+  Args:
+    ranked_lists: The ranked lists, each sorted best first.
+    max_rows: The maximum total number of rows to keep.
+
+  Returns:
+    The cut lists, in the same order as `ranked_lists`.
+  """
+  capped: list[list[Any]] = [[] for _ in ranked_lists]
+  remaining = max_rows
+  for rank in range(max((len(rows) for rows in ranked_lists), default=0)):
+    for rows, kept in zip(ranked_lists, capped, strict=True):
+      if remaining == 0:
+        return capped
+      if rank < len(rows):
+        kept.append(rows[rank])
+        remaining -= 1
+  return capped
+
+
+def get_top_hlo_ops(
+    session_id: str,
+    *,
+    limit: int = 10,
+    category_filter: str | None = None,
+    op_name: str | int | None = None,
+    bypass_cache: bool = False,
+    max_rows: int = 0,
+    detail: Literal["summary", "full"] = "summary",
+) -> str:
+  """Fetches top HLO operations sorted by Time, FLOPs, and Bytes Accessed.
+
+  Args:
+      session_id: The unique XProf session ID.
+      limit: Number of top operations to return per list (default is 10).
+      category_filter: Optional HLO op category name to filter by (e.g.,
+        'convolution' or 'fusion').
+      op_name: Optional HLO instruction name to filter by, applied before top-N
+        truncation. A leading '%' is optional. Matches the exact name, a
+        '/'-separated path suffix, or a base name that covers all numbered
+        variants ('fusion' matches 'fusion.12').
+      bypass_cache: Whether to bypass cache and recompute metrics.
+      max_rows: Maximum total number of rows over the three lists, applied after
+        `limit`. Rows are taken in turn from each list, best first. 0 (the
+        default) sets no total cap.
+      detail: "summary" (the default) keeps the first 3 frames of each
+        `stack_frame`, at most 512 characters, and adds a line that gives the
+        size of the complete stack. "full" returns every field unchanged.
+
+  Returns:
+      A JSON-formatted string containing three lists of top operations with
+      mandatory source provenance metadata whenever available. `truncated` is
+      True if `limit` or `max_rows` dropped rows from any list;
+      `total_records`, `returned_records` (length of `top_by_time`) and
+      `total_self_time_ms_all_records` describe all matched ops before
+      `limit`. Read totals from these fields, not by summing a list. If the
+      session has no op_profile data, ops are ranked from hlo_stats instead
+      and the result has `"source": "hlo_stats"` and a `note`. If op_profile
+      reports `"op_profile not found"` and hlo_stats also fails or has no
+      records, `status` is `NO_DATA`, `error` holds both errors, and the lists
+      are empty. Results with the three lists also have `detail`.
+
+  Raises:
+      FileNotFoundError: If the local trace path does not exist, or if
+        op_profile returns an empty payload and hlo_stats also fails.
+      RuntimeError: If fetching or parsing op_profile data fails.
+      ValueError: If `max_rows` is negative or `detail` is unknown.
+      Exception: If op_profile raises an RPC NOT_FOUND error that does not
+        indicate a missing op_profile and the hlo_stats fallback also fails.
+  """
+  if detail not in ("summary", "full"):
+    raise ValueError(f"detail must be 'summary' or 'full', got {detail!r}.")
+  if (
+      isinstance(max_rows, bool)
+      or not isinstance(max_rows, int)
+      or max_rows < 0
+  ):
+    raise ValueError(
+        f"max_rows must be a non-negative integer, got {max_rows!r}."
+    )
+  result = _get_full_top_hlo_ops(
+      session_id,
+      limit=limit,
+      category_filter=category_filter,
+      op_name=op_name,
+      bypass_cache=bypass_cache,
+  )
+  try:
+    payload = json.loads(result)
+  except json.JSONDecodeError:
+    return result
+  if not isinstance(payload, dict) or "top_by_time" not in payload:
+    return result
+
+  ranked_lists = [payload.get(key) or [] for key in _RANKED_LIST_KEYS]
+  if max_rows:
+    capped_lists = _cap_total_rows(ranked_lists, max_rows)
+    if sum(map(len, capped_lists)) < sum(map(len, ranked_lists)):
+      payload["truncated"] = True
+    ranked_lists = capped_lists
+  if detail == "summary":
+    ranked_lists = [[_summarize_row(r) for r in rows] for rows in ranked_lists]
+  for key, rows in zip(_RANKED_LIST_KEYS, ranked_lists, strict=True):
+    payload[key] = rows
+  payload["returned_records"] = len(payload["top_by_time"])
+  payload["detail"] = detail
+  return json.dumps(payload, indent=2)

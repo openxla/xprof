@@ -277,6 +277,111 @@ class GetTopHloOpsToolTest(parameterized.TestCase):
     self.assertEqual(op["source_line"], 42)
     self.assertEqual(op["stack_frame"], "main()\n")
 
+  def _fetch_profile_with_long_stack(self) -> str:
+    """Sets the fake profile with a 10-frame stack on Op1; returns the stack."""
+    profile = self._create_fake_profile()
+    stack = "\n".join(f"/src/layer_{i}.py:{i}:0" for i in range(10))
+    profile.by_category.children[0].xla.source_info.stack_frame = stack
+    self.mock_client.fetch.return_value = (None, profile.SerializeToString())
+    return stack
+
+  def test_summary_shortens_long_stack_frame(self):
+    stack = self._fetch_profile_with_long_stack()
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops("test_session", limit=1)
+    )
+
+    self.assertEqual(result["detail"], "summary")
+    self.assertEqual(
+        result["top_by_time"][0]["stack_frame"].splitlines(),
+        stack.splitlines()[:3]
+        + [
+            f"... (7 more frames, {len(stack)} characters in total; pass"
+            " --detail=full for the complete stack)"
+        ],
+    )
+
+  @parameterized.named_parameters(
+      (
+          "long_frames_drop_whole_frames",
+          ["a" * 300, "b" * 300, "c" * 10, "d" * 10],
+          ["a" * 300],
+          "3 more frames, 623 characters in total",
+      ),
+      (
+          "few_long_frames_count_dropped_frames",
+          ["a" * 300, "b" * 300],
+          ["a" * 300],
+          "1 more frames, 601 characters in total",
+      ),
+      (
+          "first_frame_too_long_is_cut",
+          ["a" * 600, "b"],
+          ["a" * 512],
+          "first frame cut, 1 more frames, 602 characters in total",
+      ),
+  )
+  def test_shorten_stack_frame_counts_left_out_frames(
+      self, frames, expected_kept, expected_marker
+  ):
+    result = get_top_hlo_ops_tool._shorten_stack_frame("\n".join(frames))
+
+    self.assertEqual(
+        result.splitlines(),
+        expected_kept
+        + [
+            f"... ({expected_marker}; pass --detail=full for the complete"
+            " stack)"
+        ],
+    )
+
+  def test_full_detail_keeps_long_stack_frame(self):
+    stack = self._fetch_profile_with_long_stack()
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops(
+            "test_session", limit=1, detail="full"
+        )
+    )
+
+    self.assertEqual(result["top_by_time"][0]["stack_frame"], stack)
+
+  def test_max_rows_caps_rows_over_all_lists(self):
+    self.mock_client.fetch.return_value = (
+        None,
+        self._create_fake_profile().SerializeToString(),
+    )
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops(
+            "test_session", limit=3, max_rows=4
+        )
+    )
+
+    self.assertEqual(
+        {
+            key: [op["name"] for op in result[key]]
+            for key in ("top_by_time", "top_by_flops", "top_by_bytes_accessed")
+        },
+        {
+            "top_by_time": ["root/Op1", "root/Op2"],
+            "top_by_flops": ["root/Op2"],
+            "top_by_bytes_accessed": ["root/Op3"],
+        },
+    )
+    self.assertEqual(
+        (result["truncated"], result["returned_records"]), (True, 2)
+    )
+
+  @parameterized.named_parameters(
+      ("negative_max_rows", {"max_rows": -1}, "max_rows must be"),
+      ("unknown_detail", {"detail": "compact"}, "detail must be"),
+  )
+  def test_invalid_arguments_raise(self, kwargs, message):
+    with self.assertRaisesRegex(ValueError, message):
+      get_top_hlo_ops_tool.get_top_hlo_ops("test_session", **kwargs)
+
   def test_get_top_hlo_ops_category_filter(self):
     real_profile = self._create_fake_profile()
     fake_bytes = real_profile.SerializeToString()

@@ -45,6 +45,35 @@ const NODE_COLORS = [
   '#253494', '#081d58'
 ];
 
+// WCAG 2.x luminance midpoint maximizing contrast against black vs white ink:
+// sqrt(1.05 * 0.05) - 0.05 ~= 0.179.
+const LIGHT_LUMINANCE_THRESHOLD = 0.179;
+
+/** Returns whether a 6-digit hex color has high relative luminance. */
+function isLightHexColor(hex: string): boolean {
+  const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!match) {
+    return false;
+  }
+  const raw = match[1];
+  const channel = (offset: number): number => {
+    const srgb = Number(`0x${raw.slice(offset, offset + 2)}`) / 255;
+    return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance =
+    0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+  return luminance > LIGHT_LUMINANCE_THRESHOLD;
+}
+
+function applyNodeBackground(el: HTMLElement, color: string): void {
+  const match = /^#?([0-9a-f]{6})$/i.exec(color.trim());
+  const cssColor = match ? `#${match[1]}` : color;
+  el.style.backgroundColor = cssColor;
+  const isLight = match ? isLightHexColor(match[1]) : false;
+  el.classList.toggle('node-light-bg', isLight);
+  el.classList.toggle('node-dark-bg', !isLight);
+}
+
 /** A topology graph view component. */
 @Component({
   changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
@@ -481,7 +510,7 @@ export class TopologyGraph implements OnChanges, OnDestroy {
         value = podStatsRecord.totalDurationUs ?
             value / podStatsRecord.totalDurationUs :
             0;
-        nodeEl.style.backgroundColor = this.getNodeColor(value);
+        applyNodeBackground(nodeEl, this.getNodeColor(value));
       }
     });
   }
@@ -612,7 +641,7 @@ export class TopologyGraph implements OnChanges, OnDestroy {
         const groupEl = this.elRef.nativeElement.querySelectorAll(
             '[rid="' + group[j] + '"]');
         groupEl.forEach((el: HTMLElement) => {
-          el.style.backgroundColor = KELLY_COLORS[i % 20];
+          applyNodeBackground(el, KELLY_COLORS[i % 20]);
         });
       }
     }

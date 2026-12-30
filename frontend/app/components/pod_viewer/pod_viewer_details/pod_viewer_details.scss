@@ -38,3 +38,18 @@ mat-card {
 code {
   font-weight: normal;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  mat-card {
+    background-color: var(--mat-sys-surface-container-low);
+    border-top-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .info-content {
+    color: var(--mat-sys-on-surface);
+  }
+}

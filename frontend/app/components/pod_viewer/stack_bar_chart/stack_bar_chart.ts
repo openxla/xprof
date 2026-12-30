@@ -13,10 +13,19 @@ import {
 } from '@angular/core';
 import {KELLY_COLORS} from 'org_xprof/frontend/app/common/constants/constants';
 import {PrimitiveTypeNumberString} from 'org_xprof/frontend/app/common/interfaces/data_table';
+import {
+  applyChartThemeOptions,
+  isDarkThemeActive,
+  observeDarkThemeChanges,
+} from 'org_xprof/frontend/app/common/utils/chart_theme';
 import {loadGoogleChartPackages} from 'org_xprof/frontend/app/common/utils/utils';
 
 const BAR_WIDTH = 50;
 const DEFAULT_CHART_WIDTH = 500;
+const DARK_STACK_BAR_BLACK_SERIES_COLOR = 'E2E2E9';
+const DARK_KELLY_COLORS = KELLY_COLORS.map((color) =>
+  color === '222222' ? DARK_STACK_BAR_BLACK_SERIES_COLOR : color,
+);
 
 /** A stack bar chart view component. */
 @Component({
@@ -34,6 +43,7 @@ export class StackBarChart implements OnChanges, OnInit {
   @Output() selected = new EventEmitter<number>();
 
   @ViewChild('chart', {static: false}) chartRef!: ElementRef;
+  private readonly elementRef = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly destroyRef = inject(DestroyRef);
 
   chart: google.visualization.BarChart | null = null;
@@ -41,6 +51,11 @@ export class StackBarChart implements OnChanges, OnInit {
 
   ngOnInit() {
     this.loadGoogleChart();
+    this.destroyRef.onDestroy(
+      observeDarkThemeChanges(() => {
+        this.drawChart();
+      }, this.elementRef.nativeElement),
+    );
   }
 
   ngOnChanges() {
@@ -58,6 +73,9 @@ export class StackBarChart implements OnChanges, OnInit {
     );
     const dataTable = window.google.visualization.arrayToDataTable(this.data);
 
+    const isDark = isDarkThemeActive(
+      this.chartRef?.nativeElement ?? this.elementRef.nativeElement,
+    );
     const options = {
       backgroundColor: 'transparent',
       chartArea: {
@@ -78,10 +96,14 @@ export class StackBarChart implements OnChanges, OnInit {
       orientation: 'horizontal',
       tooltip: {trigger: 'none'},
       width: this.chartWidth,
-      colors: KELLY_COLORS,
+      colors: isDark ? DARK_KELLY_COLORS : KELLY_COLORS,
     };
 
-    this.chart.draw(dataTable, options as google.visualization.BarChartOptions);
+    const themedOptions = applyChartThemeOptions(
+      options as google.visualization.BarChartOptions,
+      this.chartRef?.nativeElement,
+    );
+    this.chart.draw(dataTable, themedOptions);
   }
 
   loadGoogleChart() {

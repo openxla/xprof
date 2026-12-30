@@ -1,5 +1,6 @@
 /** CSS for a topology graph view component. */
 
+@use '@angular/material' as mat;
 @use 'frontend/app/styles/common';
 
 :host {
@@ -66,6 +67,17 @@
   margin: 8px 0px 0px 2px;
   font-size: 13px;
   color: white;
+}
+
+// Fixed black/white ink matches LIGHT_LUMINANCE_THRESHOLD (0.179) for
+// theme-invariant metric and replica-group hex palettes, ensuring >= 4.5:1
+// contrast across every palette entry in both Light and Dark themes.
+.node.node-light-bg pre {
+  color: #000;
+}
+
+.node.node-dark-bg pre {
+  color: #fff;
 }
 
 .color-table {
@@ -135,4 +147,59 @@
 
 .control {
   color: common.$content-secondary-color;
+}
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .host {
+    background-color: var(--mat-sys-surface-container-high);
+    border-color: var(--mat-sys-outline);
+  }
+
+  .node {
+    background-color: var(--mat-sys-surface-container-highest);
+    border-color: var(--mat-sys-outline);
+  }
+
+  .node:not(.node-light-bg):not(.node-dark-bg) pre {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .color-cell {
+    border-color: var(--mat-sys-outline);
+  }
+
+  .arrow {
+    fill: var(--mat-sys-error);
+  }
+
+  .node-tooltip {
+    background-color: var(--mat-sys-surface-container-highest);
+    border: 1px solid var(--mat-sys-outline-variant);
+    box-shadow: var(--elevation-2);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .control {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  // Theme the outlined Channel id input when dark mode is active without
+  // .xprof-gm3 so text, label, caret, and outline stay readable on dark hosts.
+  .channel-input {
+    @include mat.form-field-overrides(
+      (
+        outlined-input-text-color: var(--mat-sys-on-surface),
+        outlined-label-text-color: var(--mat-sys-on-surface-variant),
+        outlined-hover-label-text-color: var(--mat-sys-on-surface),
+        outlined-focus-label-text-color: var(--mat-sys-primary),
+        outlined-outline-color: var(--mat-sys-outline),
+        outlined-hover-outline-color: var(--mat-sys-on-surface),
+        outlined-focus-outline-color: var(--mat-sys-primary),
+        outlined-caret-color: var(--mat-sys-primary),
+      )
+    );
+  }
 }

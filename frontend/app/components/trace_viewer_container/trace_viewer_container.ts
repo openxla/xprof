@@ -136,6 +136,7 @@ import {
   SearchEventsEventDetail,
   SELECTED_EVENT_DEPENDENCIES_EVENT_NAME,
   type SelectedEventDependenciesDetail,
+  type TemporaryHighlightTarget,
   TraceViewerV2LoadingStatus,
   type TraceViewerV2Module,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/main';
@@ -173,6 +174,12 @@ export type {
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
 };
+
+/**
+ * A feature that highlights targets on the timeline while one of its items is
+ * hovered, see `TraceViewerContainer.setTemporaryHighlight`.
+ */
+export type TemporaryHighlightSource = 'mini_graph' | 'annotation';
 
 const DEPRECATED_STORAGE_KEYS = [
   'trace_viewer_timing_prompted',
@@ -1287,6 +1294,47 @@ export class TraceViewerContainer
 
   hasHloTextProperty(): boolean {
     return this.rightSideProperties.some((p) => p.property === 'HLO Text');
+  }
+
+  /** The feature whose highlight the timeline shows, if it shows one. */
+  private temporaryHighlightSource?: TemporaryHighlightSource;
+
+  /**
+   * Highlights `targets` on the timeline for `source`, in place of what any
+   * feature highlighted before, until `source` clears them. This only draws:
+   * it does not select or navigate, and a target that is out of view stays out
+   * of view. To be called when an item is entered or focused, not on every
+   * mouse move.
+   */
+  setTemporaryHighlight(
+    source: TemporaryHighlightSource,
+    targets: readonly TemporaryHighlightTarget[],
+  ): void {
+    if (targets.length === 0) {
+      this.clearTemporaryHighlight(source);
+      return;
+    }
+    this.temporaryHighlightSource = source;
+    this.traceViewerModule?.SetTemporaryHighlight?.(targets);
+  }
+
+  /**
+   * Removes the highlight that `source` set. Does nothing if another feature
+   * has replaced it since, so that leaving an item of one feature late does
+   * not remove the highlight of another. A removed element gets no
+   * `mouseleave`, so a feature also has to call this when its hovered item
+   * goes away.
+   */
+  clearTemporaryHighlight(source: TemporaryHighlightSource): void {
+    if (this.temporaryHighlightSource === source) {
+      this.resetTemporaryHighlight();
+    }
+  }
+
+  /** Removes the highlight of whichever feature set it. */
+  private resetTemporaryHighlight(): void {
+    this.temporaryHighlightSource = undefined;
+    this.traceViewerModule?.ClearTemporaryHighlight?.();
   }
 
   onMiniGraphNodeClick(node: HloMiniGraphNode): void {
@@ -2480,6 +2528,7 @@ export class TraceViewerContainer
     if (!this.useTraceViewerV2) {
       window.removeEventListener('mouseup', this.mouseUpEventListener);
     }
+    this.resetTemporaryHighlight();
     // Unsubscribes all pending subscriptions.
     this.destroyed.next();
     this.destroyed.complete();
@@ -2496,6 +2545,8 @@ export class TraceViewerContainer
     }
     if (changes['traceViewerModule']) {
       this.awaitingLoadAfterDatasetReset = false;
+      // A new WASM module starts without a highlight.
+      this.temporaryHighlightSource = undefined;
       // A new WASM module starts with an empty view history.
       this.canGoToPreviousView = false;
       this.canGoToNextView = false;
@@ -2543,6 +2594,7 @@ export class TraceViewerContainer
       this.pauseFeatureOnboarding();
       this.hasReachedIdle = false;
       this.cancelCanvasLabelEdit();
+      this.resetTemporaryHighlight();
       this.resumeTourAfterSettings = false;
       this.pendingReplayResumeSteps = null;
     } else if (
@@ -3030,6 +3082,7 @@ export class TraceViewerContainer
   private readonly datasetResetEventListener = () => {
     this.cancelCanvasLabelEdit();
     this.resetTraceUndoState();
+    this.resetTemporaryHighlight();
     this.restoredAnnotationsSessionId = '';
     this.datasetReadyForAnnotationRestore = false;
     this.awaitingLoadAfterDatasetReset = true;

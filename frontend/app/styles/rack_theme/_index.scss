@@ -44,7 +44,7 @@
   @include icons.icon-tokens;
 }
 
-/// Emits all baseline Material 3 design tokens (including full 48-token color palette) for Component Rack hosts.
+/// Emits all baseline Material 3 design tokens (including full 76-token color palette) for Component Rack hosts.
 @mixin all-theme-tokens {
   @include colors_light.light-theme-colors;
   @include rack-design-tokens;

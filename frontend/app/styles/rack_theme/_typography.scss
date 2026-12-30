@@ -23,7 +23,8 @@
   // stylelint-disable ng-components/use-material-overrides -- Application-level Material 3 design tokens
   // 1. Core Font Stacks
   --mat-sys-brand-font: 'Google Sans Flex', 'Google Sans', Roboto, sans-serif;
-  --mat-sys-plain-font: 'Google Sans Text', Roboto, sans-serif;
+  --mat-sys-plain-font:
+    'Google Sans Text', 'Google Sans Flex', 'Google Sans', Roboto, sans-serif;
   --mat-sys-code-font: 'Roboto Mono', ui-monospace, monospace;
 
   // 2. Type Scale Tokens (Headline, Title, Label, Body, Code)

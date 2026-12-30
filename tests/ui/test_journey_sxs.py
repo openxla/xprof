@@ -240,7 +240,11 @@ def _walk_journey(
     with tracker.ignoring("net::ERR_FAILED", url_pattern="fonts.g"):
       session_path = os.path.join(logdir, scenario.fixture)
       url = build_tool_url(
-          server_url, session_path, scenario.fixture, scenario.initial_tool
+          server_url,
+          session_path,
+          scenario.fixture,
+          scenario.initial_tool,
+          **dict(scenario.query_params),
       )
       page.goto(url, wait_until="domcontentloaded")
       expect(page).to_have_url(
@@ -252,7 +256,13 @@ def _walk_journey(
       print(f"  [{scenario.id}] Captured {init_name}", flush=True)
 
       for idx, step in enumerate(scenario.steps, start=1):
-        dispatch_action(page, server_url, logdir, step)
+        dispatch_action(
+            page,
+            server_url,
+            logdir,
+            step,
+            query_params=scenario.query_params,
+        )
         if step.expected_url_substring:
           expect(page).to_have_url(
               re.compile(re.escape(step.expected_url_substring)),

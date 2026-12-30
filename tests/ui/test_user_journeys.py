@@ -28,6 +28,7 @@ import pytest
 
 from tests.ui.conftest import BrowserErrors
 from tests.ui.invariants import KNOWN_UNWRAPPED_ROW_SELECTORS
+from tests.ui.invariants import set_root_dark_theme
 from tests.ui.journey_capture import settled_tool_url_pattern
 from tests.ui.sxs_diff_engine import make_run_resolver
 from tests.ui.sxs_diff_engine import resolve_scenario_runs
@@ -64,11 +65,12 @@ class ActionType(str, enum.Enum):
   SELECT_CATEGORY_FILTER = "select_category_filter"
   FILTER_TABLE_ROWS = "filter_table_rows"
   SORT_TABLE_COLUMN = "sort_table_column"
+  SET_THEME = "set_theme"
   GO_BACK = "go_back"
   GO_FORWARD = "go_forward"
 
 
-DEFAULT_CATALOG_DIR = pathlib.Path(__file__).resolve().parent / "journeys"
+DEFAULT_CATALOG_DIR = pathlib.Path(__file__).parent / "journeys"
 DEFAULT_CATALOG_FILE = "diagnostic_journeys.json"
 
 
@@ -90,6 +92,12 @@ class JourneyScenario:
   fixture: str
   initial_tool: str
   steps: tuple[JourneyStep, ...]
+  query_params: tuple[tuple[str, str], ...] = ()
+
+
+_RESERVED_QUERY_PARAM_KEYS = frozenset(
+    {"server_url", "session_path", "run", "tag", "verify_url"}
+)
 
 
 def load_journey_scenarios(
@@ -134,12 +142,26 @@ def load_journey_scenarios(
         )
         for step in item.get("steps", [])
     )
+    raw_params = item.get("query_params", {})
+    if not isinstance(raw_params, dict) or not all(
+        isinstance(k, str) and isinstance(v, str)
+        for k, v in raw_params.items()
+    ):
+      raise ValueError(
+          f"Journey {item['id']!r} query_params must map strings to strings."
+      )
+    reserved = sorted(_RESERVED_QUERY_PARAM_KEYS.intersection(raw_params))
+    if reserved:
+      raise ValueError(
+          f"Journey {item['id']!r} query_params uses reserved keys: {reserved}."
+      )
     scenarios.append(
         JourneyScenario(
             id=item["id"],
             fixture=item["fixture"],
             initial_tool=item["initial_tool"],
             steps=steps,
+            query_params=tuple(sorted(raw_params.items())),
         )
     )
 
@@ -180,7 +202,11 @@ def _wait_for_tool_data(page: Page, tool: str) -> None:
 
 
 def dispatch_action(
-    page: Page, server_url: str, logdir: str, step: JourneyStep
+    page: Page,
+    server_url: str,
+    logdir: str,
+    step: JourneyStep,
+    query_params: tuple[tuple[str, str], ...] = (),
 ) -> None:
   """Dispatches the UI navigation action corresponding to the journey step."""
   match step.action:
@@ -208,6 +234,16 @@ def dispatch_action(
       filter_table_rows(page, step.target)
     case ActionType.SORT_TABLE_COLUMN:
       sort_table_column(page, step.target)
+    case ActionType.SET_THEME:
+      if step.target not in ("light", "dark"):
+        raise ValueError(
+            f"set_theme target must be 'light' or 'dark', got {step.target!r}"
+        )
+      set_root_dark_theme(page, step.target == "dark")
+      page.evaluate(
+          "() => new Promise(resolve => requestAnimationFrame("
+          "() => requestAnimationFrame(resolve)))"
+      )
     case ActionType.GO_BACK | ActionType.GO_FORWARD:
       step_history(page, step.target, step.action == ActionType.GO_FORWARD)
       _wait_for_tool_data(page, step.target)
@@ -216,7 +252,9 @@ def dispatch_action(
       run_name = _resolve_run_name(logdir, parts[0])
       tag = parts[1] if len(parts) > 1 else "overview_page"
       dest_path = os.path.join(logdir, run_name)
-      dest_url = build_tool_url(server_url, dest_path, run_name, tag)
+      dest_url = build_tool_url(
+          server_url, dest_path, run_name, tag, **dict(query_params)
+      )
       page.goto(dest_url, wait_until="domcontentloaded")
       _wait_for_tool_data(page, tag)
     case _:
@@ -239,7 +277,9 @@ def test_user_journey_state_machine(
       make_run_resolver(synthesized_logdir),
       logdir=synthesized_logdir,
   )
-  open_tool(scenario.fixture, scenario.initial_tool)
+  open_tool(
+      scenario.fixture, scenario.initial_tool, **dict(scenario.query_params)
+  )
   _wait_for_tool_data(page, scenario.initial_tool)
   expect(page.locator("body")).to_be_visible()
   assert_healthy(page, context=f"initial load of {scenario.id}")
@@ -249,7 +289,13 @@ def test_user_journey_state_machine(
     step_context = (
         f"step {idx}/{len(scenario.steps)} ({step.action} -> {step.target})"
     )
-    dispatch_action(page, server_url, synthesized_logdir, step)
+    dispatch_action(
+        page,
+        server_url,
+        synthesized_logdir,
+        step,
+        query_params=scenario.query_params,
+    )
     if step.expected_url_substring:
       expect(page).to_have_url(
           re.compile(re.escape(step.expected_url_substring)),

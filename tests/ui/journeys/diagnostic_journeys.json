@@ -340,6 +340,56 @@
         "expected_selector": "overview-page, overview-viewer"
       }
     ]
+  },
+  {
+    "id": "theme.gm3_light_and_dark",
+    "fixture": "tpu-training",
+    "initial_tool": "overview_page",
+    "query_params": {
+      "enable_gm3": "true"
+    },
+    "steps": [
+      {
+        "action": "set_theme",
+        "target": "dark",
+        "expected_selector": "overview-page, overview-viewer"
+      },
+      {
+        "action": "switch_tool",
+        "target": "Memory Profile",
+        "expected_selector": "memory-viewer, memory-profile"
+      },
+      {
+        "action": "switch_tool",
+        "target": "Framework Op Stats",
+        "expected_selector": "framework-op-stats"
+      },
+      {
+        "action": "switch_tool",
+        "target": "Input Pipeline Analysis",
+        "expected_selector": "input-pipeline"
+      },
+      {
+        "action": "switch_tool",
+        "target": "Op Profile",
+        "expected_selector": "op-profile, op-profile-base"
+      },
+      {
+        "action": "switch_tool",
+        "target": "Roofline Model",
+        "expected_selector": "roofline-model, .roofline-container"
+      },
+      {
+        "action": "switch_tool",
+        "target": "HLO Op Stats",
+        "expected_selector": "hlo-stats .google-visualization-table"
+      },
+      {
+        "action": "set_theme",
+        "target": "light",
+        "expected_selector": "hlo-stats .google-visualization-table"
+      }
+    ]
   }
 ]
 

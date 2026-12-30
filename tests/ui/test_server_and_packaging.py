@@ -2360,6 +2360,119 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
         ],
     )
 
+  def test_gm3_dark_mode_journey_catalog_and_dispatch(self) -> None:
+    """Verifies diagnostic_journeys includes GM3/dark mode and set_theme."""
+    conftest_mod = self._load_isolated_conftest()
+    journeys_mod = self._load_isolated_ui_module(
+        "test_user_journeys.py", conftest_mod
+    )
+    by_id = {s.id: s for s in journeys_mod.JOURNEY_SCENARIOS}
+    self.assertIn("theme.gm3_light_and_dark", by_id)
+    theme_journey = by_id["theme.gm3_light_and_dark"]
+    self.assertEqual(theme_journey.query_params, (("enable_gm3", "true"),))
+    resolved = sxs_diff_engine.resolve_scenario_runs(
+        theme_journey, lambda name: name
+    )
+    self.assertEqual(resolved.query_params, (("enable_gm3", "true"),))
+    names = sxs_diff_engine.waypoint_names(theme_journey)
+    self.assertEqual(names[0], "00_overview_page")
+    self.assertEqual(names[1], "01_set_theme_dark")
+    self.assertEqual(names[-1], "08_set_theme_light")
+
+    # Existing journey waypoint keys remain untouched.
+    self.assertEqual(
+        by_id["triage.pipeline_and_hardware_bounds"].query_params, ()
+    )
+
+    eval_args: list[object] = []
+    fake_page = types.SimpleNamespace(
+        evaluate=lambda script, arg=None: eval_args.append(arg)
+    )
+    dark_step = journeys_mod.JourneyStep(
+        action=journeys_mod.ActionType.SET_THEME,
+        target="dark",
+        expected_selector="body",
+    )
+    light_step = journeys_mod.JourneyStep(
+        action=journeys_mod.ActionType.SET_THEME,
+        target="light",
+        expected_selector="body",
+    )
+    journeys_mod.dispatch_action(
+        fake_page, "http://127.0.0.1:1", "/tmp", dark_step
+    )
+    journeys_mod.dispatch_action(
+        fake_page, "http://127.0.0.1:1", "/tmp", light_step
+    )
+    self.assertEqual(eval_args, [True, None, False, None])
+
+    bad_step = journeys_mod.JourneyStep(
+        action=journeys_mod.ActionType.SET_THEME,
+        target="sepia",
+        expected_selector="body",
+    )
+    with self.assertRaisesRegex(ValueError, "must be 'light' or 'dark'"):
+      journeys_mod.dispatch_action(
+          fake_page, "http://127.0.0.1:1", "/tmp", bad_step
+      )
+
+  def test_journey_query_params_validation_and_goto_forwarding(self):
+    """Validates query_params rejection rules and GOTO forwarding."""
+    conftest_mod = self._load_isolated_conftest()
+    journeys_mod = self._load_isolated_ui_module(
+        "test_user_journeys.py", conftest_mod
+    )
+    base_entry = {
+        "id": "test.invalid",
+        "fixture": "tpu-training",
+        "initial_tool": "overview_page",
+        "steps": [],
+    }
+    bad_cases = [
+        (["enable_gm3=true"], "map strings to strings"),
+        ({"enable_gm3": True}, "map strings to strings"),
+        ({"verify_url": "false"}, "reserved keys"),
+        ({"run": "other"}, "reserved keys"),
+    ]
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp_path = pathlib.Path(tmpdir)
+      for idx, (bad_params, pattern) in enumerate(bad_cases):
+        fname = f"bad_{idx}.json"
+        (tmp_path / fname).write_text(
+            json.dumps([{**base_entry, "query_params": bad_params}]),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, pattern):
+          journeys_mod.load_journey_scenarios(
+              catalog_dir=tmp_path, filename=fname
+          )
+
+    visited_urls: list[str] = []
+
+    class _FakeGotoPage:
+
+      def goto(self, url: str, wait_until: str = "load"):
+        del wait_until
+        visited_urls.append(url)
+
+    goto_step = journeys_mod.JourneyStep(
+        action=journeys_mod.ActionType.GOTO,
+        target="tpu-training/op_profile",
+        expected_selector="op-profile",
+    )
+    with unittest.mock.patch.object(
+        journeys_mod, "_wait_for_tool_data", return_value=None
+    ):
+      journeys_mod.dispatch_action(
+          _FakeGotoPage(),
+          "http://127.0.0.1:1",
+          "/tmp",
+          goto_step,
+          query_params=(("enable_gm3", "true"),),
+      )
+    self.assertEqual(len(visited_urls), 1)
+    self.assertIn("enable_gm3=true", visited_urls[0])
+
 
 if __name__ == "__main__":
   if absltest is not None:

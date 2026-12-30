@@ -1,0 +1,126 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Scoped styling overrides for rack-checkbox
+// Aligns MDC Checkbox across 3 density tiers (18px comfortable / 16px compact / 14px micro)
+
+:host {
+  display: inline-flex;
+  vertical-align: middle;
+  --_cb-box: 16px;
+  --_cb-ripple: 32px;
+  --_cb-border: 2px;
+  --_cb-min-height: 24px;
+  --_cb-gap: var(--spacing-2, 8px);
+}
+
+:host([size='comfortable']) {
+  --_cb-box: 18px;
+  --_cb-ripple: 36px;
+  --_cb-border: 2px;
+  --_cb-min-height: 28px;
+  --_cb-gap: var(--spacing-2, 8px);
+}
+
+:host([size='compact']) {
+  --_cb-box: 16px;
+  --_cb-ripple: 32px;
+  --_cb-border: 2px;
+  --_cb-min-height: 24px;
+  --_cb-gap: var(--spacing-2, 8px);
+}
+
+:host([size='micro']) {
+  --_cb-box: 14px;
+  --_cb-ripple: 28px;
+  --_cb-border: 1px;
+  --_cb-min-height: 20px;
+  --_cb-gap: var(--spacing-1, 4px);
+}
+
+:host mat-checkbox {
+  // stylelint-disable ng-components/use-material-overrides -- Portable M3 custom properties (OSS build has no material_sass mixin dep)
+  --mat-checkbox-state-layer-size: var(--_cb-ripple);
+  --mat-checkbox-touch-target-size: var(--_cb-ripple);
+  --mat-checkbox-touch-target-display: none;
+  --mat-checkbox-selected-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-hover-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-focus-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-pressed-icon-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-checkmark-color: var(--mat-sys-on-primary);
+  --mat-checkbox-selected-hover-state-layer-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-focus-state-layer-color: var(--mat-sys-primary);
+  --mat-checkbox-selected-pressed-state-layer-color: var(--mat-sys-primary);
+  --mat-checkbox-unselected-icon-color: var(--mat-sys-outline);
+  --mat-checkbox-unselected-hover-icon-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-focus-icon-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-pressed-icon-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-hover-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-focus-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-pressed-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-disabled-selected-checkmark-color: var(--mat-sys-surface);
+  --mat-checkbox-disabled-selected-icon-color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  --mat-checkbox-disabled-unselected-icon-color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  --mat-checkbox-disabled-label-color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  --mat-checkbox-label-text-color: var(--mat-sys-on-surface);
+  --mat-checkbox-label-text-font: var(--mat-sys-body-small-font);
+  --mat-checkbox-label-text-size: var(--mat-sys-body-small-size);
+  --mat-checkbox-label-text-line-height: var(--mat-sys-body-small-line-height);
+  --mat-checkbox-label-text-tracking: var(--mat-sys-body-small-tracking);
+  --mat-checkbox-label-text-weight: var(--mat-sys-body-small-weight);
+  // stylelint-enable ng-components/use-material-overrides
+  min-height: var(--_cb-min-height);
+  font: var(--mat-sys-body-small);
+  letter-spacing: var(--mat-sys-body-small-tracking);
+  color: var(--mat-sys-on-surface);
+}
+
+:host mat-checkbox ::ng-deep {
+  [class~='mdc-form-field'] {
+    gap: var(--_cb-gap);
+    min-height: var(--_cb-min-height);
+  }
+
+  [class~='mdc-checkbox'] {
+    width: var(--_cb-box);
+    height: var(--_cb-box);
+    flex: 0 0 var(--_cb-box);
+    padding: 0;
+    margin: 0;
+  }
+
+  [class~='mdc-checkbox__background'] {
+    width: var(--_cb-box);
+    height: var(--_cb-box);
+    border-width: var(--_cb-border);
+    top: 0;
+    left: 0;
+  }
+
+  [class~='mdc-checkbox__native-control'],
+  [class~='mdc-checkbox__ripple'],
+  [class~='mat-mdc-checkbox-ripple'] {
+    inset: 50% auto auto 50%;
+    width: var(--_cb-ripple);
+    height: var(--_cb-ripple);
+    transform: translate(-50%, -50%);
+  }
+
+  [class~='mdc-label'] {
+    padding-inline: 0;
+  }
+}

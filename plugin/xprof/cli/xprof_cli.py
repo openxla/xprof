@@ -1,12 +1,13 @@
 """CLI for XProf tools."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, MutableMapping, Sequence
 import dataclasses
 import functools
 import importlib
 import inspect
 import json
 import logging
+import os
 import pathlib
 import re
 import sys
@@ -96,6 +97,13 @@ class _LazyWrappedTool:
 
   def __call__(self, *args, **kwargs):
     return self._get_wrapped()(*args, **kwargs)
+
+  def __get__(self, instance: Any, owner: Any = None) -> "_LazyWrappedTool":
+    # Class and instance access both return the tool itself, as with
+    # `staticmethod`. `staticmethod` is not used because it copies `__doc__`
+    # when the class is built, which loads every tool module at import time.
+    del instance, owner
+    return self
 
   @property
   def __signature__(self):
@@ -656,7 +664,19 @@ wrap_with_logdir = _wrap_with_logdir
 
 
 class XProfCli:
-  """XProf CLI to be invoked by fire.Fire."""
+  """XProf CLI to be invoked by fire.Fire.
+
+  Each tool prints one JSON document on stdout. Exit codes:
+    0: Success.
+    1: Internal error.
+    2: Usage error.
+    3: Path error (the trace path is missing or cannot be read).
+    4: Invalid value.
+    5: RPC error.
+    9: Failed precondition. The tool ran, but the JSON it printed has
+      `status` `ERROR` or `UNAVAILABLE` (for example, no LLO data in the
+      trace).
+  """
 
   @classmethod
   def server(
@@ -760,15 +780,46 @@ class XProfCli:
     return self.server(*args, **kwargs)
 
 
-for _name, _tool in cli_main().items():
+# Environment variable that sets the minimum log level of the native trace
+# converters: 0 is INFO, 1 is WARNING, 2 is ERROR and 3 is FATAL.
+_NATIVE_LOG_LEVEL_ENV = "TF_CPP_MIN_LOG_LEVEL"
+_DEFAULT_NATIVE_LOG_LEVEL = "3"
+
+
+def _set_native_log_level_default(environ: MutableMapping[str, str]) -> None:
+  """Hides native log lines below FATAL unless the user set a level.
+
+  The CLI reports failures in its JSON output and in its exit code, so the
+  native INFO, WARNING and ERROR lines only add noise on stderr.
+
+  Args:
+    environ: The process environment, changed in place. A value that the user
+      already set is kept.
+  """
+  environ.setdefault(_NATIVE_LOG_LEVEL_ENV, _DEFAULT_NATIVE_LOG_LEVEL)
+
+
+def _is_tool_command(
+    command: Sequence[str], tool_names: Collection[str]
+) -> bool:
+  """Returns True if the first argument names a tool subcommand.
+
+  Args:
+    command: The argument vector without the program name.
+    tool_names: The names of the tool subcommands.
+  """
+  return bool(command) and command[0].replace("-", "_") in tool_names
+
+
+_TOOLS = cli_main()
+
+for _name, _tool in _TOOLS.items():
   setattr(
       XProfCli,
       _name,
-      staticmethod(
-          _LazyWrappedTool(
-              _tool,
-              accepts_compiler_dump_dir=_name in _COMPILER_DUMP_TOOL_NAMES,
-          )
+      _LazyWrappedTool(
+          _tool,
+          accepts_compiler_dump_dir=_name in _COMPILER_DUMP_TOOL_NAMES,
       ),
   )
 
@@ -794,6 +845,35 @@ EXIT_CODE_USAGE_ERROR = 2
 EXIT_CODE_PATH_ERROR = 3
 EXIT_CODE_INVALID_VALUE = 4
 EXIT_CODE_RPC_ERROR = 5
+# The tool ran, but its result payload reports `status` `ERROR` or
+# `UNAVAILABLE` (for example, `LLO_DATA_ABSENT`).
+EXIT_CODE_FAILED_PRECONDITION = 9
+
+# Result payload statuses that make the CLI exit with
+# EXIT_CODE_FAILED_PRECONDITION.
+_FAILED_PAYLOAD_STATUSES = frozenset({"ERROR", "UNAVAILABLE"})
+
+
+def _is_failed_payload(result: Any) -> bool:
+  """Returns True if a tool result reports an `ERROR` or `UNAVAILABLE` status.
+
+  Args:
+    result: The value a tool returned to Fire: a dict, a JSON string, or any
+      other value. Only a top-level string `status` field counts, in any letter
+      case (some tools return `"error"`).
+  """
+  if isinstance(result, str):
+    text = result.strip()
+    if not text.startswith("{") or '"status"' not in text:
+      return False
+    try:
+      result = json.loads(text)
+    except json.JSONDecodeError:
+      return False
+  if not isinstance(result, dict):
+    return False
+  status = result.get("status")
+  return isinstance(status, str) and status.upper() in _FAILED_PAYLOAD_STATUSES
 
 
 def _emit_error(
@@ -1048,15 +1128,34 @@ def _preprocess_argv(argv: list[str] | None) -> list[str] | None:
 
 
 def main(argv=None) -> None:
-  """Main function for the xprof CLI."""
+  """Main function for the xprof CLI.
+
+  Fire prints the tool result. If that result has `status` `ERROR` or
+  `UNAVAILABLE`, the process exits with EXIT_CODE_FAILED_PRECONDITION after
+  the JSON is printed. Exceptions map to the other EXIT_CODE_* values.
+
+  Args:
+    argv: The full argument vector, including the program name. None reads
+      `sys.argv`.
+  """
   _check_xprof_version()
 
   if argv is None:
     argv = sys.argv
 
   processed_command = _preprocess_argv(argv[1:] if argv else None)
+  # Tool modules, and with them the native converters, load when Fire first
+  # reads a tool, so this default takes effect for the whole call. The `server`
+  # command (also the default command) keeps the native ERROR lines, because
+  # it has no JSON result or exit code that reports native failures.
+  if processed_command and _is_tool_command(processed_command, _TOOLS):
+    _set_native_log_level_default(os.environ)
   try:
-    fire.Fire(XProfCli(), command=processed_command, name="xprof")
+    result = fire.Fire(XProfCli(), command=processed_command, name="xprof")
+    if _is_failed_payload(result):
+      # SystemExit is not an Exception, so the handler below does not catch
+      # it.
+      sys.exit(EXIT_CODE_FAILED_PRECONDITION)
   except Exception as e:  # pylint: disable=broad-exception-caught
     rpc_exception = _find_rpc_exception(e)
     if rpc_exception is not None:

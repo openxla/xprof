@@ -22,6 +22,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "xprof/convert/data_table_utils.h"
+#include "plugin/xprof/protobuf/diagnostics.pb.h"
 #include "plugin/xprof/protobuf/flat_op_metrics.pb.h"
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
@@ -601,6 +602,27 @@ TEST(OpStatsToOverviewPageTest, GpuPowerMetricsOmittedWhenAbsent) {
   ASSERT_NE(data_table, nullptr);
   EXPECT_THAT(data_table->GetCustomProperties(),
               Not(Contains(Key("power_metrics"))));
+}
+
+TEST(OpStatsToOverviewPageTest, EscapesOpStatsDiagnosticsInOverviewPage) {
+  OpStats op_stats;
+  op_stats.mutable_run_environment()->set_device_type("TPU");
+  op_stats.mutable_diagnostics()->add_errors("<script>&\"err'");
+  op_stats.mutable_diagnostics()->add_warnings("<foo> warn");
+
+  OverviewPage overview_page = ConvertOpStatsToOverviewPage(op_stats);
+
+  EXPECT_THAT(overview_page.diagnostics().errors(),
+              ::testing::ElementsAre("&lt;script&gt;&amp;&quot;err&#39;"));
+  EXPECT_THAT(overview_page.diagnostics().warnings(),
+              ::testing::Contains("&lt;foo&gt; warn"));
+
+  // Synthetic overview errors keep their plain apostrophe unescaped.
+  OpStats no_device_stats;
+  no_device_stats.mutable_run_environment()->set_device_type("TPU");
+  OverviewPage no_device_page = ConvertOpStatsToOverviewPage(no_device_stats);
+  EXPECT_THAT(no_device_page.diagnostics().errors(),
+              ::testing::Contains(::testing::HasSubstr("hadn't")));
 }
 
 }  // namespace

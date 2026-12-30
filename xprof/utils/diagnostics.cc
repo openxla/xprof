@@ -20,6 +20,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "plugin/xprof/protobuf/steps_db.pb.h"
 
@@ -70,8 +71,23 @@ void PopulateStepDiagnostics(const OpStats& op_stats, Diagnostics* diag) {
   }
 }
 
+namespace {
+
+std::string EscapeHtml(absl::string_view text) {
+  return absl::StrReplaceAll(text, {{"&", "&amp;"},
+                                    {"<", "&lt;"},
+                                    {">", "&gt;"},
+                                    {"\"", "&quot;"},
+                                    {"'", "&#39;"}});
+}
+
+}  // namespace
+
 void PopulateOverviewDiagnostics(const OpStats& op_stats, Diagnostics* diag) {
-  *diag->mutable_errors() = op_stats.diagnostics().errors();
+  diag->clear_errors();
+  for (const std::string& error : op_stats.diagnostics().errors()) {
+    *diag->add_errors() = EscapeHtml(error);
+  }
   absl::c_sort(*diag->mutable_errors());
   if (diag->errors().empty()) {
     // Shows run-environment error only if there is no other existing error.
@@ -80,7 +96,10 @@ void PopulateOverviewDiagnostics(const OpStats& op_stats, Diagnostics* diag) {
       *diag->add_errors() = std::string(kNoDeviceTraceCollected);
     }
   }
-  *diag->mutable_warnings() = op_stats.diagnostics().warnings();
+  diag->clear_warnings();
+  for (const std::string& warning : op_stats.diagnostics().warnings()) {
+    *diag->add_warnings() = EscapeHtml(warning);
+  }
   PopulateStepDiagnostics(op_stats, diag);
 }
 

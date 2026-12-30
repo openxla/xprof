@@ -73,6 +73,8 @@ py_library(
     ],
     # type_checking = True,
     deps = [
+        "//plugin/xprof/cli/internal:trace_diff_coverage",
+        "//plugin/xprof/cli/internal:trace_diff_coverage_loader",
         "//plugin/xprof/cli/tools:get_hlo_stats_tool",
         "//plugin/xprof/cli/tools:get_kernel_stats_tool",
         "//plugin/xprof/cli/tools:get_kpi_metrics_tool",

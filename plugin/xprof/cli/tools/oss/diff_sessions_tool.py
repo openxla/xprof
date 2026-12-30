@@ -5,6 +5,8 @@ import json
 import logging
 from typing import Any
 
+from xprof.cli.internal import trace_diff_coverage
+from xprof.cli.internal import trace_diff_coverage_loader
 from xprof.cli.tools import get_hlo_stats_tool
 from xprof.cli.tools import get_kernel_stats_tool
 from xprof.cli.tools import get_kpi_metrics_tool
@@ -57,18 +59,38 @@ def diff_sessions(
     baseline_session_id: str,
     optimized_session_id: str,
     bypass_cache: bool = False,
+    align: str | None = None,
 ) -> str:
-  """Diffs two XProf sessions or local trace directories using kernel and device stats.
+  """Diffs two XProf sessions or local trace paths.
 
   Args:
     baseline_session_id: Baseline session ID or local trace path.
     optimized_session_id: Optimized session ID or local trace path.
-    bypass_cache: Whether to bypass cache.
+    bypass_cache: Whether to bypass cache. When align is 'ordered', forwarded to
+      remote XSpace and HLO fetches.
+    align: Optional alignment mode. Pass 'ordered' to return order-preserving
+      anchor alignment and tier coverage JSON. Pass None (default) to return the
+      kernel and device stats comparison.
 
   Returns:
     JSON-formatted comparison summary with device time delta and per-kernel
-    diffs.
+    diffs, or ordered anchor alignment and tier coverage JSON when align is
+    'ordered'.
+
+  Raises:
+    FileNotFoundError: If align is 'ordered' and the XSpace descriptor set or a
+      local trace path cannot be found.
+    ValueError: If align is unsupported, or if align is 'ordered' and a trace
+      is invalid or exceeds the alignment cell limit.
+    RuntimeError: If diffing the sessions or a remote RPC fetch fails.
   """
+  trace_diff_coverage.validate_align(align)
+  if align == trace_diff_coverage.ALIGN_ORDERED:
+    return trace_diff_coverage_loader.diff_sessions_ordered(
+        baseline_session_id=baseline_session_id,
+        optimized_session_id=optimized_session_id,
+        bypass_cache=bypass_cache,
+    )
   try:
     base_summary = json.loads(
         get_kernel_stats_tool.get_kernel_stats(

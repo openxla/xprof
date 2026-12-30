@@ -54,6 +54,11 @@ export class ProgramLevelAnalysis
   }
 
   ngOnChanges(changes: SimpleChanges) {
+    const changeKeys = Object.keys(changes);
+    if (changeKeys.length === 1 && changeKeys[0] === 'scatterChartOptions') {
+      this.updateAndDrawScatterChart();
+      return;
+    }
     this.update();
   }
 
@@ -96,11 +101,11 @@ export class ProgramLevelAnalysis
 
   updateAndDrawScatterChart() {
     if (!this.rooflineSeriesData) return;
-    this.dataInfoRooflineScatterChart.options = Object.assign(
-        {},
-        this.dataInfoRooflineScatterChart.options,
-        this.scatterChartOptions,
-    );
+    this.dataInfoRooflineScatterChart.options = {
+      ...SCATTER_CHART_OPTIONS,
+      width: 800,
+      ...this.scatterChartOptions,
+    };
     this.dataInfoRooflineScatterChart.dataProvider.notifyCharts();
   }
 }

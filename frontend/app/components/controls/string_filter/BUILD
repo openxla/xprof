@@ -31,6 +31,7 @@ sass_binary(
     # stack = False,
     sourcemap = False,
     deps = [
+        "@org_xprof//frontend/app/components/controls:dark_form_field",
         "@org_xprof//frontend/app/styles:common",
     ],
 )

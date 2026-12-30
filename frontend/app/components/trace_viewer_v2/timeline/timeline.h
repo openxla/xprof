@@ -40,6 +40,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/expanded_state_key.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_event_lookup.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/view_history.h"
@@ -1908,12 +1909,21 @@ class Timeline {
   // without altering the zoom level.
   void RevealEvent(int event_index);
 
-  // Selects the event matching the given identity (name, start_us, duration_us)
-  // and ensures it is visible. If the given index matches, it is used directly;
-  // otherwise, the event is relocated via a linear scan. If the event cannot be
-  // found, a navigation warning toast is displayed.
+  // Legacy overload that selects the event matching the given identity (name,
+  // start_us, duration_us) on any track within 1 us and ensures it is visible.
+  // If `index` matches, it is used directly; otherwise the event is looked up
+  // by identity, breaking ties with the first match (preferring exact over
+  // near) without showing a warning toast. Displays a navigation warning toast
+  // only if no loaded event matches. Unlike this overload,
+  // RevealEventByIdentity() rejects ambiguous matches.
   void RevealEvent(int index, absl::string_view name, Microseconds start_us,
                    Microseconds duration_us);
+
+  // Selects the event that `identity` identifies and ensures it is visible,
+  // like RevealEvent(int). Does nothing unless exactly one loaded event
+  // matches, see FindEventByIdentity(). Returns whether one did, so that the
+  // caller can tell the user.
+  EventLookupStatus RevealEventByIdentity(const EventIdentity& identity);
 
   // Navigates to and selects the event with the given index, zooming to it.
   void ZoomEvent(int event_index);

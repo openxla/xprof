@@ -16,6 +16,25 @@ import {
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTooltipModule} from '@angular/material/tooltip';
+import {type MinimapOverlayColors} from './kernel_minimap_overlay_renderer';
+
+export {
+  EMPTY_PROJECTED_MARKERS,
+  combineMinimapAnnotationMarkers,
+  MINIMAP_MARKER_MATCH_TOLERANCE_US,
+  minimapMarkerKindLabel,
+  projectMinimapMarkers,
+} from './kernel_minimap_markers';
+export type {
+  MinimapAnnotationMarker,
+  MinimapMarkerKind,
+  MinimapSelectedIndicator,
+  ProjectedClusterKind,
+  ProjectedMarkerCluster,
+  ProjectedMinimapMarkers,
+  ProjectedRangeBand,
+} from './kernel_minimap_markers';
+export type {MinimapOverlayColors} from './kernel_minimap_overlay_renderer';
 
 /** A functional unit of a TPU core, which has its own lane in the timeline. */
 export interface FunctionalUnit {
@@ -679,15 +698,45 @@ export function pickReadableTextColor(
   ]);
 }
 
+// WCAG 2.1 relative-luminance midpoint (~0.179, between #757575 and #767676)
+// where contrast against black equals contrast against white.
+const DARK_BACKGROUND_LUMINANCE_THRESHOLD = Math.sqrt(1.05 * 0.05) - 0.05;
+
+/** Returns whether a canvas theme background hex color is dark. */
+export function isDarkThemeBackground(hex: string): boolean {
+  const rgb = parseHexColor(hex);
+  return rgb !== undefined && relativeLuminance(rgb) <= DARK_BACKGROUND_LUMINANCE_THRESHOLD;
+}
+
+function resolveMinimapBackground(theme: MinimapTheme): {
+  readonly hex: string;
+  readonly rgb: Rgba;
+  readonly isDark: boolean;
+} {
+  const parsed = parseHexColor(theme.background);
+  const hex = parsed ? theme.background : DEFAULT_MINIMAP_THEME.background;
+  const rgb = parsed ?? parseHexColor(DEFAULT_MINIMAP_THEME.background) ?? WHITE;
+  return {
+    hex,
+    rgb,
+    isDark: relativeLuminance(rgb) <= DARK_BACKGROUND_LUMINANCE_THRESHOLD,
+  };
+}
+
+const MINIMAP_OVERLAY_PALETTE = {
+  bookmark: {light: '#d97706', dark: '#fbbf24'},
+  annotation: {light: '#1d4ed8', dark: '#60a5fa'},
+  range: {light: '#0f766e', dark: '#34d399'},
+  mixed: {light: '#7c3aed', dark: '#c084fc'},
+} as const;
+
 /** Derives contrast-safe minimap chrome colors from the canvas theme. */
 export function buildMinimapColorTokens(
   theme: MinimapTheme,
 ): MinimapColorTokens {
-  const background = parseHexColor(theme.background)
-    ? theme.background
-    : DEFAULT_MINIMAP_THEME.background;
+  const {hex: background, rgb: backgroundRgb, isDark} =
+    resolveMinimapBackground(theme);
   const ink = ensureContrast(theme.foreground, background, TEXT_CONTRAST_RATIO);
-  const backgroundRgb = parseHexColor(background) ?? WHITE;
   const inkRgb = parseHexColor(ink) ?? BLACK;
   // A slightly elevated surface keeps the hover pill distinct from the canvas
   // it floats over, in both light and dark themes.
@@ -695,7 +744,7 @@ export function buildMinimapColorTokens(
   const lens = ensureContrast(theme.foreground, background, UI_CONTRAST_RATIO);
   // Pastel event colors already sit close to light backgrounds, so light
   // palettes get a lighter veil to keep the out-of-view schedule readable.
-  const curtainAlpha = relativeLuminance(backgroundRgb) > 0.5 ? 0.4 : 0.5;
+  const curtainAlpha = isDark ? 0.5 : 0.4;
   return {
     ink,
     inkMuted: ensureContrast(theme.subtitle, background, TEXT_CONTRAST_RATIO),
@@ -720,6 +769,38 @@ export function buildMinimapColorTokens(
       TEXT_CONTRAST_RATIO,
     ),
     pillBorder: toHexColor(mixRgb(backgroundRgb, inkRgb, 0.24)),
+  };
+}
+
+/** Derives contrast-safe overlay colors for markers across all canvas themes. */
+export function buildMinimapOverlayColors(
+  theme: MinimapTheme,
+): MinimapOverlayColors {
+  const {hex: bg, rgb: bgRgb, isDark} = resolveMinimapBackground(theme);
+  const overlayColor = (entry: {
+    readonly light: string;
+    readonly dark: string;
+  }): string =>
+    ensureContrast(isDark ? entry.dark : entry.light, bg, UI_CONTRAST_RATIO);
+  const bookmark = overlayColor(MINIMAP_OVERLAY_PALETTE.bookmark);
+  const annotation = overlayColor(MINIMAP_OVERLAY_PALETTE.annotation);
+  const range = overlayColor(MINIMAP_OVERLAY_PALETTE.range);
+  const mixed = overlayColor(MINIMAP_OVERLAY_PALETTE.mixed);
+  const rangeRgb =
+    parseHexColor(range) ??
+    parseHexColor(MINIMAP_OVERLAY_PALETTE.range.light) ??
+    BLACK;
+  return {
+    bookmark,
+    bookmarkText: pickReadableTextColor(bookmark, theme),
+    annotation,
+    annotationText: pickReadableTextColor(annotation, theme),
+    range,
+    rangeText: pickReadableTextColor(range, theme),
+    rangeFill: `rgba(${rangeRgb.r}, ${rangeRgb.g}, ${rangeRgb.b}, ${isDark ? 0.22 : 0.16})`,
+    mixed,
+    mixedText: pickReadableTextColor(mixed, theme),
+    halo: toHexColor(bgRgb),
   };
 }
 

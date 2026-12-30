@@ -2052,6 +2052,68 @@ trace-viewer-container.trace-loaded {
   }
 }
 
+// stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .kernel-bar button.bar-action.source-action {
+    border-color: var(--mat-sys-outline);
+    color: var(--mat-sys-on-surface);
+    --mat-button-outlined-state-layer-color: var(--mat-sys-on-surface);
+    --mat-button-outlined-ripple-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 12%,
+      transparent
+    );
+
+    mat-icon,
+    .bar-action-label {
+      color: inherit;
+    }
+
+    &:hover:not(:disabled):not(.active) {
+      background: color-mix(in srgb, var(--mat-sys-on-surface) 8%, transparent);
+    }
+
+    &.active:not(:disabled) {
+      border-color: transparent;
+      background: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+      --mat-button-outlined-state-layer-color: var(
+        --mat-sys-on-secondary-container
+      );
+      --mat-button-outlined-ripple-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-secondary-container) 12%,
+        transparent
+      );
+    }
+
+    &:disabled {
+      background: transparent;
+      border-color: color-mix(
+        in srgb,
+        var(--mat-sys-outline-variant) 75%,
+        transparent
+      );
+      color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+    }
+  }
+
+  .kernel-tab.active .tab-button .kernel-monogram {
+    background: color-mix(
+      in srgb,
+      var(--group-color) 32%,
+      var(--mat-sys-surface-container-high)
+    );
+    box-shadow: inset 0 0 0 1px
+      color-mix(in srgb, var(--group-color) 70%, transparent);
+    color: var(--mat-sys-on-surface);
+  }
+}
+// stylelint-enable ng-components/use-material-overrides
+
 // The timeline and the source panel, side by side.
 .skv-workspace {
   display: flex;

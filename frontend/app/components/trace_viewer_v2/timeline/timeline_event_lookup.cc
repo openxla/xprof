@@ -14,11 +14,6 @@
 namespace traceviewer {
 namespace {
 
-// Per-level cap on candidates inspected event by event so lookups stay
-// O(log N + kMaxCandidatesPerLevel) per level even on wide tolerances or
-// dense bursts of overlapping/instant events.
-constexpr size_t kMaxCandidatesPerLevel = 64;
-
 enum class TimingMatch { kNone, kWithinTolerance, kExact };
 
 // Compares the start and the duration of the event at `index` with those of
@@ -66,6 +61,12 @@ bool HasValidLookupTiming(const EventIdentity& identity,
          tolerance_us >= 0.0;
 }
 
+// Returns whether `index` refers to a timed event. Corrupt level data can hold
+// other indices, which have no start time to compare.
+bool IsTimedEvent(const FlameChartTimelineData& data, int index) {
+  return index >= 0 && static_cast<size_t>(index) < data.TimedEventCount();
+}
+
 struct StartRange {
   size_t begin = 0;
   size_t count = 0;
@@ -74,17 +75,20 @@ struct StartRange {
 // Finds the `[begin, begin + count)` subrange of `events` whose start times
 // fall within `tolerance_us` of `start_us` (exact match when `tolerance_us ==
 // 0.0`). Compares differences rather than `start_us ± tolerance_us`, which
-// rounds to `start_us` for large timestamps.
+// rounds to `start_us` for large timestamps. An index without a timed event
+// never cuts the subrange short.
 StartRange FindStartRange(const FlameChartTimelineData& data,
                           const LevelEventsView& events, Microseconds start_us,
                           Microseconds tolerance_us) {
   const size_t begin = events.PartitionPoint([&](int i) {
+    if (!IsTimedEvent(data, i)) return false;
     if (tolerance_us == 0.0) {
       return data.EntryStartUs(i) < start_us;
     }
     return start_us - data.EntryStartUs(i) >= tolerance_us;
   });
   const size_t count = events.Subrange(begin).PartitionPoint([&](int i) {
+    if (!IsTimedEvent(data, i)) return true;
     if (tolerance_us == 0.0) {
       return data.EntryStartUs(i) <= start_us;
     }
@@ -99,35 +103,36 @@ struct CandidateWindow {
   bool exceeded_near_limit = false;
 };
 
-// Selects at most `kMaxCandidatesPerLevel` candidates from `events` around
-// `start_us`, prioritizing all exact-start events when they fit within the cap.
+// Selects at most `max_candidates` candidates from `events` around `start_us`,
+// prioritizing all exact-start events when they fit within the cap.
 CandidateWindow SelectCandidateWindow(const FlameChartTimelineData& data,
                                       const LevelEventsView& events,
                                       Microseconds start_us,
-                                      Microseconds tolerance_us) {
+                                      Microseconds tolerance_us,
+                                      size_t max_candidates) {
   const StartRange range = FindStartRange(data, events, start_us, tolerance_us);
   const LevelEventsView window = events.Subrange(range.begin, range.count);
-  if (window.size() <= kMaxCandidatesPerLevel) {
+  if (window.size() <= max_candidates) {
     return {.events = window};
   }
   if (tolerance_us == 0.0) {
-    return {.events = window.Subrange(0, kMaxCandidatesPerLevel),
+    return {.events = window.Subrange(0, max_candidates),
             .exceeded_exact_limit = true};
   }
   const StartRange exact =
       FindStartRange(data, window, start_us, /*tolerance_us=*/0.0);
-  if (exact.count > kMaxCandidatesPerLevel) {
-    return {.events = window.Subrange(exact.begin, kMaxCandidatesPerLevel),
+  if (exact.count > max_candidates) {
+    return {.events = window.Subrange(exact.begin, max_candidates),
             .exceeded_exact_limit = true,
             .exceeded_near_limit = true};
   }
-  // Center the `kMaxCandidatesPerLevel` slice on the exact-start subrange so
-  // all exact-start events plus neighboring near candidates are inspected.
+  // Center the `max_candidates` slice on the exact-start subrange so all
+  // exact-start events plus neighboring near candidates are inspected.
   const size_t take_left =
-      std::min(exact.begin, (kMaxCandidatesPerLevel - exact.count) / 2);
+      std::min(exact.begin, (max_candidates - exact.count) / 2);
   const size_t offset =
-      std::min(exact.begin - take_left, window.size() - kMaxCandidatesPerLevel);
-  return {.events = window.Subrange(offset, kMaxCandidatesPerLevel),
+      std::min(exact.begin - take_left, window.size() - max_candidates);
+  return {.events = window.Subrange(offset, max_candidates),
           .exceeded_near_limit = true};
 }
 
@@ -135,12 +140,12 @@ CandidateWindow SelectCandidateWindow(const FlameChartTimelineData& data,
 
 EventLookupResult FindEventByIdentity(const FlameChartTimelineData& data,
                                       const EventIdentity& identity,
-                                      Microseconds tolerance_us) {
+                                      Microseconds tolerance_us,
+                                      size_t max_candidates_per_level) {
   if (!HasValidLookupTiming(identity, tolerance_us) ||
       !data.all_levels_start_sorted) {
     return {};
   }
-  const size_t timed_event_count = data.TimedEventCount();
   int exact_count = 0;
   int near_count = 0;
   int exact_index = -1;
@@ -150,13 +155,14 @@ EventLookupResult FindEventByIdentity(const FlameChartTimelineData& data,
   for (int level = 0; level < data.total_levels(); ++level) {
     const Group* const group = data.FindGroupForLevel(level);
     if (!AllowsTrack(identity, group)) continue;
-    const CandidateWindow window = SelectCandidateWindow(
-        data, data.LevelEvents(level), identity.start_us, tolerance_us);
+    const CandidateWindow window =
+        SelectCandidateWindow(data, data.LevelEvents(level), identity.start_us,
+                              tolerance_us, max_candidates_per_level);
     exceeded_exact_limit |= window.exceeded_exact_limit;
     exceeded_near_limit |= window.exceeded_near_limit;
     for (size_t k = 0; k < window.events.size(); ++k) {
       const int index = window.events[k];
-      if (index < 0 || static_cast<size_t>(index) >= timed_event_count ||
+      if (!IsTimedEvent(data, index) ||
           EventName(data, group, index) != identity.name) {
         continue;
       }
@@ -210,8 +216,8 @@ EventLookupResult FindEventByIdentity(const FlameChartTimelineData& data,
 bool MatchesEventIdentity(const FlameChartTimelineData& data, int event_index,
                           const EventIdentity& identity,
                           Microseconds tolerance_us) {
-  if (!HasValidLookupTiming(identity, tolerance_us) || event_index < 0 ||
-      static_cast<size_t>(event_index) >= data.TimedEventCount()) {
+  if (!HasValidLookupTiming(identity, tolerance_us) ||
+      !IsTimedEvent(data, event_index)) {
     return false;
   }
   const size_t index = static_cast<size_t>(event_index);

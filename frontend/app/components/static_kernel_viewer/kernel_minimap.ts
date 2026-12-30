@@ -8,14 +8,45 @@ import {
   ElementRef,
   EventEmitter,
   inject,
+  Input,
   NgZone,
+  OnChanges,
   OnDestroy,
   Output,
+  SimpleChanges,
   ViewChild,
 } from '@angular/core';
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTooltipModule} from '@angular/material/tooltip';
+import {
+  EMPTY_PROJECTED_MARKERS,
+  type MinimapAnnotationMarker,
+  type ProjectedMinimapMarkers,
+  projectMinimapMarkers,
+} from './kernel_minimap_markers';
+import {
+  drawMinimapOverlayMarkers,
+  type MinimapOverlayColors,
+} from './kernel_minimap_overlay_renderer';
+
+export {
+  EMPTY_PROJECTED_MARKERS,
+  combineMinimapAnnotationMarkers,
+  MINIMAP_MARKER_MATCH_TOLERANCE_US,
+  minimapMarkerKindLabel,
+  projectMinimapMarkers,
+} from './kernel_minimap_markers';
+export type {
+  MinimapAnnotationMarker,
+  MinimapMarkerKind,
+  MinimapSelectedIndicator,
+  ProjectedClusterKind,
+  ProjectedMarkerCluster,
+  ProjectedMinimapMarkers,
+  ProjectedRangeBand,
+} from './kernel_minimap_markers';
+export type {MinimapOverlayColors} from './kernel_minimap_overlay_renderer';
 
 /** A functional unit of a TPU core, which has its own lane in the timeline. */
 export interface FunctionalUnit {
@@ -216,6 +247,9 @@ const MIN_FOCUSABLE_MARKER_WIDTH_PERCENT = 1.5;
 
 /** Hover tolerance (in % of the track) for hitting very narrow markers. */
 const MARKER_HOVER_TOLERANCE_PERCENT = 0.3;
+
+const DEFAULT_REGIONS_TRACK_NAME = 'Regions';
+const DEFAULT_PALLAS_TRACK_NAME = 'Pallas Primitives';
 
 /** WCAG 2.x AA minimum contrast for small text. */
 const TEXT_CONTRAST_RATIO = 4.5;
@@ -679,15 +713,45 @@ export function pickReadableTextColor(
   ]);
 }
 
+// WCAG 2.1 relative-luminance midpoint (~0.179, between #757575 and #767676)
+// where contrast against black equals contrast against white.
+const DARK_BACKGROUND_LUMINANCE_THRESHOLD = Math.sqrt(1.05 * 0.05) - 0.05;
+
+/** Returns whether a canvas theme background hex color is dark. */
+export function isDarkThemeBackground(hex: string): boolean {
+  const rgb = parseHexColor(hex);
+  return rgb !== undefined && relativeLuminance(rgb) <= DARK_BACKGROUND_LUMINANCE_THRESHOLD;
+}
+
+function resolveMinimapBackground(theme: MinimapTheme): {
+  readonly hex: string;
+  readonly rgb: Rgba;
+  readonly isDark: boolean;
+} {
+  const parsed = parseHexColor(theme.background);
+  const hex = parsed ? theme.background : DEFAULT_MINIMAP_THEME.background;
+  const rgb = parsed ?? parseHexColor(DEFAULT_MINIMAP_THEME.background) ?? WHITE;
+  return {
+    hex,
+    rgb,
+    isDark: relativeLuminance(rgb) <= DARK_BACKGROUND_LUMINANCE_THRESHOLD,
+  };
+}
+
+const MINIMAP_OVERLAY_PALETTE = {
+  bookmark: {light: '#d97706', dark: '#fbbf24'},
+  annotation: {light: '#1d4ed8', dark: '#60a5fa'},
+  range: {light: '#0f766e', dark: '#34d399'},
+  mixed: {light: '#7c3aed', dark: '#c084fc'},
+} as const;
+
 /** Derives contrast-safe minimap chrome colors from the canvas theme. */
 export function buildMinimapColorTokens(
   theme: MinimapTheme,
 ): MinimapColorTokens {
-  const background = parseHexColor(theme.background)
-    ? theme.background
-    : DEFAULT_MINIMAP_THEME.background;
+  const {hex: background, rgb: backgroundRgb, isDark} =
+    resolveMinimapBackground(theme);
   const ink = ensureContrast(theme.foreground, background, TEXT_CONTRAST_RATIO);
-  const backgroundRgb = parseHexColor(background) ?? WHITE;
   const inkRgb = parseHexColor(ink) ?? BLACK;
   // A slightly elevated surface keeps the hover pill distinct from the canvas
   // it floats over, in both light and dark themes.
@@ -695,7 +759,7 @@ export function buildMinimapColorTokens(
   const lens = ensureContrast(theme.foreground, background, UI_CONTRAST_RATIO);
   // Pastel event colors already sit close to light backgrounds, so light
   // palettes get a lighter veil to keep the out-of-view schedule readable.
-  const curtainAlpha = relativeLuminance(backgroundRgb) > 0.5 ? 0.4 : 0.5;
+  const curtainAlpha = isDark ? 0.5 : 0.4;
   return {
     ink,
     inkMuted: ensureContrast(theme.subtitle, background, TEXT_CONTRAST_RATIO),
@@ -720,6 +784,38 @@ export function buildMinimapColorTokens(
       TEXT_CONTRAST_RATIO,
     ),
     pillBorder: toHexColor(mixRgb(backgroundRgb, inkRgb, 0.24)),
+  };
+}
+
+/** Derives contrast-safe overlay colors for markers across all canvas themes. */
+export function buildMinimapOverlayColors(
+  theme: MinimapTheme,
+): MinimapOverlayColors {
+  const {hex: bg, rgb: bgRgb, isDark} = resolveMinimapBackground(theme);
+  const overlayColor = (entry: {
+    readonly light: string;
+    readonly dark: string;
+  }): string =>
+    ensureContrast(isDark ? entry.dark : entry.light, bg, UI_CONTRAST_RATIO);
+  const bookmark = overlayColor(MINIMAP_OVERLAY_PALETTE.bookmark);
+  const annotation = overlayColor(MINIMAP_OVERLAY_PALETTE.annotation);
+  const range = overlayColor(MINIMAP_OVERLAY_PALETTE.range);
+  const mixed = overlayColor(MINIMAP_OVERLAY_PALETTE.mixed);
+  const rangeRgb =
+    parseHexColor(range) ??
+    parseHexColor(MINIMAP_OVERLAY_PALETTE.range.light) ??
+    BLACK;
+  return {
+    bookmark,
+    bookmarkText: pickReadableTextColor(bookmark, theme),
+    annotation,
+    annotationText: pickReadableTextColor(annotation, theme),
+    range,
+    rangeText: pickReadableTextColor(range, theme),
+    rangeFill: `rgba(${rangeRgb.r}, ${rangeRgb.g}, ${rangeRgb.b}, ${isDark ? 0.22 : 0.16})`,
+    mixed,
+    mixedText: pickReadableTextColor(mixed, theme),
+    halo: toHexColor(bgRgb),
   };
 }
 
@@ -1264,8 +1360,11 @@ function buildMinimapLayout(
   imports: [CommonModule, MatButtonModule, MatIconModule, MatTooltipModule],
 })
 export class KernelMinimap
-  implements AfterViewChecked, AfterViewInit, OnDestroy
+  implements AfterViewChecked, AfterViewInit, OnChanges, OnDestroy
 {
+  /** Optional annotation and bookmark markers projected onto the minimap. */
+  @Input() annotationMarkers: readonly MinimapAnnotationMarker[] = [];
+
   /** Emits when the user pans, resizes, or zooms the visible bundle range. */
   @Output()
   readonly visibleRangeChange = new EventEmitter<{
@@ -1280,6 +1379,26 @@ export class KernelMinimap
   @Output() readonly draggingChange = new EventEmitter<boolean>();
 
   @ViewChild('trackElement') trackElement?: ElementRef<HTMLElement>;
+
+  @ViewChild('overlayCanvas')
+  set overlayCanvas(ref: ElementRef<HTMLCanvasElement> | undefined) {
+    const nextEl = ref?.nativeElement;
+    if (nextEl === this.overlayCanvasEl) return;
+    this.overlayCanvasEl = nextEl;
+    this.overlayCtx = undefined;
+    this.overlayCanvasPixelWidth = 0;
+    this.overlayCanvasPixelHeight = 0;
+    this.disconnectOverlayResizeObserver();
+    if (nextEl) {
+      this.observeOverlayTrackResize();
+      this.syncOverlayProjectionAndRedraw(/* forceProject= */ true);
+    }
+  }
+
+  /** Whether any overlay markers require mounting the overlay canvas. */
+  get hasOverlayCanvas(): boolean {
+    return this.annotationMarkers.length > 0;
+  }
 
   state?: KernelMinimapState;
   hoverInfo?: MinimapHoverInfo;
@@ -1296,6 +1415,9 @@ export class KernelMinimap
   private cachedTokens: MinimapColorTokens = buildMinimapColorTokens(
     DEFAULT_MINIMAP_THEME,
   );
+  private cachedOverlayColors: MinimapOverlayColors = buildMinimapOverlayColors(
+    DEFAULT_MINIMAP_THEME,
+  );
   private cachedBins: readonly MinimapBin[] = [];
   private cachedLaneData: ReadonlyArray<{
     readonly name: string;
@@ -1305,10 +1427,19 @@ export class KernelMinimap
   private cachedRegions: readonly MinimapRegionMarker[] = [];
   private cachedPallasPrimitives: readonly MinimapRegionMarker[] = [];
   private cachedRegionsFirst = false;
-  private cachedRegionsTrackName = 'Regions';
-  private cachedPallasTrackName = 'Pallas Primitives';
+  private cachedRegionsTrackName = DEFAULT_REGIONS_TRACK_NAME;
+  private cachedPallasTrackName = DEFAULT_PALLAS_TRACK_NAME;
   private cachedTicks: readonly MinimapRulerTick[] = [];
   private lastRenderedZoomed = false;
+
+  private overlayCanvasEl?: HTMLCanvasElement;
+  private overlayCtx?: CanvasRenderingContext2D;
+  private overlayResizeObserver?: ResizeObserver;
+  private overlayTrackWidthPx = 0;
+  private overlayTrackHeightPx = 0;
+  private overlayCanvasPixelWidth = 0;
+  private overlayCanvasPixelHeight = 0;
+  private projectedMarkers: ProjectedMinimapMarkers = EMPTY_PROJECTED_MARKERS;
 
   private dragStartClientX = 0;
   private dragTrackLeftPx = 0;
@@ -1337,6 +1468,12 @@ export class KernelMinimap
     });
   };
 
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['annotationMarkers']) {
+      this.syncOverlayProjectionAndRedraw(/* forceProject= */ true);
+    }
+  }
+
   ngAfterViewChecked(): void {
     this.lastRenderedZoomed = this.state?.isZoomed ?? false;
   }
@@ -1355,6 +1492,7 @@ export class KernelMinimap
       MINIMAP_UPDATED_EVENT_NAME,
       this.minimapUpdatedListener,
     );
+    this.disconnectOverlayResizeObserver();
     this.stopDragging();
   }
 
@@ -1599,7 +1737,11 @@ export class KernelMinimap
           this.hasExplicitLanes = false;
           this.cachedRegions = [];
           this.cachedPallasPrimitives = [];
+          this.cachedRegionsFirst = false;
+          this.cachedRegionsTrackName = DEFAULT_REGIONS_TRACK_NAME;
+          this.cachedPallasTrackName = DEFAULT_PALLAS_TRACK_NAME;
           this.cachedTicks = [];
+          this.projectedMarkers = EMPTY_PROJECTED_MARKERS;
           this.state = undefined;
           this.hoverInfo = undefined;
           this.lastRenderedZoomed = false;
@@ -1635,9 +1777,12 @@ export class KernelMinimap
       this.labelWidthPx = Math.round(detail['labelWidthPx']);
     }
 
+    let themeChanged = false;
     if (isRecord(detail['theme'])) {
       this.cachedTheme = parseMinimapTheme(detail['theme']);
       this.cachedTokens = buildMinimapColorTokens(this.cachedTheme);
+      this.cachedOverlayColors = buildMinimapOverlayColors(this.cachedTheme);
+      themeChanged = true;
     }
 
     if (Array.isArray(detail['bins'])) {
@@ -1712,10 +1857,15 @@ export class KernelMinimap
     const wasZoomed = this.lastRenderedZoomed;
     const isLightweightRangeUpdate =
       hadState &&
+      !themeChanged &&
       !Array.isArray(detail['bins']) &&
+      !Array.isArray(detail['lanes']) &&
       !Array.isArray(detail['regions']) &&
       !Array.isArray(detail['pallasPrimitives']);
+    const prevTrackHeightPx = this.state?.layout.trackHeightPx ?? 0;
     this.rebuildViewModel();
+    const trackHeightChanged =
+      (this.state?.layout.trackHeightPx ?? 0) !== prevTrackHeightPx;
     const isZoomed = this.state?.isZoomed ?? false;
     if (isLightweightRangeUpdate && wasZoomed === isZoomed) {
       this.lastRenderedZoomed = isZoomed;
@@ -1724,6 +1874,9 @@ export class KernelMinimap
       this.ngZone.run(() => {
         this.changeDetectorRef.markForCheck();
       });
+    }
+    if (boundsChanged || themeChanged || trackHeightChanged) {
+      this.syncOverlayProjectionAndRedraw(/* forceProject= */ boundsChanged);
     }
   }
 
@@ -2173,5 +2326,121 @@ export class KernelMinimap
       ticks: this.cachedTicks,
       showStandaloneUnitLabel,
     };
+  }
+
+  private disconnectOverlayResizeObserver(): void {
+    this.overlayResizeObserver?.disconnect();
+    this.overlayResizeObserver = undefined;
+  }
+
+  private observeOverlayTrackResize(): void {
+    const trackEl = this.trackElement?.nativeElement;
+    if (!trackEl || typeof ResizeObserver === 'undefined') return;
+    this.ngZone.runOutsideAngular(() => {
+      this.overlayResizeObserver = new ResizeObserver((entries) => {
+        const rect = entries[0]?.contentRect;
+        if (!rect) return;
+        const widthPx = Math.round(rect.width);
+        const heightPx = Math.round(rect.height);
+        if (
+          !(widthPx > 0) ||
+          !(heightPx > 0) ||
+          (widthPx === this.overlayTrackWidthPx &&
+            heightPx === this.overlayTrackHeightPx)
+        ) {
+          return;
+        }
+        this.syncOverlayProjectionAndRedraw(
+          /* forceProject= */ false,
+          widthPx,
+          heightPx,
+        );
+      });
+      this.overlayResizeObserver.observe(trackEl);
+    });
+  }
+
+  private syncOverlayProjectionAndRedraw(
+    forceProject: boolean,
+    observedWidthPx?: number,
+    observedHeightPx?: number,
+  ): void {
+    if (!this.hasOverlayCanvas || !(this.dataEndUs > this.dataStartUs)) {
+      this.projectedMarkers = EMPTY_PROJECTED_MARKERS;
+      if (this.overlayCtx && this.overlayTrackWidthPx > 0) {
+        this.overlayCtx.clearRect(
+          0,
+          0,
+          this.overlayTrackWidthPx,
+          this.overlayTrackHeightPx,
+        );
+      }
+      return;
+    }
+    // Mounting the canvas projects and draws the markers.
+    if (!this.overlayCanvasEl) return;
+    let widthPx: number;
+    let heightPx: number;
+    if (observedWidthPx !== undefined && observedHeightPx !== undefined) {
+      widthPx = observedWidthPx;
+      heightPx = observedHeightPx;
+    } else {
+      const rect = this.trackElement?.nativeElement.getBoundingClientRect();
+      widthPx = Math.round(rect?.width ?? this.overlayTrackWidthPx);
+      // The element gets a changed height only once Angular renders it.
+      heightPx = Math.round(
+        this.state?.layout.trackHeightPx ||
+          rect?.height ||
+          this.overlayTrackHeightPx,
+      );
+    }
+    const widthChanged = widthPx > 0 && widthPx !== this.overlayTrackWidthPx;
+    if (widthPx > 0) this.overlayTrackWidthPx = widthPx;
+    if (heightPx > 0) this.overlayTrackHeightPx = heightPx;
+    if (!(this.overlayTrackWidthPx > 0) || !(this.overlayTrackHeightPx > 0)) {
+      return;
+    }
+    if (
+      forceProject ||
+      widthChanged ||
+      this.projectedMarkers === EMPTY_PROJECTED_MARKERS
+    ) {
+      this.projectedMarkers = projectMinimapMarkers(
+        this.annotationMarkers,
+        this.dataStartUs,
+        this.dataEndUs,
+        this.overlayTrackWidthPx,
+      );
+    }
+    this.drawOverlayCanvas(this.overlayTrackWidthPx, this.overlayTrackHeightPx);
+  }
+
+  private drawOverlayCanvas(widthPx: number, heightPx: number): void {
+    const canvas = this.overlayCanvasEl;
+    if (!canvas) return;
+    const ctx = this.overlayCtx ?? canvas.getContext('2d') ?? undefined;
+    if (!ctx) return;
+    this.overlayCtx = ctx;
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const targetW = Math.round(widthPx * dpr);
+    const targetH = Math.round(heightPx * dpr);
+    if (
+      this.overlayCanvasPixelWidth !== targetW ||
+      this.overlayCanvasPixelHeight !== targetH
+    ) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      this.overlayCanvasPixelWidth = targetW;
+      this.overlayCanvasPixelHeight = targetH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, widthPx, heightPx);
+    drawMinimapOverlayMarkers(
+      ctx,
+      this.projectedMarkers,
+      widthPx,
+      heightPx,
+      this.cachedOverlayColors,
+    );
   }
 }

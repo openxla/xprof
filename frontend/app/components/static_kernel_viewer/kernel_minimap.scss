@@ -365,6 +365,15 @@
   }
 }
 
+.minimap-overlay-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+
 // The lens and its handles use the canvas foreground (guaranteed 3:1 against
 // the canvas background) instead of a fixed accent, so they stay crisp on
 // every palette and never blend into same-hue event colors. A background

@@ -174,6 +174,13 @@
         aria-hidden="true"
       ></div>
 
+      <canvas
+        *ngIf="hasOverlayCanvas"
+        #overlayCanvas
+        class="minimap-overlay-canvas"
+        aria-hidden="true"
+      ></canvas>
+
       <div
         class="minimap-lens"
         [class.dragging]="isDragging && dragMode === 'pan'"

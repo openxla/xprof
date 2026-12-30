@@ -143,6 +143,7 @@ wasm_cc_library(
         "timeline_mip_renderer.cc",
         "timeline_player_sync.cc",
         "timeline_schedule_sync.cc",
+        "timeline_temporary_highlight.cc",
     ],
     hdrs = [
         "timeline.h",
@@ -304,8 +305,26 @@ cc_test(
     name = "timeline_event_lookup_test",
     srcs = ["timeline_event_lookup_test.cc"],
     deps = [
+        ":constants",
         ":timeline",
         "@com_google_googletest//:gtest_main",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+    ],
+)
+
+cc_test(
+    name = "timeline_temporary_highlight_test",
+    srcs = ["timeline_temporary_highlight_test.cc"],
+    deps = [
+        ":constants",
+        ":time_range",
+        ":timeline",
+        ":timeline_test_fixture",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:event_data",
         "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
     ],
 )

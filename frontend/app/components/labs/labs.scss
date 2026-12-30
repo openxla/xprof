@@ -1398,6 +1398,50 @@
         align-items: center;
         justify-content: center;
 
+        .active-chart-state {
+          width: 100%;
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+
+          .active-chart-title {
+            margin: 0 0 16px 0;
+            font-size: 13px;
+            font-weight: 600;
+            color: #202124;
+          }
+
+          .active-chart-bars {
+            width: 100%;
+            height: 240px;
+            border-left: 1px solid #dadce0;
+            border-bottom: 1px solid #dadce0;
+            position: relative;
+            display: flex;
+            align-items: flex-end;
+            justify-content: space-around;
+            padding-top: 20px;
+          }
+
+          .active-chart-bar {
+            width: 24px;
+            background-color: #c2e7ff;
+            border-top: 2px solid #0b57d0;
+            border-radius: 4px 4px 0 0;
+          }
+
+          .active-chart-axis {
+            width: 100%;
+            display: flex;
+            justify-content: space-between;
+            font-size: 10px;
+            color: #5f6368;
+            margin-top: 8px;
+          }
+        }
+
         .default-chart-state {
           text-align: center;
           display: flex;
@@ -1436,5 +1480,380 @@
   }
   to {
     transform: rotate(360deg);
+  }
+}
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .labs-header {
+    .header-left {
+      h1 {
+        color: var(--mat-sys-on-surface);
+      }
+
+      p,
+      .labs-back-btn {
+        color: var(--mat-sys-on-surface-variant);
+      }
+    }
+
+    .header-right {
+      .labs-create-btn,
+      .playground-review-btn {
+        color: var(--mat-sys-on-primary);
+      }
+
+      .playground-draft-btn {
+        background-color: var(--mat-sys-surface-container-high);
+        border-color: var(--mat-sys-outline-variant);
+        color: var(--mat-sys-on-surface);
+      }
+
+      .playground-discard-btn:hover {
+        color: var(--mat-sys-error);
+        background-color: var(--mat-sys-error-container);
+      }
+    }
+  }
+
+  .labs-view,
+  .create-tool-view {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .labs-view {
+    .labs-tabs {
+      background-color: var(--mat-sys-surface-container);
+      border-bottom-color: var(--mat-sys-outline-variant);
+
+      .labs-tab-btn {
+        color: var(--mat-sys-on-surface-variant);
+
+        &:hover {
+          color: var(--mat-sys-on-surface);
+        }
+
+        &.active {
+          border-bottom-color: var(--mat-sys-primary);
+          color: var(--mat-sys-primary);
+        }
+      }
+    }
+
+    .search-filter-bar {
+      background-color: var(--mat-sys-surface-container-low);
+      border-bottom-color: var(--mat-sys-outline-variant);
+
+      .market-filter-chips .filter-chip {
+        background-color: var(--mat-sys-surface-container-high);
+        border-color: var(--mat-sys-outline-variant);
+        color: var(--mat-sys-on-surface-variant);
+
+        &:hover {
+          background-color: var(--mat-sys-surface-container-highest);
+          color: var(--mat-sys-on-surface);
+        }
+
+        &.active {
+          background-color: var(--mat-sys-primary-container);
+          border-color: transparent;
+          color: var(--mat-sys-on-primary-container);
+        }
+      }
+
+      .controls-right {
+        .search-container {
+          ::ng-deep .market-search-form-field [class*='mat-mdc-text-field-wrapper'] {
+            background-color: var(--mat-sys-surface-container-high);
+            border-color: var(--mat-sys-outline-variant);
+
+            &:hover:not(:focus-within) {
+              background-color: var(--mat-sys-surface-container-highest);
+            }
+
+            &:focus-within {
+              background-color: var(--mat-sys-surface-container-lowest);
+              border-color: var(--mat-sys-primary);
+            }
+          }
+
+          ::ng-deep .market-search-form-field [class*='mat-mdc-form-field-icon-prefix'] {
+            color: var(--mat-sys-on-surface-variant);
+          }
+
+          .market-search-input {
+            color: var(--mat-sys-on-surface);
+
+            &::placeholder {
+              color: var(--mat-sys-on-surface-variant);
+            }
+          }
+
+          .market-search-clear-btn:hover {
+            color: var(--mat-sys-on-surface);
+          }
+        }
+
+        .view-toggle-group {
+          background-color: var(--mat-sys-surface-container-high);
+          border-color: var(--mat-sys-outline-variant);
+
+          button {
+            color: var(--mat-sys-on-surface-variant);
+
+            &.active {
+              background-color: var(--mat-sys-surface-container-lowest);
+              color: var(--mat-sys-primary);
+            }
+          }
+        }
+      }
+    }
+
+    .tabs-content-container {
+      background-color: var(--mat-sys-surface-container-low);
+
+      .search-results-header h4 {
+        color: var(--mat-sys-on-surface);
+      }
+
+      .labs-tab-panel.list-view .labs-table-header {
+        background-color: var(--mat-sys-surface-container-high);
+        border-bottom-color: var(--mat-sys-outline-variant);
+        color: var(--mat-sys-on-surface-variant);
+      }
+
+      .labs-tab-panel.grid-view,
+      .labs-tab-panel.list-view {
+        .labs-tool-card {
+          border-color: var(--mat-sys-outline-variant);
+
+          .card-top {
+            .card-title {
+              color: var(--mat-sys-on-surface);
+            }
+
+            .card-desc {
+              color: var(--mat-sys-on-surface-variant);
+            }
+          }
+
+          &:hover .card-top .card-title {
+            color: var(--mat-sys-primary);
+          }
+
+          .governance-metadata {
+            border-top-color: var(--mat-sys-outline-variant);
+            color: var(--mat-sys-on-surface-variant);
+
+            .card-owner {
+              color: var(--mat-sys-on-surface);
+            }
+
+            .card-buganizer {
+              color: var(--mat-sys-primary);
+            }
+
+            .card-lifecycle-container .card-lifecycle-text {
+              &.curated {
+                color: var(--mat-sys-success);
+              }
+
+              &.incubation {
+                color: var(--mat-sys-warning);
+              }
+
+              &.community {
+                color: var(--mat-sys-secondary);
+              }
+            }
+
+            .mau-text {
+              color: var(--mat-sys-on-surface-variant);
+            }
+          }
+
+          .card-actions {
+            border-top-color: var(--mat-sys-outline-variant);
+
+            .launch-btn {
+              color: var(--mat-sys-on-primary);
+            }
+
+            .card-more-btn {
+              color: var(--mat-sys-on-surface-variant);
+
+              &:hover {
+                color: var(--mat-sys-on-surface);
+                background-color: color-mix(
+                  in srgb,
+                  var(--mat-sys-on-surface) 8%,
+                  transparent
+                );
+              }
+            }
+          }
+        }
+      }
+
+      .empty-state {
+        h4 {
+          color: var(--mat-sys-on-surface);
+        }
+
+        p {
+          color: var(--mat-sys-on-surface-variant);
+        }
+
+        .empty-icon-box {
+          &.gray {
+            background-color: var(--mat-sys-surface-container-high);
+            color: var(--mat-sys-on-surface-variant);
+          }
+
+          &.blue {
+            background-color: var(--mat-sys-primary-container);
+            color: var(--mat-sys-on-primary-container);
+          }
+
+          &.amber {
+            background-color: var(--mat-sys-warning-container);
+            color: var(--mat-sys-on-warning-container);
+          }
+        }
+      }
+    }
+  }
+
+  .create-tool-view {
+    .warning-banner {
+      background-color: var(--mat-sys-warning-container);
+      border-color: var(--mat-sys-warning);
+      color: var(--mat-sys-on-warning-container);
+
+      mat-icon {
+        color: var(--mat-sys-warning);
+      }
+    }
+
+    .playground-grid .playground-panel {
+      .panel-header {
+        border-bottom-color: var(--mat-sys-outline-variant);
+        color: var(--mat-sys-on-surface-variant);
+
+        .header-actions .playground-status {
+          color: var(--mat-sys-success);
+        }
+      }
+
+      ::ng-deep .playground-code-form-field:not(.mat-form-field-disabled)
+        [class*='mdc-notched-outline__'],
+      ::ng-deep .playground-ai-form-field:not(.mat-form-field-disabled)
+        [class*='mdc-notched-outline__'] {
+        border-color: var(--mat-sys-outline-variant);
+      }
+
+      ::ng-deep .playground-code-form-field:not(.mat-form-field-disabled):not(
+          .mat-focused
+        ):hover
+        [class*='mdc-notched-outline__'],
+      ::ng-deep .playground-ai-form-field:not(.mat-form-field-disabled):not(
+          .mat-focused
+        ):hover
+        [class*='mdc-notched-outline__'] {
+        border-color: var(--mat-sys-on-surface);
+      }
+
+      ::ng-deep .playground-code-form-field.mat-focused:not(
+          .mat-form-field-disabled
+        )
+        [class*='mdc-notched-outline__'],
+      ::ng-deep .playground-ai-form-field.mat-focused:not(
+          .mat-form-field-disabled
+        )
+        [class*='mdc-notched-outline__'] {
+        border-color: var(--mat-sys-primary);
+      }
+
+      .code-area {
+        color: var(--mat-sys-on-surface);
+
+        textarea {
+          color: var(--mat-sys-on-surface);
+
+          &::placeholder {
+            color: var(--mat-sys-on-surface-variant);
+          }
+        }
+
+        .ai-spinner {
+          background-color: color-mix(
+            in srgb,
+            var(--mat-sys-surface) 75%,
+            transparent
+          );
+
+          .spinner-content span {
+            color: var(--mat-sys-on-surface-variant);
+          }
+        }
+      }
+
+      .ai-prompt-bar {
+        border-top-color: var(--mat-sys-outline-variant);
+
+        input {
+          background-color: var(--mat-sys-surface-container-high);
+          color: var(--mat-sys-on-surface);
+
+          &::placeholder {
+            color: var(--mat-sys-on-surface-variant);
+          }
+        }
+
+        .ask-ai-btn {
+          color: var(--mat-sys-on-primary);
+        }
+      }
+
+      .chart-container {
+        .active-chart-state {
+          .active-chart-title {
+            color: var(--mat-sys-on-surface);
+          }
+
+          .active-chart-bars {
+            border-left-color: var(--mat-sys-outline-variant);
+            border-bottom-color: var(--mat-sys-outline-variant);
+          }
+
+          .active-chart-bar {
+            background-color: var(--mat-sys-secondary-container);
+            border-top-color: var(--mat-sys-primary);
+          }
+
+          .active-chart-axis {
+            color: var(--mat-sys-on-surface-variant);
+          }
+        }
+
+        .default-chart-state {
+          mat-icon {
+            color: var(--mat-sys-outline);
+          }
+
+          h4 {
+            color: var(--mat-sys-on-surface);
+          }
+
+          p {
+            color: var(--mat-sys-on-surface-variant);
+          }
+        }
+      }
+    }
   }
 }

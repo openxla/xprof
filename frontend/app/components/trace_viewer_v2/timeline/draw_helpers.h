@@ -20,7 +20,7 @@ void DrawCollapseExpandAllIcon(ImDrawList* draw_list, Pixel center_x,
                                Pixel center_y, ImU32 icon_col,
                                bool all_expanded);
 
-// Draws the drag handle icon of a reorderable track: three stacked horizontal
+// Draws the drag handle icon of a reorderable track: four stacked horizontal
 // lines, centered on (center_x, center_y).
 void DrawDragHandleIcon(ImDrawList* draw_list, Pixel center_x, Pixel center_y,
                         ImU32 icon_col);

@@ -1,4 +1,14 @@
 /** CSS for a download hlo component. */
+
+@use '../dark_mode';
+
 .item-container {
   padding: 20px 20px 0;
+}
+
+@include dark_mode.dark-mode {
+  button[mat-raised-button] {
+    background-color: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
+  }
 }

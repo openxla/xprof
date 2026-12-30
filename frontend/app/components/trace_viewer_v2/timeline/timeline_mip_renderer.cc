@@ -3036,6 +3036,7 @@ bool Timeline::CompactTimelineDataToMipOverviewInternal(
 
   const CompactionIndexRemapper remapper =
       CompactionIndexRemapper::Build(&kept.kept_bits, old_n);
+  ++data_epoch_;
   // Materialize all process utilization pyramids before
   // `CompactDenseAndPackedColumns` drops raw events from compacted levels: once
   // any level is compacted, lazy `EnsureProcessUtilizationPyramidForRange`

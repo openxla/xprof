@@ -305,6 +305,12 @@ declare function loadWasmTraceViewerModule(
   options?: object,
 ): Promise<TraceViewerV2Module>;
 
+/**
+ * Whether `RevealEventByIdentity` found the event: exactly one loaded event
+ * matched, none did, or several did and none of them could be preferred.
+ */
+export type EventLookupStatus = 'found' | 'not_found' | 'ambiguous';
+
 declare global {
   interface Window {
     wasmMemoryBytes: number;
@@ -419,6 +425,21 @@ declare global {
    * `SelectAdjacentEvent` in application.cc).
    */
   SelectAdjacentEvent?(opName: string, isOperand: boolean): void;
+  /**
+   * Selects the loaded event with this name, start and duration and brings it
+   * into view without changing the zoom level. A negative `pid` and an empty
+   * `trackName` match any process and any track. Selects nothing if no event
+   * or several events match, and shows no notification then, so the caller is
+   * to tell the user. Registered as a module-level Emscripten function (see
+   * `RevealEventByIdentity` in application.cc).
+   */
+  RevealEventByIdentity?(
+    name: string,
+    startUs: number,
+    durationUs: number,
+    pid: number,
+    trackName: string,
+  ): EventLookupStatus;
   canvas: HTMLCanvasElement;
   callMain(args: string[]): void;
   preinitializedWebGPUDevice: GPUDevice | null;

@@ -1,3 +1,5 @@
+@use '../dark_mode';
+
 :host {
   display: block;
   position: relative;
@@ -230,4 +232,63 @@ canvas:active {
   border: 0;
   border-top: 1px solid #e0e0e0;
   margin: 4px 0;
+}
+
+@include dark_mode.dark-mode {
+  .control-btn,
+  .search-container {
+    background-color: var(--mat-sys-surface-container-high);
+    border-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .control-btn:hover,
+  .search-container.expanded {
+    background-color: var(--mat-sys-surface-container-highest);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .search-container .control-btn,
+  .search-container .control-btn:hover {
+    background-color: transparent;
+    color: var(--mat-sys-on-surface);
+  }
+
+  .search-input,
+  .tooltip-title {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .search-input::placeholder {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .y-axis-label,
+  .x-axis-label,
+  .tooltip-label {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .canvas-container {
+    border-color: var(--mat-sys-outline-variant);
+  }
+
+  .timeline-component-wrapper:fullscreen,
+  .timeline-component-wrapper.fullscreen {
+    background-color: var(--mat-sys-surface);
+  }
+
+  .timeline-tooltip {
+    background-color: var(--mat-sys-surface-container-highest);
+    border-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+
+    a {
+      color: var(--mat-sys-primary);
+    }
+  }
+
+  .tooltip-divider {
+    border-top-color: var(--mat-sys-outline-variant);
+  }
 }

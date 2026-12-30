@@ -38,6 +38,11 @@ $theme: mat.m2-define-light-theme(
 @include mat.all-component-themes($theme);
 @include mat.slide-toggle-theme(map.merge($theme, (density: -5)));
 
+// Opt-in Material 3 bridge for `.xprof-gm3`. Keep it after the legacy themes:
+// where both target the same element with equal specificity, the later wins.
+@include rack-theme.gm3-bridge;
+@include rack-theme.dark-theme-surfaces;
+
 // Use none instead of contain to eliminate rubber-band bounce as well as
 // scroll chaining. Tradeoff: this disables two-finger horizontal trackpad
 // swipe-to-navigate back/forward.

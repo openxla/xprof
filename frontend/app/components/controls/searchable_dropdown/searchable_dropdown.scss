@@ -83,3 +83,45 @@ mat-form-field {
 .select-trigger-content .option-secondary-label {
   max-width: min(320px, 50%);
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
+  --mat-select-panel-background-color: var(--mat-sys-surface-container);
+  --mat-option-label-text-color: var(--mat-sys-on-surface);
+  --mat-option-selected-state-label-text-color: var(
+    --mat-sys-on-secondary-container
+  );
+  --mat-option-selected-state-layer-color: var(--mat-sys-secondary-container);
+  --mat-option-hover-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 8%,
+    transparent
+  );
+  --mat-option-focus-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 12%,
+    transparent
+  );
+  // stylelint-enable ng-components/use-material-overrides
+
+  .search-box {
+    border-color: var(--mat-sys-outline-variant);
+  }
+
+  .search-input {
+    color: var(--mat-sys-on-surface);
+    caret-color: var(--mat-sys-primary);
+
+    &::placeholder {
+      color: var(--mat-sys-on-surface-variant);
+    }
+  }
+
+  .search-icon,
+  .no-matches {
+    color: var(--mat-sys-on-surface-variant);
+  }
+}

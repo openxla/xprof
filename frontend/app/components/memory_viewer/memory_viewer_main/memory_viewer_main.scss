@@ -1,6 +1,7 @@
 /** CSS for a memory viewer main component. */
 
 @use 'frontend/app/styles/common';
+@use '../dark_mode';
 
 :host {
   display: block;
@@ -33,5 +34,19 @@
 
 .heap-chart-header {
   margin: 20px;
+}
+
+@include dark_mode.dark-mode {
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  .sub-title {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .control-title,
+  .description {
+    color: var(--mat-sys-on-surface-variant);
+  }
 }
 

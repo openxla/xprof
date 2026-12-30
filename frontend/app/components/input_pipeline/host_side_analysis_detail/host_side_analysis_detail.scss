@@ -38,3 +38,117 @@ mat-expansion-panel:not(.mat-expanded) mat-expansion-panel-header:hover {
 .column-chart, .recommendations {
   color: common.$content-primary-color;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']),
+:host-context([data-theme='dark']) {
+  color: var(--mat-sys-on-surface);
+
+  .mat-headline,
+  .mat-title,
+  p,
+  .column-chart,
+  .recommendations {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .section-container {
+    border-bottom-color: var(--mat-sys-outline-variant);
+  }
+
+  mat-expansion-panel {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+    border: 1px solid var(--mat-sys-outline-variant);
+  }
+
+  mat-expansion-panel-header {
+    background-color: transparent;
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-expansion-panel-header.cdk-keyboard-focused,
+  mat-expansion-panel:not(.mat-expanded) mat-expansion-panel-header:hover {
+    /* stylelint-disable-next-line declaration-no-important -- overrides light focus/hover rule */
+    background-color: var(--mat-sys-surface-container-high) !important;
+  }
+
+  mat-panel-title {
+    color: var(--mat-sys-on-surface);
+  }
+
+  ::ng-deep {
+    .recommendations a {
+      color: var(--mat-sys-primary);
+    }
+
+    .mat-expansion-indicator::after {
+      color: var(--mat-sys-on-surface-variant);
+      border-color: var(--mat-sys-on-surface-variant);
+    }
+
+    .mat-expansion-indicator svg {
+      fill: var(--mat-sys-on-surface-variant);
+    }
+
+    svg text {
+      fill: var(--mat-sys-on-surface);
+    }
+
+    svg rect[fill='#cccccc'],
+    svg rect[fill='#ebebeb'] {
+      fill: var(--mat-sys-outline-variant);
+    }
+
+    svg rect[fill='#333333'] {
+      fill: var(--mat-sys-outline);
+    }
+
+    svg g.google-visualization-tooltip path,
+    svg g.google-visualization-tooltip rect {
+      fill: var(--mat-sys-surface-container-high);
+      stroke: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-tooltip {
+      background-color: var(--mat-sys-surface-container-high);
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-table {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-tr-head,
+    .google-chart-table-header-cell {
+      background-color: var(--mat-sys-surface-container);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-even,
+    .google-visualization-table-tr-odd,
+    .google-chart-table-table-cell {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-over,
+    .google-visualization-table-tr-over .google-chart-table-table-cell {
+      background-color: var(--mat-sys-surface-container-high);
+    }
+
+    .google-visualization-table-tr-sel,
+    .google-visualization-table-tr-sel .google-chart-table-table-cell {
+      background-color: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+    }
+  }
+}

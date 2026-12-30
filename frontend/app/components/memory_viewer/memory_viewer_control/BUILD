@@ -33,6 +33,7 @@ sass_binary(
     # stack = True,
     sourcemap = False,
     deps = [
+        "@org_xprof//frontend/app/components/memory_viewer:dark_mode",
         "@org_xprof//frontend/app/styles:common",
     ],
 )

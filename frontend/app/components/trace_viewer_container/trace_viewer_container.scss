@@ -933,7 +933,9 @@ canvas.emscripten {
   max-width: 480px;
   margin: 0;
   padding: 0;
-  transition: flex-basis 200ms cubic-bezier(0.2, 0, 0, 1);
+  @media (prefers-reduced-motion: no-preference) {
+    transition: flex-basis 200ms cubic-bezier(0.2, 0, 0, 1);
+  }
 
   &:focus-within,
   &.has-query {
@@ -1890,9 +1892,13 @@ button.overflow-menu-btn.mat-mdc-icon-button {
           fill: #fff;
           stroke: #ccc;
           stroke-width: 1.5;
-          transition:
-            fill 100ms ease,
-            stroke 100ms ease;
+
+          @media (prefers-reduced-motion: no-preference) {
+            transition:
+              fill 100ms ease,
+              stroke 100ms ease,
+              stroke-width 100ms ease;
+          }
         }
 
         &.clickable {
@@ -1920,19 +1926,13 @@ button.overflow-menu-btn.mat-mdc-icon-button {
 
         &.clickable:hover .diagram-node,
         &.clickable:focus-visible .diagram-node {
-          fill: #ffe066;
           stroke: #ffc107;
-          stroke-width: 2;
-        }
-
-        &.selected-node.clickable:hover .diagram-node,
-        &.selected-node.clickable:focus-visible .diagram-node {
-          fill: #ffe066;
-          stroke: #007bff;
-          stroke-width: 2;
+          stroke-width: 2.5;
         }
 
         &.non-clickable {
+          cursor: not-allowed;
+
           .diagram-node {
             stroke-dasharray: 4 2;
           }

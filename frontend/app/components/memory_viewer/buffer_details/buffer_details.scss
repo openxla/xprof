@@ -1,6 +1,7 @@
 /** CSS for a buffer details view component. */
 
 @use 'frontend/app/styles/common';
+@use '../dark_mode';
 
 :host {
   display: block;
@@ -61,4 +62,30 @@ mat-card {
 .title {
   font-weight: 500;
   margin-bottom: 4px;
+}
+
+@include dark_mode.dark-mode {
+  mat-card {
+    background-color: var(--mat-sys-surface-container-low);
+    border-top-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .info-header-title,
+  .info-content {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .info-header-subheader {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  a {
+    color: var(--mat-sys-primary);
+  }
+
+  button[mat-stroked-button]:not(:disabled) {
+    color: var(--mat-sys-primary);
+    border-color: var(--mat-sys-outline);
+  }
 }

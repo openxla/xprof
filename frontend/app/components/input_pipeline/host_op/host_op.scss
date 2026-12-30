@@ -1,3 +1,64 @@
 /** CSS for a host-op section view component. */
 
 @use 'frontend/app/styles/common';
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']),
+:host-context([data-theme='dark']) {
+  color: var(--mat-sys-on-surface);
+
+  .mat-headline,
+  td {
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-divider {
+    border-top-color: var(--mat-sys-outline-variant);
+  }
+
+  mat-form-field {
+    // stylelint-disable ng-components/use-material-overrides -- Dark-mode token bindings without Sass theme dep
+    --mat-form-field-filled-container-color: var(--mat-sys-surface-container-highest);
+    --mat-form-field-filled-input-text-color: var(--mat-sys-on-surface);
+    --mat-form-field-filled-active-indicator-color: var(--mat-sys-outline);
+    --mat-form-field-filled-hover-active-indicator-color: var(--mat-sys-on-surface);
+    --mat-form-field-state-layer-color: var(--mat-sys-on-surface);
+    --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+    --mat-select-enabled-arrow-color: var(--mat-sys-on-surface);
+    // stylelint-enable ng-components/use-material-overrides
+  }
+
+  ::ng-deep {
+    svg rect[fill='#ffffff'] {
+      fill: transparent;
+    }
+
+    svg text {
+      fill: var(--mat-sys-on-surface);
+    }
+
+    svg rect[fill='#cccccc'],
+    svg rect[fill='#ebebeb'] {
+      fill: var(--mat-sys-outline-variant);
+    }
+
+    svg rect[fill='#333333'] {
+      fill: var(--mat-sys-outline);
+    }
+
+    svg g.google-visualization-tooltip path,
+    svg g.google-visualization-tooltip rect {
+      fill: var(--mat-sys-surface-container-high);
+      stroke: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-tooltip {
+      background-color: var(--mat-sys-surface-container-high);
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+  }
+}

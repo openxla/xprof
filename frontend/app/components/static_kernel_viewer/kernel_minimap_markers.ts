@@ -206,6 +206,20 @@ export const EMPTY_PROJECTED_MARKERS: ProjectedMinimapMarkers = Object.freeze({
   rangeBands: Object.freeze([]),
 });
 
+/** Returns the stable overlay target key for a projected point/cluster. */
+export function clusterHitTargetId(
+  cluster: Pick<ProjectedMarkerCluster, 'id'>,
+): string {
+  return `cluster:${cluster.id}`;
+}
+
+/** Returns the stable overlay target key for a projected range band. */
+export function rangeBandHitTargetId(
+  band: Pick<ProjectedRangeBand, 'id'>,
+): string {
+  return `range:${band.id}`;
+}
+
 interface ProjectedPoint {
   readonly xPx: number;
   readonly startUs: number;

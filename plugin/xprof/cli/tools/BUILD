@@ -98,6 +98,21 @@ py_library(
 )
 
 py_library(
+    name = "check_trace_quality_tool",
+    srcs = ["check_trace_quality_tool.py"],
+    # type_checking = True,
+    visibility = [
+        "//plugin/xprof:__subpackages__",
+    ],
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:trace_quality",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+    ],
+)
+
+py_library(
     name = "get_overview_tool",
     srcs = ["get_overview_tool.py"],
     # type_checking = True,
@@ -143,6 +158,21 @@ py_library(
     deps = [
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xprof_client",
+    ],
+)
+
+py_library(
+    name = "get_op_categories_tool",
+    srcs = ["get_op_categories_tool.py"],
+    # type_checking = True,
+    visibility = [
+        "//plugin/xprof:__subpackages__",
+    ],
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
     ],
 )
 

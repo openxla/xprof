@@ -113,6 +113,9 @@ analyze_async_overlap_tool = _LazyModuleProxy(
 check_host_boundness_tool = _LazyModuleProxy(
     "xprof.cli.tools.check_host_boundness_tool"
 )
+check_trace_quality_tool = _LazyModuleProxy(
+    "xprof.cli.tools.check_trace_quality_tool"
+)
 detect_layout_mismatch_copies_tool = _LazyModuleProxy(
     "xprof.cli.tools.detect_layout_mismatch_copies_tool"
 )
@@ -147,6 +150,9 @@ get_llo_debug_string_tool = _LazyModuleProxy(
 )
 get_memory_profile_tool = _LazyModuleProxy(
     "xprof.cli.tools.get_memory_profile_tool"
+)
+get_op_categories_tool = _LazyModuleProxy(
+    "xprof.cli.tools.get_op_categories_tool"
 )
 get_overview_tool = _LazyModuleProxy("xprof.cli.tools.get_overview_tool")
 get_peak_allocations_tool = _LazyModuleProxy(
@@ -224,12 +230,13 @@ def cli_main() -> dict[str, Any]:
     A dictionary of tool names to functions.
   """
   return {
-      # 48 Core Tools (Available in every build):
+      # 50 Core Tools (Available in every build):
       # keep-sorted start
       "aggregate_xplane_events": xplane_tools.aggregate_xplane_events,
       "analyze_async_overlap": analyze_async_overlap_tool.analyze_async_overlap,
       "check_host_boundness": check_host_boundness_tool.check_host_boundness,
       "check_kernel_profiling": xplane_tools.inspect_capture,
+      "check_trace_quality": check_trace_quality_tool.check_trace_quality,
       "compute_utilization": get_kernel_utilization_tool.get_kernel_utilization,
       "detect_layout_mismatch_copies": (
           detect_layout_mismatch_copies_tool.detect_layout_mismatch_copies
@@ -271,6 +278,7 @@ def cli_main() -> dict[str, Any]:
           llo_static_analysis_tool.get_llo_static_analysis
       ),
       "get_memory_profile": get_memory_profile_tool.get_memory_profile,
+      "get_op_categories": get_op_categories_tool.get_op_categories,
       "get_overview": get_overview_tool.get_overview,
       "get_peak_allocations": get_peak_allocations_tool.get_peak_allocations,
       "get_perf_counters": get_perf_counters_tool.get_perf_counters,

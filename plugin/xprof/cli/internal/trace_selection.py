@@ -59,6 +59,7 @@ _DEFAULT_TRAITS = ToolTraits()
 TOOL_TRAITS: types.MappingProxyType[str, ToolTraits] = types.MappingProxyType({
     # keep-sorted start
     "aggregate_xplane_events": ToolTraits(combine="summed"),
+    "check_trace_quality": ToolTraits(combine="summed"),
     "create_events_db": ToolTraits(single_trace=True),
     "events_db_info": ToolTraits(single_trace=True),
     "events_db_top_ops": ToolTraits(single_trace=True),
@@ -74,6 +75,7 @@ TOOL_TRAITS: types.MappingProxyType[str, ToolTraits] = types.MappingProxyType({
     "get_llo_analysis": ToolTraits(single_trace=True),
     "get_llo_debug_string": ToolTraits(single_trace=True),
     "get_memory_profile": ToolTraits(single_trace=True),
+    "get_op_categories": ToolTraits(combine="summed"),
     "get_overview": ToolTraits(
         step_time_fields=(
             "steptime_ms_average",

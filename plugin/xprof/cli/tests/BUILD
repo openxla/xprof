@@ -141,6 +141,38 @@ py_test(
 )
 
 py_test(
+    name = "trace_quality_test",
+    srcs = ["trace_quality_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal:trace_quality",
+        "//plugin/xprof/cli/internal:trace_quality_steps",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "check_trace_quality_tool_test",
+    srcs = ["check_trace_quality_tool_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "//plugin/xprof/cli/tools:check_trace_quality_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
     name = "get_memory_profile_tool_test",
     srcs = ["get_memory_profile_tool_test.py"],
     # type_checking = False,
@@ -149,6 +181,59 @@ py_test(
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:get_memory_profile_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_library(
+    name = "op_category_test_utils",
+    testonly = True,
+    srcs = ["op_category_test_utils.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+    ],
+)
+
+py_test(
+    name = "hlo_op_loader_test",
+    srcs = ["hlo_op_loader_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "op_category_test",
+    srcs = ["op_category_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:hlo_op_loader",
+        "//plugin/xprof/cli/internal:op_category",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "get_op_categories_tool_test",
+    srcs = ["get_op_categories_tool_test.py"],
+    # type_checking = True,
+    deps = [
+        ":op_category_test_utils",
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:op_category",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "//plugin/xprof/cli/tools:get_op_categories_tool",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],

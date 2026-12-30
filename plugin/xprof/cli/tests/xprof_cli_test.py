@@ -1119,6 +1119,14 @@ class XProfCliTest(parameterized.TestCase):
     self.assertFalse(hasattr(get_kernel_stats_tool, 'get_avg_step_time'))
     self.assertFalse(hasattr(get_kernel_stats_tool, 'compute_avg_step_time'))
 
+  def test_get_op_categories_is_registered(self):
+    self.assertIn('get_op_categories', xprof_cli.cli_main())
+    self.assertIn('get_op_categories', server._CLI_SUBCOMMANDS)
+
+  def test_check_trace_quality_is_registered(self):
+    self.assertIn('check_trace_quality', xprof_cli.cli_main())
+    self.assertIn('check_trace_quality', server._CLI_SUBCOMMANDS)
+
   @mock.patch.object(
       get_hlo_stats_tool,
       'get_hlo_stats',

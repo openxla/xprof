@@ -328,6 +328,7 @@ py_test(
     deps = [
         "//plugin/xprof:server",
         "//plugin/xprof/cli:xprof_cli_lib",
+        "//plugin/xprof/cli/internal:remote_trace",
         "//plugin/xprof/cli/internal:trace_selection",
         "//plugin/xprof/cli/tools:get_hlo_stats_tool",
         "//plugin/xprof/cli/tools:get_kernel_stats_tool",
@@ -351,6 +352,18 @@ py_test(
         "//plugin/xprof/cli/tools:get_utilization_viewer_tool",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "remote_trace_test",
+    srcs = ["remote_trace_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:remote_trace",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+        "@pypi//etils",
     ],
 )
 

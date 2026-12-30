@@ -16,6 +16,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from xprof import server
 from xprof.cli import xprof_cli
+from xprof.cli.internal import remote_trace
 from xprof.cli.internal import trace_selection
 from xprof.cli.tools import get_hlo_stats_tool
 from xprof.cli.tools import get_kernel_stats_tool
@@ -55,6 +56,24 @@ def _dummy_tool_with_limit(session_id: str, limit: int = 10):
 def _dummy_tool_session_only(session_id: str):
   """A tool whose only parameter is a required session arg."""
   return {'session_id': session_id}
+
+
+_LLO_DATA_ABSENT_PAYLOAD = {
+    'status': 'UNAVAILABLE',
+    'reason': 'LLO_DATA_ABSENT',
+    'error': 'LLO trace data is not available in this session.',
+}
+
+
+def _payload_tool(session_id: str, status: str = '') -> str:
+  """A tool that returns a JSON payload with the given `status`."""
+  del session_id
+  if status == 'UNAVAILABLE':
+    return json.dumps(_LLO_DATA_ABSENT_PAYLOAD, indent=2)
+  payload: dict[str, Any] = {'rows': [1, 2]}
+  if status:
+    payload['status'] = status
+  return json.dumps(payload, indent=2)
 
 
 class XProfCliTest(parameterized.TestCase):
@@ -174,6 +193,98 @@ class XProfCliTest(parameterized.TestCase):
     xprof_cli.main([])
     mock_fire.assert_called_once_with(mock.ANY, command=None, name='xprof')
     self.assertIsInstance(mock_fire.call_args[0][0], xprof_cli.XProfCli)
+
+  @parameterized.named_parameters(
+      ('unset', {}, '3'),
+      ('user_value_kept', {'TF_CPP_MIN_LOG_LEVEL': '0'}, '0'),
+  )
+  def test_native_log_level_default(self, environ, expected_level):
+    xprof_cli._set_native_log_level_default(environ)
+    self.assertEqual(environ['TF_CPP_MIN_LOG_LEVEL'], expected_level)
+
+  @parameterized.named_parameters(
+      ('tool', ['get_overview', 'session_1'], True),
+      ('dashed_tool', ['get-overview', 'session_1'], True),
+      ('server', ['server', '--logdir=/tmp'], False),
+      ('bare_flags', ['--logdir=/tmp'], False),
+      ('no_args', [], False),
+  )
+  def test_is_tool_command(self, command, expected):
+    self.assertEqual(
+        xprof_cli._is_tool_command(command, {'get_overview'}), expected
+    )
+
+  def test_registration_does_not_load_tool_modules(self):
+    tool = mock.MagicMock(__name__='lazy_tool')
+    type(tool).__doc__ = mock.PropertyMock(side_effect=AssertionError('loaded'))
+
+    lazy_tool = xprof_cli._LazyWrappedTool(tool)
+    cli_class = type('Cli', (), {'lazy_tool': lazy_tool})
+
+    self.assertEqual(
+        (
+            getattr(cli_class, 'lazy_tool'),
+            getattr(cli_class(), 'lazy_tool'),
+        ),
+        (lazy_tool, lazy_tool),
+    )
+
+  def test_tools_are_registered_as_lazy_descriptors(self):
+    # Read the class dict directly so that no descriptor runs and no tool
+    # module loads. A `staticmethod` wrapper here would read each tool's
+    # `__doc__` at import time.
+    for name in xprof_cli._TOOLS:
+      with self.subTest(name=name):
+        self.assertIsInstance(
+            xprof_cli.XProfCli.__dict__[name], xprof_cli._LazyWrappedTool
+        )
+
+  @parameterized.named_parameters(
+      ('tool', ['xprof', 'get_llo_analysis', 'session_1'], '3'),
+      (
+          'alias_before_tool',
+          ['xprof', '--session_dir=/tmp/trace', 'get_llo_analysis'],
+          '3',
+      ),
+  )
+  def test_main_sets_native_log_level_before_tool_runs(self, argv, expected):
+    levels_seen_by_tool = []
+
+    def recording_tool(session_id: str = ''):
+      del session_id
+      levels_seen_by_tool.append(os.environ.get('TF_CPP_MIN_LOG_LEVEL'))
+      return '{}'
+
+    clean_environ = {
+        key: value
+        for key, value in os.environ.items()
+        if key != 'TF_CPP_MIN_LOG_LEVEL'
+    }
+    with (
+        mock.patch.dict(os.environ, clean_environ, clear=True),
+        mock.patch.object(
+            xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(recording_tool)
+        ),
+        mock.patch.object(sys, 'stdout', io.StringIO()),
+    ):
+      xprof_cli.main(argv)
+
+    self.assertEqual(levels_seen_by_tool, [expected])
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=False)
+  @mock.patch.object(server, server.start_server.__name__, autospec=True)
+  def test_main_server_keeps_native_log_level(self, mock_start_server, _):
+    clean_environ = {
+        key: value
+        for key, value in os.environ.items()
+        if key != 'TF_CPP_MIN_LOG_LEVEL'
+    }
+    with mock.patch.dict(os.environ, clean_environ, clear=True):
+      xprof_cli.main(['xprof', 'server', '--logdir=/tmp/log'])
+      level = os.environ.get('TF_CPP_MIN_LOG_LEVEL')
+
+    mock_start_server.assert_called_once()
+    self.assertIsNone(level)
 
   @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=False)
   @mock.patch.object(server, server.start_server.__name__, autospec=True)
@@ -848,6 +959,54 @@ class XProfCliTest(parameterized.TestCase):
     self.assertEqual(payload['reason'], 'INTERNAL_ERROR')
     mock_stderr.write.assert_called()
 
+  @parameterized.named_parameters(
+      ('unavailable', 'UNAVAILABLE'),
+      ('error', 'ERROR'),
+      ('lowercase_error', 'error'),
+  )
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_failed_payload_exits_failed_precondition(self, status):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      with self.assertRaises(SystemExit) as cm:
+        xprof_cli.main(
+            ['xprof', 'get_llo_analysis', 'session_1', f'--status={status}']
+        )
+    self.assertEqual(cm.exception.code, xprof_cli.EXIT_CODE_FAILED_PRECONDITION)
+    self.assertEqual(json.loads(stdout_buf.getvalue())['status'], status)
+
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_llo_data_absent_prints_full_payload(self):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      with self.assertRaises(SystemExit):
+        xprof_cli.main(
+            ['xprof', 'get_llo_analysis', 'session_1', '--status=UNAVAILABLE']
+        )
+    self.assertEqual(
+        json.loads(stdout_buf.getvalue()), _LLO_DATA_ABSENT_PAYLOAD
+    )
+
+  @parameterized.named_parameters(
+      ('no_status', []),
+      ('success', ['--status=success']),
+      ('saved_to_file', ['--status=SAVED_TO_FILE']),
+      ('no_data', ['--status=NO_DATA']),
+      ('non_string_status', ['--status=[1]']),
+  )
+  @mock.patch.object(
+      xprof_cli.XProfCli, 'get_llo_analysis', staticmethod(_payload_tool)
+  )
+  def test_main_other_payload_does_not_exit(self, status_flags):
+    stdout_buf = io.StringIO()
+    with mock.patch.object(sys, 'stdout', stdout_buf):
+      xprof_cli.main(['xprof', 'get_llo_analysis', 'session_1', *status_flags])
+    self.assertEqual(json.loads(stdout_buf.getvalue())['rows'], [1, 2])
+
   def test_empty_session_id_raises_value_error(self):
     """Ensures empty session_id is rejected with ValueError."""
     def dummy_tool(session_id: str):
@@ -900,6 +1059,228 @@ class XProfCliTest(parameterized.TestCase):
     # The wrapper serializes dict results to JSON.
     self.assertEqual(json.loads(result)['session_id'], logdir.full_path)
     mock_set_logdir.assert_called_once_with(logdir.full_path)
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_remote_session_uses_staged_local_copy(self, _):
+    local_run = self.create_tempdir()
+    local_run.create_file('host.xplane.pb')
+    staged = remote_trace.StagedInputs(logdir=None, session=local_run.full_path)
+    wrapped = xprof_cli._wrap_with_logdir(_dummy_tool_session_only)
+    with mock.patch.object(
+        remote_trace, 'stage_inputs', autospec=True, return_value=staged
+    ) as mock_stage:
+      result = wrapped('gs://bucket/run/')
+
+    mock_stage.assert_called_once_with(None, 'gs://bucket/run/')
+    self.assertEqual(json.loads(result)['session_id'], local_run.full_path)
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_session_in_later_positional_slot_is_staged(self, _):
+    local_run = self.create_tempdir()
+    local_run.create_file('host.xplane.pb')
+
+    def tool_with_two_sessions(source: Any = None, session_id: Any = None):
+      return json.dumps({'source': source, 'session_id': session_id})
+
+    staged = remote_trace.StagedInputs(logdir=None, session=local_run.full_path)
+    wrapped = xprof_cli._wrap_with_logdir(tool_with_two_sessions)
+    with mock.patch.object(
+        remote_trace, 'stage_inputs', autospec=True, return_value=staged
+    ) as mock_stage:
+      # Fire passes `--session_id=...` positionally, after a None `source`.
+      result = wrapped(None, 'gs://bucket/run/')
+
+    mock_stage.assert_called_once_with(None, 'gs://bucket/run/')
+    payload = json.loads(result)
+    self.assertEqual(
+        (payload['source'], payload['session_id']),
+        (None, local_run.full_path),
+    )
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_keyword_run_name_with_remote_logdir_is_kept(self, _):
+    local_logdir = self.create_tempdir()
+    local_logdir.create_file('plugins/profile/run_a/host.xplane.pb')
+
+    def tool_with_default_session(session_id: str = '', limit: int = 10):
+      del limit
+      return json.dumps({'session_id': session_id})
+
+    staged = remote_trace.StagedInputs(
+        logdir=local_logdir.full_path, session='run_a'
+    )
+    wrapped = xprof_cli._wrap_with_logdir(tool_with_default_session)
+    client = xprof_cli.xprof_client.get_client()
+    with (
+        mock.patch.object(
+            remote_trace, 'stage_inputs', autospec=True, return_value=staged
+        ) as mock_stage,
+        mock.patch.object(client, 'set_logdir', autospec=True),
+    ):
+      result = wrapped(session_id='run_a', logdir='gs://bucket/logs/')
+
+    mock_stage.assert_called_once_with('gs://bucket/logs/', 'run_a')
+    self.assertEqual(json.loads(result)['session_id'], 'run_a')
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_source_is_staged_before_session_id(self, _):
+    local_run = self.create_tempdir()
+    local_run.create_file('host.xplane.pb')
+
+    def tool_with_two_sessions(source: Any = None, session_id: Any = None):
+      return json.dumps({'source': source, 'session_id': session_id})
+
+    staged = remote_trace.StagedInputs(logdir=None, session=local_run.full_path)
+    wrapped = xprof_cli._wrap_with_logdir(tool_with_two_sessions)
+    with mock.patch.object(
+        remote_trace, 'stage_inputs', autospec=True, return_value=staged
+    ) as mock_stage:
+      result = wrapped(source='gs://bucket/run/', session_id='run_a')
+
+    mock_stage.assert_called_once_with(None, 'gs://bucket/run/')
+    self.assertEqual(json.loads(result)['source'], local_run.full_path)
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_secondary_session_with_remote_logdir_stages_that_run(self, _):
+    local_logdir = self.create_tempdir()
+    local_logdir.create_file('plugins/profile/run_a/host.xplane.pb')
+
+    def tool_with_required_source(source: str, session_id: Any = None):
+      return json.dumps({'source': source, 'session_id': session_id})
+
+    staged = remote_trace.StagedInputs(
+        logdir=local_logdir.full_path, session='run_a'
+    )
+    wrapped = xprof_cli._wrap_with_logdir(tool_with_required_source)
+    client = xprof_cli.xprof_client.get_client()
+    with (
+        mock.patch.object(
+            remote_trace, 'stage_inputs', autospec=True, return_value=staged
+        ) as mock_stage,
+        mock.patch.object(client, 'set_logdir', autospec=True),
+    ):
+      # Fire passes the unset required `source` as None and `--session_id`
+      # positionally after it.
+      result = wrapped(None, 'run_a', logdir='gs://bucket/logs/')
+
+    mock_stage.assert_called_once_with('gs://bucket/logs/', 'run_a')
+    self.assertEqual(json.loads(result)['session_id'], 'run_a')
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_session_after_non_session_parameter_is_staged(self, _):
+    local_run = self.create_tempdir()
+    local_run.create_file('host.xplane.pb')
+
+    def tool_with_limit_first(limit: int = 10, session_id: str = ''):
+      return json.dumps({'limit': limit, 'session_id': session_id})
+
+    staged = remote_trace.StagedInputs(logdir=None, session=local_run.full_path)
+    wrapped = xprof_cli._wrap_with_logdir(tool_with_limit_first)
+    with mock.patch.object(
+        remote_trace, 'stage_inputs', autospec=True, return_value=staged
+    ) as mock_stage:
+      result = wrapped(5, 'gs://bucket/run/')
+
+    mock_stage.assert_called_once_with(None, 'gs://bucket/run/')
+    payload = json.loads(result)
+    self.assertEqual(
+        (payload['limit'], payload['session_id']), (5, local_run.full_path)
+    )
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_non_session_first_argument_is_not_staged(self, _):
+    local_logdir = self.create_tempdir()
+    local_logdir.create_file('plugins/profile/run_a/host.xplane.pb')
+
+    def tool_with_limit_first(limit: Any = 10, session_id: str = ''):
+      return json.dumps({'limit': limit, 'session_id': session_id})
+
+    staged = remote_trace.StagedInputs(
+        logdir=local_logdir.full_path, session=None
+    )
+    wrapped = xprof_cli._wrap_with_logdir(tool_with_limit_first)
+    client = xprof_cli.xprof_client.get_client()
+    with (
+        mock.patch.object(
+            remote_trace, 'stage_inputs', autospec=True, return_value=staged
+        ) as mock_stage,
+        mock.patch.object(client, 'set_logdir', autospec=True),
+    ):
+      result = wrapped('gs://bucket/other', '', logdir='gs://bucket/logs/')
+
+    mock_stage.assert_called_once_with('gs://bucket/logs/', None)
+    self.assertEqual(json.loads(result)['limit'], 'gs://bucket/other')
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_remote_logdir_sets_staged_local_logdir(self, _):
+    local_logdir = self.create_tempdir()
+    local_logdir.create_file('run1/host.xplane.pb')
+    staged = remote_trace.StagedInputs(
+        logdir=local_logdir.full_path, session='run1'
+    )
+    wrapped = xprof_cli._wrap_with_logdir(_dummy_tool_session_only)
+    client = xprof_cli.xprof_client.get_client()
+    with (
+        mock.patch.object(
+            remote_trace, 'stage_inputs', autospec=True, return_value=staged
+        ),
+        mock.patch.object(
+            client, 'set_logdir', autospec=True
+        ) as mock_set_logdir,
+    ):
+      result = wrapped(session_id='run1', logdir='gs://bucket/traces/')
+
+    mock_set_logdir.assert_called_once_with(local_logdir.full_path)
+    self.assertEqual(json.loads(result)['session_id'], 'run1')
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_numeric_run_name_is_staged_as_string(self, _):
+    local_logdir = self.create_tempdir()
+    local_logdir.create_file('20260824/host.xplane.pb')
+    staged = remote_trace.StagedInputs(
+        logdir=local_logdir.full_path, session='20260824'
+    )
+    wrapped = xprof_cli._wrap_with_logdir(_dummy_tool_session_only)
+    client = xprof_cli.xprof_client.get_client()
+    with (
+        mock.patch.object(
+            remote_trace, 'stage_inputs', autospec=True, return_value=staged
+        ) as mock_stage,
+        mock.patch.object(client, 'set_logdir', autospec=True),
+    ):
+      wrapped(session_id=20260824, logdir='gs://bucket/traces/')
+
+    mock_stage.assert_called_once_with('gs://bucket/traces/', '20260824')
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=True)
+  def test_oss_keyword_session_with_default_is_staged(self, _):
+    local_run = self.create_tempdir()
+    local_run.create_file('host.xplane.pb')
+
+    def tool_with_default_session(session_id: str = '', limit: int = 10):
+      del limit
+      return json.dumps({'session_id': session_id})
+
+    staged = remote_trace.StagedInputs(logdir=None, session=local_run.full_path)
+    wrapped = xprof_cli._wrap_with_logdir(tool_with_default_session)
+    with mock.patch.object(
+        remote_trace, 'stage_inputs', autospec=True, return_value=staged
+    ) as mock_stage:
+      result = wrapped(session_id='gs://bucket/run/')
+
+    mock_stage.assert_called_once_with(None, 'gs://bucket/run/')
+    self.assertEqual(json.loads(result)['session_id'], local_run.full_path)
+
+  @mock.patch.object(xprof_cli, xprof_cli._is_oss.__name__, return_value=False)
+  def test_internal_build_does_not_stage_remote_paths(self, _):
+    wrapped = xprof_cli._wrap_with_logdir(_dummy_tool_session_only)
+    with mock.patch.object(
+        remote_trace, 'stage_inputs', autospec=True
+    ) as mock_stage:
+      result = wrapped('gs://bucket/run/')
+
+    mock_stage.assert_not_called()
+    self.assertEqual(json.loads(result)['session_id'], 'gs://bucket/run/')
 
   def test_missing_session_and_logdir_raises_fire_error(self):
     """A bare `xprof <tool>` still fails, and names the missing argument."""

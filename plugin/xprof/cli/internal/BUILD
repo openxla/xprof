@@ -39,6 +39,13 @@ py_library(
 )
 
 py_library(
+    name = "remote_trace",
+    srcs = ["remote_trace.py"],
+    # type_checking = True,
+    deps = ["@pypi//etils"],
+)
+
+py_library(
     name = "trace_selection",
     srcs = ["trace_selection.py"],
     # type_checking = True,

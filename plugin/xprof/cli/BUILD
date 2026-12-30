@@ -14,6 +14,7 @@ py_library(
     deps = [
         "//plugin/xprof:server",
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:remote_trace",
         "//plugin/xprof/cli/internal:trace_selection",
         "//plugin/xprof/cli/internal:xprof_data",
         "//plugin/xprof/cli/internal/oss:hlo_tools",

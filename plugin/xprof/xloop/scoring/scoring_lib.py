@@ -33,9 +33,9 @@ Outcomes:
     speedup, its interval and the reward come from the policy.
 -   Candidate failure: the result blames the candidate, or a correctness gate
     fails (`allclose`, `max_ulp`, `min_sqnr_db`, `golden_mismatch`,
-    `golden_error_ratio`, `input_digest`, `single_core`). `passed` is false,
-    and `speedup` and `reward` take the policy's failure values when the
-    policy sets them.
+    `golden_error_ratio`, `input_digest`, `single_core`, `formal`). `passed`
+    is false, and `speedup` and `reward` take the policy's failure values
+    when the policy sets them.
 -   No measurement: the result blames the infrastructure, or a scored config
     is missing or not measured (`missing_config`, `require_ulp_report`,
     `timing_invalid` and `execution`, unless the result blames the
@@ -100,6 +100,8 @@ GATE_MISSING_CONFIG = "missing_config"
 GATE_EXECUTION = "execution"
 GATE_REFERENCE_GOLDEN_ERROR_NONFINITE = "reference_golden_error_nonfinite"
 GATE_SQNR_DROP_VS_REFERENCE = summarize_results_lib.GATE_SQNR_DROP_VS_REFERENCE
+# A formal check found a fault in the candidate. No check sets it yet.
+GATE_FORMAL = "formal"
 GATE_KEYS = (
     GATE_ALLCLOSE,
     GATE_MAX_ULP,
@@ -114,6 +116,7 @@ GATE_KEYS = (
     GATE_EXECUTION,
     GATE_REFERENCE_GOLDEN_ERROR_NONFINITE,
     GATE_SQNR_DROP_VS_REFERENCE,
+    GATE_FORMAL,
 )
 
 # A failure of these gates means that the run was not measured, so it gets no

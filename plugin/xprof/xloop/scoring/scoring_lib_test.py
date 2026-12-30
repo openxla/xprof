@@ -17,6 +17,7 @@ import math
 import os
 import sys
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -864,6 +865,28 @@ class BlameTest(absltest.TestCase):
     record = scoring_lib.score(_result({"a": config}), self._PENALTY)
 
     self.assertEqual(record.reward, -1.0)
+
+  def test_formal_failure_without_blame_gets_the_penalty(self):
+    # No check sets the formal gate yet, so the test adds its failure where
+    # the correctness gates run. Replace this mock with a real input once a
+    # formal check reports through this key.
+    self.enter_context(
+        mock.patch.object(
+            scoring_lib,
+            "_correctness_failures",
+            autospec=True,
+            return_value=[f"{scoring_lib.GATE_FORMAL}: config 'a' finding"],
+        )
+    )
+
+    record = scoring_lib.score(
+        _result({"a": _constant(100.0, 50.0)}), self._PENALTY
+    )
+
+    self.assertFalse(record.passed)
+    self.assertEqual(_keys(record), ["formal"])
+    self.assertEqual(record.reward, -1.0)
+    self.assertNotIn("infra", record.metrics)
 
   def test_neutral_failure_leaves_speedup_and_reward_unset(self):
     result = _result(

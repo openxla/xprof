@@ -257,6 +257,9 @@ int HasOpenModalDialog() {
             'feature-onboarding-tour .tour-root:not(.closing) [role="dialog"]')) {
       return 1;
     }
+    if (document.querySelector('.minimap-cluster-popover')) {
+      return 1;
+    }
     return 0;
   });
   // clang-format on

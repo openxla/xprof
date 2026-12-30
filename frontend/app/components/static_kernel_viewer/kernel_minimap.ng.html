@@ -292,6 +292,51 @@
         </ng-template>
         </ng-container>
       </div>
+
+      <div
+        *ngIf="clusterPopover as pop"
+        #clusterPopover
+        class="minimap-cluster-popover"
+        [class.align-left]="pop.align === 'left'"
+        [class.align-right]="pop.align === 'right'"
+        [style.left.%]="pop.leftPercent"
+        [style.max-height.px]="pop.maxHeightPx"
+        role="group"
+        tabindex="-1"
+        aria-label="Clustered annotations and bookmarks"
+        (mousedown)="$event.stopPropagation()"
+        (dblclick)="$event.stopPropagation()"
+        (wheel)="$event.stopPropagation()"
+      >
+        <div class="cluster-popover-header">
+          <span>{{ pop.totalCount }} markers at this position</span>
+        </div>
+        <div class="cluster-popover-list">
+          <button
+            *ngFor="let item of pop.items; trackBy: trackByClusterPopoverItem"
+            type="button"
+            class="cluster-popover-item"
+            (click)="onClusterPopoverItemClick(item.marker, $event)"
+            (keydown.enter)="onClusterPopoverItemClick(item.marker, $event)"
+            (keydown.space)="onClusterPopoverItemClick(item.marker, $event)"
+          >
+            <span
+              class="hover-chip cluster-item-badge"
+              [style.--chip-bg]="item.badgeColor"
+              [style.--chip-fg]="item.badgeTextColor"
+            >
+              {{ item.kindLabel }}
+            </span>
+            <span class="cluster-item-text">
+              <span class="cluster-item-label">{{ item.marker.label }}</span>
+              <span *ngIf="item.marker.previewText" class="cluster-item-snippet">{{ item.marker.previewText }}</span>
+            </span>
+          </button>
+        </div>
+        <div *ngIf="pop.overflowCount > 0" class="cluster-popover-overflow">
+          and {{ pop.overflowCount }} more in Annotations panel
+        </div>
+      </div>
     </div>
   </div>
 </div>

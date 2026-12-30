@@ -792,6 +792,42 @@ TEST_F(InputHandlerTest,
   EXPECT_TRUE(HandleKeyDown(0, &undo_event, nullptr));
 }
 
+EM_JS(void, SetMinimapClusterPopoverForTest, (int open), {
+  let el = document.getElementById('test-minimap-cluster-popover');
+  if (open) {
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'test-minimap-cluster-popover';
+      el.className = 'minimap-cluster-popover';
+      document.body.appendChild(el);
+    }
+  } else if (el) {
+    el.remove();
+  }
+});
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownDefersToBrowserWhileMinimapClusterPopoverOpen) {
+  EmscriptenKeyboardEvent esc_event;
+  memset(&esc_event, 0, sizeof(esc_event));
+  strncpy(esc_event.code, "Escape", sizeof(esc_event.code) - 1);
+  strncpy(esc_event.key, "Escape", sizeof(esc_event.key) - 1);
+
+  EmscriptenKeyboardEvent tab_event;
+  memset(&tab_event, 0, sizeof(tab_event));
+  strncpy(tab_event.code, "Tab", sizeof(tab_event.code) - 1);
+  strncpy(tab_event.key, "Tab", sizeof(tab_event.key) - 1);
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.WantCaptureKeyboard = true;
+
+  SetMinimapClusterPopoverForTest(/*open=*/1);
+  EXPECT_FALSE(HandleKeyDown(0, &esc_event, nullptr));
+  EXPECT_FALSE(HandleKeyDown(0, &tab_event, nullptr));
+
+  SetMinimapClusterPopoverForTest(/*open=*/0);
+}
+
 TEST_F(InputHandlerTest,
        HandleKeyDownAllowsCtrlZWhenReadOnlyDOMTextIsSelected) {
   const bool is_mac = IsMacPlatformForTest() != 0;

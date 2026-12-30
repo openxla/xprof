@@ -27,6 +27,7 @@ import {
   minimapMarkerClusterKind,
   minimapMarkerKindLabel,
   type MinimapOverlayHitTarget,
+  type ProjectedMarkerCluster,
   type ProjectedMinimapMarkers,
   projectMinimapMarkers,
 } from './kernel_minimap_markers';
@@ -267,6 +268,20 @@ const HOVER_PILL_RIGHT_EDGE_PERCENT = 86;
 /** Maximum width of an overlay preview pill and its margins in the track. */
 const OVERLAY_HOVER_PILL_MAX_WIDTH_PX = 420;
 const OVERLAY_HOVER_PILL_MARGIN_PX = 6;
+/** Fixed width of the cluster picker popover in CSS pixels. */
+const CLUSTER_POPOVER_WIDTH_PX = 260;
+/** Default maximum height of the cluster picker popover in CSS pixels. */
+const CLUSTER_POPOVER_MAX_HEIGHT_PX = 220;
+/** Minimum height of the cluster picker popover when container space is tight. */
+const CLUSTER_POPOVER_MIN_HEIGHT_PX = 80;
+/** Bottom breathing room below the cluster picker popover inside its container. */
+const CLUSTER_POPOVER_CONTAINER_MARGIN_PX = 12;
+/** Fallback edge thresholds when track width is not yet measured. */
+const CLUSTER_POPOVER_LEFT_EDGE_PERCENT = 20;
+const CLUSTER_POPOVER_RIGHT_EDGE_PERCENT = 80;
+
+/** Maximum markers rendered in a cluster picker popover to keep DOM bounded. */
+const MAX_CLUSTER_POPOVER_ITEMS = 25;
 
 function edgeAlignment(
   leftPercent: number,
@@ -465,6 +480,25 @@ export interface MinimapOverlayHoverPreview {
   readonly snippet?: string;
   /** What a click on the marker does. */
   readonly hint: string;
+}
+
+/** Entry inside the floating picker popover for a clicked dense cluster. */
+export interface MinimapClusterPopoverItem {
+  readonly marker: MinimapAnnotationMarker;
+  readonly kindLabel: string;
+  readonly badgeColor: string;
+  readonly badgeTextColor: string;
+}
+
+/** State of the cluster picker popover opened when clicking a dense cluster. */
+export interface MinimapClusterPopover {
+  readonly clusterId: string;
+  readonly leftPercent: number;
+  readonly align: MinimapHoverInfo['align'];
+  readonly maxHeightPx: number;
+  readonly totalCount: number;
+  readonly overflowCount: number;
+  readonly items: readonly MinimapClusterPopoverItem[];
 }
 
 /** Floating hover pill state when inspecting the minimap ribbon. */
@@ -1486,6 +1520,9 @@ export class KernelMinimap
     }
   }
 
+  @ViewChild('clusterPopover')
+  private clusterPopoverRef?: ElementRef<HTMLElement>;
+
   /** Whether any overlay markers require mounting the overlay canvas. */
   get hasOverlayCanvas(): boolean {
     return this.annotationMarkers.length > 0;
@@ -1493,6 +1530,7 @@ export class KernelMinimap
 
   state?: KernelMinimapState;
   hoverInfo?: MinimapHoverInfo;
+  clusterPopover?: MinimapClusterPopover;
   isDragging = false;
   dragMode?: DragMode;
 
@@ -1533,6 +1571,7 @@ export class KernelMinimap
   private projectedMarkers: ProjectedMinimapMarkers = EMPTY_PROJECTED_MARKERS;
   private hoveredOverlayTargetId?: string;
   private mouseDownOverlayTarget?: MinimapOverlayHitTarget;
+  private toggleClosedClusterOnMouseDown = false;
 
   get isOverlayHovered(): boolean {
     return this.hoveredOverlayTargetId !== undefined;
@@ -1557,6 +1596,73 @@ export class KernelMinimap
   private readonly trackMouseLeaveListener = () => {
     this.onTrackMouseLeave();
   };
+  private readonly popoverOutsideMouseDownListener = (event: MouseEvent) => {
+    const target = event.target;
+    if (
+      target instanceof Node &&
+      this.clusterPopoverRef?.nativeElement.contains(target)
+    ) {
+      return;
+    }
+    const trackEl = this.trackElement?.nativeElement;
+    if (
+      event.button === 0 &&
+      target instanceof Element &&
+      trackEl?.contains(target) &&
+      !target.closest('.region-marker')
+    ) {
+      // Let `beginOverlayAwarePress` close the popover after checking whether
+      // the user clicked the already-open cluster to toggle it.
+      return;
+    }
+    this.ngZone.run(() => {
+      this.closeClusterPopover();
+      this.changeDetectorRef.markForCheck();
+    });
+  };
+  private popoverReturnFocusEl?: HTMLElement;
+  private readonly popoverKeyDownListener = (event: KeyboardEvent) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      this.ngZone.run(() => {
+        this.closeClusterPopover(/* restoreFocus= */ true);
+        this.changeDetectorRef.markForCheck();
+      });
+      return;
+    }
+    const isTab = event.key === 'Tab';
+    const isNext = event.key === 'ArrowDown' || (isTab && !event.shiftKey);
+    const isPrevious = event.key === 'ArrowUp' || (isTab && event.shiftKey);
+    if (!isNext && !isPrevious && event.key !== 'Home' && event.key !== 'End') {
+      return;
+    }
+    // While the popover is open, the timeline ignores its shortcuts. So Tab
+    // stays within the popover instead of leaving it open behind the focus.
+    const popoverEl = this.clusterPopoverRef?.nativeElement;
+    if (!popoverEl?.contains(document.activeElement)) return;
+    const items = Array.from(
+      popoverEl.querySelectorAll<HTMLElement>('.cluster-popover-item'),
+    );
+    if (items.length === 0) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const active = document.activeElement;
+    const currentIndex =
+      active instanceof HTMLElement ? items.indexOf(active) : -1;
+    let nextIndex = 0;
+    if (isNext) {
+      nextIndex = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+    } else if (isPrevious) {
+      nextIndex =
+        currentIndex >= 0
+          ? (currentIndex - 1 + items.length) % items.length
+          : items.length - 1;
+    } else if (event.key === 'End') {
+      nextIndex = items.length - 1;
+    }
+    items[nextIndex].focus();
+  };
   private readonly windowMouseMoveListener = (event: MouseEvent) => {
     this.onWindowMouseMove(event);
   };
@@ -1575,6 +1681,7 @@ export class KernelMinimap
     if (changes['annotationMarkers']) {
       this.clearOverlayHoverState();
       this.mouseDownOverlayTarget = undefined;
+      this.closeClusterPopover();
       this.syncOverlayProjectionAndRedraw(/* forceProject= */ true);
     }
   }
@@ -1608,6 +1715,7 @@ export class KernelMinimap
       this.minimapUpdatedListener,
     );
     this.detachTrackPointerListeners();
+    this.closeClusterPopover();
     this.disconnectOverlayResizeObserver();
     this.stopDragging();
   }
@@ -1657,11 +1765,13 @@ export class KernelMinimap
    * when the pointer does not move.
    */
   private beginOverlayAwarePress(mode: DragMode, event: MouseEvent): void {
-    this.mouseDownOverlayTarget = this.hitTestOverlayAtPoint(
+    const target = this.hitTestOverlayAtPoint(
       event.clientX,
       event.clientY,
       event.target,
     );
+    this.handlePopoverBeforeTrackPress(target);
+    this.mouseDownOverlayTarget = target;
     this.startDragging(mode, event);
   }
 
@@ -1709,6 +1819,7 @@ export class KernelMinimap
   }
 
   onTrackWheel(event: WheelEvent): void {
+    this.closeClusterPopover();
     const totalDuration = this.dataEndUs - this.dataStartUs;
     const currentDuration = this.visibleEndUs - this.visibleStartUs;
     if (!(totalDuration > 0) || !(currentDuration > 0)) {
@@ -1775,10 +1886,28 @@ export class KernelMinimap
   }
 
   private onTrackMouseMove(event: MouseEvent): void {
-    if (this.isDragging || !this.state) {
+    if (this.isDragging || !this.state || this.clusterPopover) {
       return;
     }
     this.updateHoverInfo(event.clientX, event.clientY, event.target);
+  }
+
+  onClusterPopoverItemClick(
+    marker: MinimapAnnotationMarker,
+    event: Event,
+  ): void {
+    event.preventDefault();
+    event.stopPropagation();
+    this.closeClusterPopover();
+    this.annotationMarkerClick.emit(marker);
+    this.changeDetectorRef.markForCheck();
+  }
+
+  trackByClusterPopoverItem(
+    index: number,
+    item: MinimapClusterPopoverItem,
+  ): string {
+    return item.marker.id;
   }
 
   private onTrackMouseLeave(): void {
@@ -1878,6 +2007,7 @@ export class KernelMinimap
           this.projectedMarkers = EMPTY_PROJECTED_MARKERS;
           this.hoveredOverlayTargetId = undefined;
           this.mouseDownOverlayTarget = undefined;
+          this.closeClusterPopover();
           this.state = undefined;
           this.hoverInfo = undefined;
           this.lastRenderedZoomed = false;
@@ -1914,11 +2044,22 @@ export class KernelMinimap
     }
 
     let themeChanged = false;
+    let overlayColorsChanged = false;
     if (isRecord(detail['theme'])) {
+      const prevOverlayColors = this.cachedOverlayColors;
       this.cachedTheme = parseMinimapTheme(detail['theme']);
       this.cachedTokens = buildMinimapColorTokens(this.cachedTheme);
       this.cachedOverlayColors = buildMinimapOverlayColors(this.cachedTheme);
       themeChanged = true;
+      overlayColorsChanged =
+        this.cachedOverlayColors.bookmark !== prevOverlayColors.bookmark ||
+        this.cachedOverlayColors.bookmarkText !==
+          prevOverlayColors.bookmarkText ||
+        this.cachedOverlayColors.annotation !== prevOverlayColors.annotation ||
+        this.cachedOverlayColors.annotationText !==
+          prevOverlayColors.annotationText ||
+        this.cachedOverlayColors.range !== prevOverlayColors.range ||
+        this.cachedOverlayColors.rangeText !== prevOverlayColors.rangeText;
     }
 
     if (Array.isArray(detail['bins'])) {
@@ -1998,6 +2139,9 @@ export class KernelMinimap
       !Array.isArray(detail['lanes']) &&
       !Array.isArray(detail['regions']) &&
       !Array.isArray(detail['pallasPrimitives']);
+    if (boundsChanged || overlayColorsChanged) {
+      this.closeClusterPopover();
+    }
     const prevTrackHeightPx = this.state?.layout.trackHeightPx ?? 0;
     this.rebuildViewModel();
     if (boundsChanged || themeChanged) {
@@ -2134,10 +2278,20 @@ export class KernelMinimap
     const mode = this.dragMode;
     const deltaPx = Math.abs(event.clientX - this.dragStartClientX);
     const clickedOverlay = this.mouseDownOverlayTarget;
+    const toggleClosedCluster = this.toggleClosedClusterOnMouseDown;
     this.mouseDownOverlayTarget = undefined;
+    this.toggleClosedClusterOnMouseDown = false;
     this.stopDragging();
 
     this.ngZone.run(() => {
+      if (
+        deltaPx < BRUSH_DRAG_THRESHOLD_PX &&
+        event.detail < 2 &&
+        toggleClosedCluster
+      ) {
+        this.changeDetectorRef.markForCheck();
+        return;
+      }
       if (
         deltaPx < BRUSH_DRAG_THRESHOLD_PX &&
         event.detail < 2 &&
@@ -2624,12 +2778,128 @@ export class KernelMinimap
   }
 
   private activateOverlayTarget(target: MinimapOverlayHitTarget): void {
+    if (target.type === 'cluster' && target.cluster.markers.length > 1) {
+      this.openClusterPopover(target.cluster);
+      return;
+    }
     const marker = this.getPrimaryOverlayMarker(target);
     if (marker) {
       this.annotationMarkerClick.emit(marker);
     }
   }
 
+  private handlePopoverBeforeTrackPress(
+    target: MinimapOverlayHitTarget | undefined,
+  ): void {
+    const openClusterId = this.clusterPopover?.clusterId;
+    this.toggleClosedClusterOnMouseDown =
+      openClusterId !== undefined &&
+      target?.type === 'cluster' &&
+      target.cluster.id === openClusterId;
+    if (this.clusterPopover) {
+      this.closeClusterPopover();
+    }
+  }
+
+  private openClusterPopover(cluster: ProjectedMarkerCluster): void {
+    const priorActive =
+      this.popoverReturnFocusEl ??
+      (document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : undefined);
+    this.closeClusterPopover();
+    this.popoverReturnFocusEl = priorActive;
+    const capped = cluster.markers.slice(0, MAX_CLUSTER_POPOVER_ITEMS);
+    const trackRect = this.trackElement?.nativeElement.getBoundingClientRect();
+    const trackWidthPx = this.overlayTrackWidthPx || trackRect?.width || 0;
+    let leftPercent = cluster.leftPercent;
+    let align: MinimapHoverInfo['align'] = edgeAlignment(
+      cluster.leftPercent,
+      CLUSTER_POPOVER_LEFT_EDGE_PERCENT,
+      CLUSTER_POPOVER_RIGHT_EDGE_PERCENT,
+    );
+    if (trackWidthPx > 0) {
+      const halfWidthPx =
+        Math.min(CLUSTER_POPOVER_WIDTH_PX, trackWidthPx) * 0.5;
+      const anchorPx = (cluster.leftPercent / 100) * trackWidthPx;
+      const clampedCenterPx = clamp(
+        anchorPx,
+        halfWidthPx,
+        trackWidthPx - halfWidthPx,
+      );
+      leftPercent = (clampedCenterPx / trackWidthPx) * 100;
+      align = 'center';
+    }
+    const container =
+      this.trackElement?.nativeElement.closest<HTMLElement>('.canvas-container');
+    const containerRect = container?.getBoundingClientRect();
+    const containerBottom =
+      containerRect && containerRect.height > 0
+        ? containerRect.bottom
+        : window.innerHeight;
+    const availableHeightPx =
+      trackRect && trackRect.height > 0 && containerBottom > trackRect.bottom
+        ? Math.floor(
+            containerBottom -
+              trackRect.bottom -
+              CLUSTER_POPOVER_CONTAINER_MARGIN_PX,
+          )
+        : CLUSTER_POPOVER_MAX_HEIGHT_PX;
+    const maxHeightPx = clamp(
+      availableHeightPx,
+      CLUSTER_POPOVER_MIN_HEIGHT_PX,
+      CLUSTER_POPOVER_MAX_HEIGHT_PX,
+    );
+    this.clusterPopover = {
+      clusterId: cluster.id,
+      leftPercent,
+      align,
+      maxHeightPx,
+      totalCount: cluster.markers.length,
+      overflowCount: Math.max(0, cluster.markers.length - capped.length),
+      items: capped.map((marker) => {
+        const {fill, text} = resolveClusterColors(
+          minimapMarkerClusterKind(marker),
+          this.cachedOverlayColors,
+        );
+        return {
+          marker,
+          kindLabel: minimapMarkerKindLabel(marker.kind),
+          badgeColor: fill,
+          badgeTextColor: text,
+        };
+      }),
+    };
+    this.hoverInfo = undefined;
+    this.ngZone.runOutsideAngular(() => {
+      window.addEventListener(
+        'mousedown',
+        this.popoverOutsideMouseDownListener,
+        true,
+      );
+      window.addEventListener('keydown', this.popoverKeyDownListener, true);
+    });
+    this.changeDetectorRef.detectChanges();
+    this.clusterPopoverRef?.nativeElement
+      .querySelector<HTMLElement>('.cluster-popover-item')
+      ?.focus();
+  }
+
+  private closeClusterPopover(restoreFocus = false): void {
+    if (!this.clusterPopover) return;
+    const returnEl = this.popoverReturnFocusEl;
+    this.popoverReturnFocusEl = undefined;
+    this.clusterPopover = undefined;
+    window.removeEventListener(
+      'mousedown',
+      this.popoverOutsideMouseDownListener,
+      true,
+    );
+    window.removeEventListener('keydown', this.popoverKeyDownListener, true);
+    if (restoreFocus && returnEl?.isConnected) {
+      returnEl.focus();
+    }
+  }
   private buildOverlayHoverPreview(
     target: MinimapOverlayHitTarget,
   ): MinimapOverlayHoverPreview {
@@ -2652,7 +2922,7 @@ export class KernelMinimap
         badgeTextColor: text,
         title: first.previewText || first.label,
         snippet: `+${cluster.markers.length - 1} more`,
-        hint: 'Click to locate',
+        hint: 'Click to choose',
       };
     }
     const marker = this.getPrimaryOverlayMarker(target);
@@ -2694,9 +2964,18 @@ export class KernelMinimap
         if (!rect) return;
         const widthPx = Math.round(rect.width);
         const heightPx = Math.round(rect.height);
+        const isCollapsed = !(widthPx > 0) || !(heightPx > 0);
         if (
-          !(widthPx > 0) ||
-          !(heightPx > 0) ||
+          this.clusterPopover &&
+          (isCollapsed || widthPx !== this.overlayTrackWidthPx)
+        ) {
+          this.ngZone.run(() => {
+            this.closeClusterPopover();
+            this.changeDetectorRef.markForCheck();
+          });
+        }
+        if (
+          isCollapsed ||
           (widthPx === this.overlayTrackWidthPx &&
             heightPx === this.overlayTrackHeightPx)
         ) {

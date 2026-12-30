@@ -1,0 +1,63 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:host {
+  display: inline-flex;
+  position: relative;
+  // Never wider than the container, so content that truncates (a long value
+  // chip) keeps its ellipsis instead of pushing past the row.
+  max-width: 100%;
+}
+
+.trigger {
+  display: inline-flex;
+  align-items: inherit;
+  justify-content: inherit;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  // Inherit so static content keeps the default cursor; interactive
+  // children (buttons, links) still set their own pointer cursor.
+  cursor: inherit;
+}
+
+.tooltip-surface {
+  margin: 0;
+  border: none;
+  padding: var(--spacing-1) var(--spacing-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--mat-sys-inverse-surface);
+  color: var(--mat-sys-inverse-on-surface);
+  box-sizing: border-box;
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+  pointer-events: none;
+  white-space: nowrap;
+  box-shadow: var(--mat-sys-level1);
+  animation: rack-tooltip-enter var(--motion-duration-short) var(--motion-easing-standard-decelerate);
+}
+
+@keyframes rack-tooltip-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}

@@ -113,13 +113,34 @@ export const DETAILS_RECEIVED_EVENT_NAME = 'details_received';
 
 /** Ordered list of trace detail options for display in menus. */
 export const TRACE_DETAIL_OPTIONS = [
-  {key: 'full_dma', label: 'Full DMA'},
-  {key: 'overlay', label: 'Overlay'},
-  {key: 'show_hlo_cost_model', label: 'Show HLO Cost Model'},
+  {key: 'full_dma', label: 'Full DMA', defaultValue: false},
+  {key: 'overlay', label: 'Overlay', defaultValue: false},
+  {
+    key: 'show_hlo_cost_model',
+    label: 'Show HLO Cost Model',
+    defaultValue: false,
+  },
+  {key: 'derived_timeline', label: 'Derived Timeline', defaultValue: true},
+  {key: 'raw_gpu_streams', label: 'Raw GPU Streams', defaultValue: true},
+  {
+    key: 'mpmd_single_device_per_stage',
+    label: 'MPMD Single Device Per Stage',
+    defaultValue: false,
+  },
 ] as const;
 
 /** Supported trace detail key type. */
 export type TraceDetailKey = (typeof TRACE_DETAIL_OPTIONS)[number]['key'];
+
+const TRACE_DETAIL_DEFAULT_VALUES: ReadonlyMap<TraceDetailKey, boolean> =
+  new Map(
+    TRACE_DETAIL_OPTIONS.map((option) => [option.key, option.defaultValue]),
+  );
+
+/** Returns the backend default boolean value for a supported trace detail. */
+export function getTraceDetailDefaultValue(key: TraceDetailKey): boolean {
+  return TRACE_DETAIL_DEFAULT_VALUES.get(key) ?? false;
+}
 
 const SUPPORTED_TRACE_DETAIL_KEY_SET: ReadonlySet<string> = new Set<string>(
   TRACE_DETAIL_OPTIONS.map((option) => option.key),

@@ -69,6 +69,7 @@ import {
 import {
   DETAILS_RECEIVED_EVENT_NAME,
   filterSupportedDetails,
+  getTraceDetailDefaultValue,
   isDetailsReceivedEvent,
   isLoadingStatusUpdateEvent,
   LOADING_STATUS_UPDATE_EVENT_NAME,
@@ -436,6 +437,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   }
   readonly availableDetails = TRACE_DETAIL_OPTIONS;
   traceDetails: TraceDetails = new Map();
+  private activeTraceDetailsDatasetKey = '';
   private currentJsonUrl = '';
 
   @ViewChild(TraceViewerContainer, {static: false})
@@ -886,6 +888,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
           if (this.isDestroyed) return;
           this.advanceDatasetGeneration();
           this.resetPerDatasetState();
+          this.resetTraceDetailsState();
           this.currentJsonUrl = '';
           this.isUploadMode = true;
           // The uploaded trace does not belong to the session shown before.
@@ -962,6 +965,19 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       event.run_path ||
       '';
     const isStreaming = event.tag === 'trace_viewer@';
+    const datasetKey = [
+      this.commentsSessionId,
+      event.tag || '',
+      event.session_path || '',
+      event.run_path || '',
+    ].join('\0');
+    if (
+      this.activeTraceDetailsDatasetKey &&
+      this.activeTraceDetailsDatasetKey !== datasetKey
+    ) {
+      this.traceDetails.clear();
+    }
+    this.activeTraceDetailsDatasetKey = datasetKey;
     const {currentHost, hostsString, isEmptyHostFilter} =
       this.resolveHostSelection(event, isStreaming);
 
@@ -1098,8 +1114,10 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       a[0].localeCompare(b[0]),
     );
     for (const [key, value] of entries) {
-      if (value) {
-        additionalParams.set(key, 'true');
+      // Only non-default values are sent, so unchecking a default-on option
+      // reaches the backend as an explicit `false`.
+      if (value !== getTraceDetailDefaultValue(key)) {
+        additionalParams.set(key, String(value));
       }
     }
 
@@ -1195,6 +1213,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private resetTraceDetailsState(): void {
+    this.traceDetails.clear();
+    this.activeTraceDetailsDatasetKey = '';
+  }
+
   private resetPerDatasetState(): void {
     this.selectedEvent = null;
     this.selectedEventProperties = [];
@@ -1271,6 +1294,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   };
 
   toggleDetail(name: TraceDetailKey, checked: boolean) {
+    const searchParams = this.dataService.getSearchParams?.();
+    if (searchParams?.has(name)) {
+      searchParams.delete(name);
+      this.dataService.setSearchParams?.(searchParams);
+    }
     this.traceDetails.set(name, checked);
     void this.update(this.navigationEvent);
   }

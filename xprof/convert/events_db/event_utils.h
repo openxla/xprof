@@ -21,7 +21,9 @@ limitations under the License.
 
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/tsl/profiler/utils/timespan.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/events_db/schema.h"
 
 namespace xprof::events_db::internal {
@@ -160,6 +162,61 @@ void ExtractCommonInfo(absl::string_view device_name,
                        const tsl::profiler::XLineVisitor& line,
                        const tsl::profiler::XEventVisitor& event,
                        const FieldIndices& indices, Record& output);
+
+// Returns the order in which `ParentEventTracker::AddRecord` must receive the
+// events of `line`: by start time, and for equal start times, by duration in
+// descending order. Times are in nanoseconds, computed as
+// `tsl::profiler::XEventVisitor::TimestampNs()` and `DurationNs()` compute
+// them, and cast to `uint64_t` as the parsers cast them.
+//
+// Each element is an index into `line.events()`. Returns an empty vector when
+// `ParentEventTracker::AddRecord` accepts the stored order, so that such a line
+// needs no allocation. The tracker also accepts an instant event
+// (`duration_ns == 0`) before a longer event with the same start time.
+std::vector<int> TrackerEventOrder(const tensorflow::profiler::XLine& line);
+
+// Finds the event of a context line, for example the steps or the HLO modules
+// of a TPU plane, that contains a time span. Unlike
+// `tsl::profiler::XEventContextTracker`, the result does not depend on the
+// order of the queries, so the parsers can visit events in any order.
+class ContainingEventFinder {
+ public:
+  // `line` can be null. `plane` and `line` must outlive the finder. The
+  // constructor checks the line once. If the start and end times of its events
+  // do not decrease, as on step and module lines, each query is a binary
+  // search. Otherwise the constructor sorts the events by start time once, and
+  // a query walks back from the events that start at or before the span. On
+  // such a line a query is O(log M) plus the events it walks, which is at most
+  // O(M), the same bound as a linear scan.
+  ContainingEventFinder(const tsl::profiler::XPlaneVisitor* plane,
+                        const tensorflow::profiler::XLine* line);
+
+  // Returns the first event of the line, in line order, that includes `span`,
+  // or `std::nullopt`. On a boundary, the first matching event in line order
+  // wins (see `Timespan::Includes`), so an instant span gets the earlier event
+  // and a longer span gets the later one. A span whose end wraps around before
+  // its begin matches no event.
+  std::optional<tsl::profiler::XEventVisitor> GetContainingEvent(
+      const tsl::profiler::Timespan& span) const;
+
+ private:
+  struct IndexedEvent {
+    uint64_t begin_ps;
+    // The event end time. `BuildIndex` turns it into the largest end time up to
+    // this event in start order.
+    uint64_t max_end_ps;
+    int index;
+  };
+
+  // Fills `by_begin_` for a line whose events are not sorted.
+  void BuildIndex(uint64_t line_start_ps);
+
+  const tsl::profiler::XPlaneVisitor* plane_;
+  const tensorflow::profiler::XLine* line_;
+  // Filled only for a line that is not sorted: its events sorted by start time
+  // (then line index).
+  std::vector<IndexedEvent> by_begin_;
+};
 
 }  // namespace xprof::events_db::internal
 

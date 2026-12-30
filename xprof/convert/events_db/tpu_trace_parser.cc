@@ -57,8 +57,8 @@ absl::string_view GetHloOpName(const tsl::profiler::XEventVisitor& event) {
 }
 
 bool PopulateTensorCoreEventRecord(
-    int64_t line_id, tsl::profiler::XEventContextTracker& step_context,
-    tsl::profiler::XEventContextTracker& hlo_module_context,
+    int64_t line_id, const ContainingEventFinder& step_finder,
+    const ContainingEventFinder& hlo_module_finder,
     const tensorflow::profiler::HloModuleMap& hlo_module_map,
     uint64_t& last_hlo_module_id, const tsl::profiler::XEventVisitor& event,
     const tensorflow::profiler::HloModuleWrapper*& current_hlo_map,
@@ -80,9 +80,9 @@ bool PopulateTensorCoreEventRecord(
       record[indices.kernel_name] = event.Name();
       record[indices.hlo_op] = GetHloOpName(event);
       std::optional<tsl::profiler::XEventVisitor> step_event =
-          step_context.GetContainingEvent(event.GetTimespan());
+          step_finder.GetContainingEvent(event.GetTimespan());
       std::optional<tsl::profiler::XEventVisitor> hlo_module_event =
-          hlo_module_context.GetContainingEvent(event.GetTimespan());
+          hlo_module_finder.GetContainingEvent(event.GetTimespan());
       if (step_event) {
         record[indices.step] = absl::StrCat("step:", step_event->Name());
       }
@@ -138,24 +138,27 @@ absl::StatusOr<ParseStatus> ParseTpuTensorCoreTrace(
   // event's metadata id is same as `last_hlo_module_id`, use `current_hlo_map`.
   uint64_t last_hlo_module_id = static_cast<uint64_t>(-1);
 
-  tsl::profiler::XEventContextTracker step_context(
-      &plane, tsl::profiler::FindLineWithId(
-                  device_trace, TpuComponent::kTensorCoreStepCounter));
-  tsl::profiler::XEventContextTracker hlo_module_context(
-      &plane, tsl::profiler::FindLineWithId(
-                  device_trace, TpuComponent::kTensorCoreHloModule));
+  const tensorflow::profiler::XLine* step_line = tsl::profiler::FindLineWithId(
+      device_trace, TpuComponent::kTensorCoreStepCounter);
+  const tensorflow::profiler::XLine* hlo_module_line =
+      tsl::profiler::FindLineWithId(device_trace,
+                                    TpuComponent::kTensorCoreHloModule);
+  const ContainingEventFinder step_finder(&plane, step_line);
+  const ContainingEventFinder hlo_module_finder(&plane, hlo_module_line);
 
   ParentEventTracker parent_tracker(kRecordBufferCapacity);
   for (const tensorflow::profiler::XLine& line : device_trace.lines()) {
     const tsl::profiler::XLineVisitor line_visitor(&plane, &line);
     parent_tracker.Reset();
-    for (const tensorflow::profiler::XEvent& event : line.events()) {
-      const tsl::profiler::XEventVisitor event_visitor(&plane, &line, &event);
+    const std::vector<int> order = TrackerEventOrder(line);
+    for (int k = 0; k < line.events_size(); ++k) {
+      const tsl::profiler::XEventVisitor event_visitor(
+          &plane, &line, &line.events(order.empty() ? k : order[k]));
       Record record = parent_tracker.GetOrCreateRecord();
       ExtractCommonInfo(device_name, line_visitor, event_visitor, indices,
                         record);
-      if (!PopulateTensorCoreEventRecord(line_visitor.Id(), step_context,
-                                         hlo_module_context, hlo_module_map,
+      if (!PopulateTensorCoreEventRecord(line_visitor.Id(), step_finder,
+                                         hlo_module_finder, hlo_module_map,
                                          last_hlo_module_id, event_visitor,
                                          current_hlo_map, indices, record)) {
         continue;
@@ -178,18 +181,18 @@ absl::StatusOr<ParseStatus> ParseTpuTensorCoreTrace(
 }
 
 void PopulateSparseCoreEventRecord(
-    int64_t line_id, tsl::profiler::XEventContextTracker& step_context,
-    tsl::profiler::XEventContextTracker& hlo_module_context,
+    int64_t line_id, const ContainingEventFinder& step_finder,
+    const ContainingEventFinder& hlo_module_finder,
     const tsl::profiler::XEventVisitor& event, const FieldIndices& indices,
     Record& record) {
   auto populate_op_context = [&]() {
     record[indices.hlo_op] = GetHloOpName(event);
-    if (auto step_event = step_context.GetContainingEvent(event.GetTimespan());
+    if (auto step_event = step_finder.GetContainingEvent(event.GetTimespan());
         step_event.has_value()) {
       record[indices.step] = absl::StrCat("step:", step_event->Name());
     }
     if (auto hlo_module_event =
-            hlo_module_context.GetContainingEvent(event.GetTimespan());
+            hlo_module_finder.GetContainingEvent(event.GetTimespan());
         hlo_module_event.has_value()) {
       record[indices.hlo_module] = hlo_module_event->Name();
     }
@@ -232,22 +235,21 @@ absl::StatusOr<ParseStatus> ParseTpuSparseCoreTrace(
   const tensorflow::profiler::XLine* hlo_module_line =
       tsl::profiler::FindLineWithId(device_trace,
                                     TpuComponent::kSparseCoreModule);
+  const ContainingEventFinder step_finder(&plane, step_line);
+  const ContainingEventFinder hlo_module_finder(&plane, hlo_module_line);
   ParentEventTracker parent_tracker(kRecordBufferCapacity);
   for (const tensorflow::profiler::XLine& line : device_trace.lines()) {
     const tsl::profiler::XLineVisitor line_visitor(&plane, &line);
-    // XEventContextTracker only moves forward in time, and the ops line and
-    // each TEC line start over from the beginning, so each line needs its own.
-    tsl::profiler::XEventContextTracker step_context(&plane, step_line);
-    tsl::profiler::XEventContextTracker hlo_module_context(&plane,
-                                                           hlo_module_line);
     parent_tracker.Reset();
-    for (const tensorflow::profiler::XEvent& event : line.events()) {
-      const tsl::profiler::XEventVisitor event_visitor(&plane, &line, &event);
+    const std::vector<int> order = TrackerEventOrder(line);
+    for (int k = 0; k < line.events_size(); ++k) {
+      const tsl::profiler::XEventVisitor event_visitor(
+          &plane, &line, &line.events(order.empty() ? k : order[k]));
       Record record = parent_tracker.GetOrCreateRecord();
       ExtractCommonInfo(device_name, line_visitor, event_visitor, indices,
                         record);
-      PopulateSparseCoreEventRecord(line_visitor.Id(), step_context,
-                                    hlo_module_context, event_visitor, indices,
+      PopulateSparseCoreEventRecord(line_visitor.Id(), step_finder,
+                                    hlo_module_finder, event_visitor, indices,
                                     record);
       TF_ASSIGN_OR_RETURN(
           const StepControl control,

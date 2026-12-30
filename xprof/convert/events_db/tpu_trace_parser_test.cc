@@ -14,12 +14,14 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -45,7 +47,10 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::Eq;
 using ::testing::IsEmpty;
+using ::testing::IsSupersetOf;
+using ::testing::Pair;
 using ::testing::Pointee;
+using ::testing::UnorderedElementsAre;
 
 TEST(TpuTraceParserTest, ParsesTensorCoreAndCalculatesSelfTime) {
   tensorflow::profiler::XPlane plane;
@@ -916,6 +921,337 @@ TEST(TpuTraceParserTest, ParsesSparseCoreOpContextAndSelfTime) {
       expect_op("tec_op.0", "tec_op.0", "step:0", "sc_mod(42)", 500));
   ASSERT_NO_FATAL_FAILURE(
       expect_op("tec_op.1", "tec_op.1", "step:1", "sc_mod(43)", 500));
+}
+
+// Adds an event named `name` at [start_ns, start_ns + duration_ns) to `line`.
+void AddEvent(tsl::profiler::XPlaneBuilder& plane_builder,
+              tsl::profiler::XLineBuilder& line, absl::string_view name,
+              int64_t start_ns, int64_t duration_ns) {
+  tsl::profiler::XEventBuilder event =
+      line.AddEvent(*plane_builder.GetOrCreateEventMetadata(name));
+  event.SetTimestampNs(start_ns);
+  event.SetDurationNs(duration_ns);
+}
+
+// Adds an event named `name` at [offset_ps, offset_ps + duration_ps) to
+// `line`.
+void AddPsEvent(tsl::profiler::XPlaneBuilder& plane_builder,
+                tsl::profiler::XLineBuilder& line, absl::string_view name,
+                int64_t offset_ps, int64_t duration_ps) {
+  tsl::profiler::XEventBuilder event =
+      line.AddEvent(*plane_builder.GetOrCreateEventMetadata(name));
+  event.SetOffsetPs(offset_ps);
+  event.SetDurationPs(duration_ps);
+}
+
+// The step and HLO module of a record. A missing field is an empty string.
+struct OpContext {
+  std::string step;
+  std::string hlo_module;
+
+  friend bool operator==(const OpContext& a, const OpContext& b) {
+    return a.step == b.step && a.hlo_module == b.hlo_module;
+  }
+  friend void PrintTo(const OpContext& context, std::ostream* os) {
+    *os << "{step: \"" << context.step << "\", hlo_module: \""
+        << context.hlo_module << "\"}";
+  }
+};
+
+// The context of each record, by kernel name.
+using OpContextMap = absl::flat_hash_map<std::string, OpContext>;
+
+// Parses `plane` and returns the context of each record by kernel name.
+// Returns an error if the parse fails or stops early.
+absl::StatusOr<OpContextMap> ParseOpContexts(
+    const tensorflow::profiler::XPlane& plane) {
+  tensorflow::profiler::HloModuleMap hlo_module_map;
+  Schema schema;
+  FieldIndices indices(schema);
+  OpContextMap op_contexts;
+  absl::StatusOr<ParseStatus> status = ParseTpuTrace(
+      plane, hlo_module_map, indices,
+      [&](Record& record) -> absl::StatusOr<StepControl> {
+        const std::string* step = record.TryGet(indices.step);
+        const std::string* hlo_module = record.TryGet(indices.hlo_module);
+        op_contexts[record.Get(indices.kernel_name)] = {
+            step == nullptr ? "" : *step,
+            hlo_module == nullptr ? "" : *hlo_module};
+        return StepControl::kContinue;
+      });
+  if (!status.ok()) return status.status();
+  if (*status != ParseStatus::kComplete) {
+    return absl::InternalError("ParseTpuTrace stopped early");
+  }
+  return op_contexts;
+}
+
+// Parses `plane` and returns the self time of each record by kernel name.
+// Returns an error if the parse fails or stops early.
+absl::StatusOr<absl::flat_hash_map<std::string, uint64_t>> ParseSelfTimes(
+    const tensorflow::profiler::XPlane& plane) {
+  tensorflow::profiler::HloModuleMap hlo_module_map;
+  Schema schema;
+  FieldIndices indices(schema);
+  absl::flat_hash_map<std::string, uint64_t> self_times;
+  absl::StatusOr<ParseStatus> status =
+      ParseTpuTrace(plane, hlo_module_map, indices,
+                    [&](Record& record) -> absl::StatusOr<StepControl> {
+                      self_times[record.Get(indices.kernel_name)] =
+                          record.Get(indices.self_time_ns);
+                      return StepControl::kContinue;
+                    });
+  if (!status.ok()) return status.status();
+  if (*status != ParseStatus::kComplete) {
+    return absl::InternalError("ParseTpuTrace stopped early");
+  }
+  return self_times;
+}
+
+TEST(TpuTraceParserTest, TensorCoreParsesLineWithEventsOutOfTimeOrder) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name("/device:TPU:0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+  tsl::profiler::XLineBuilder op_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kTensorCoreHLO);
+  op_line.SetName(tsl::profiler::kXlaOpLineName);
+  // The child comes before its parent in the line.
+  AddEvent(plane_builder, op_line, "child_op", /*start_ns=*/1500,
+           /*duration_ns=*/3000);
+  AddEvent(plane_builder, op_line, "parent_op", /*start_ns=*/1000,
+           /*duration_ns=*/5000);
+
+  EXPECT_THAT(ParseSelfTimes(plane),
+              IsOkAndHolds(UnorderedElementsAre(Pair("parent_op", 2000),
+                                                Pair("child_op", 3000))));
+}
+
+TEST(TpuTraceParserTest, TensorCoreParentPrecedesChildWithSameStart) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name("/device:TPU:0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+  tsl::profiler::XLineBuilder op_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kTensorCoreHLO);
+  op_line.SetName(tsl::profiler::kXlaOpLineName);
+  // Both events start at 1000. The shorter child comes first in the line.
+  AddEvent(plane_builder, op_line, "child_op", /*start_ns=*/1000,
+           /*duration_ns=*/2000);
+  AddEvent(plane_builder, op_line, "parent_op", /*start_ns=*/1000,
+           /*duration_ns=*/5000);
+
+  EXPECT_THAT(ParseSelfTimes(plane),
+              IsOkAndHolds(UnorderedElementsAre(Pair("parent_op", 3000),
+                                                Pair("child_op", 2000))));
+}
+
+TEST(TpuTraceParserTest, TensorCoreOrdersSubNanosecondStartsByNanoseconds) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name("/device:TPU:0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+  tsl::profiler::XLineBuilder op_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kTensorCoreHLO);
+  op_line.SetName(tsl::profiler::kXlaOpLineName);
+  // Both events start at 1 ns. The line is sorted in picoseconds, but the
+  // longer event must reach the parent tracker first.
+  tsl::profiler::XEventBuilder child_op =
+      op_line.AddEvent(*plane_builder.GetOrCreateEventMetadata("child_op"));
+  child_op.SetOffsetPs(1'000);
+  child_op.SetDurationPs(1'000);
+  tsl::profiler::XEventBuilder parent_op =
+      op_line.AddEvent(*plane_builder.GetOrCreateEventMetadata("parent_op"));
+  parent_op.SetOffsetPs(1'500);
+  parent_op.SetDurationPs(5'000);
+
+  EXPECT_THAT(ParseSelfTimes(plane),
+              IsOkAndHolds(UnorderedElementsAre(Pair("parent_op", 4),
+                                                Pair("child_op", 1))));
+}
+
+TEST(TpuTraceParserTest, TensorCoreKeepsContextForEventsVisitedOutOfPsOrder) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name("/device:TPU:0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+  tsl::profiler::XLineBuilder step_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kTensorCoreStepCounter);
+  AddPsEvent(plane_builder, step_line, "0", 0, 1'400);
+  AddPsEvent(plane_builder, step_line, "1", 1'400, 8'600);
+  tsl::profiler::XLineBuilder module_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kTensorCoreHloModule);
+  AddPsEvent(plane_builder, module_line, "module_a", 0, 1'400);
+  AddPsEvent(plane_builder, module_line, "module_b", 1'400, 8'600);
+  tsl::profiler::XLineBuilder op_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kTensorCoreHLO);
+  op_line.SetName(tsl::profiler::kXlaOpLineName);
+  // op_early comes last in the line, so the parser reorders the line. Both
+  // other ops start at 1 ns, so the longer op_long reaches the parent tracker
+  // before op_short, although op_short starts earlier in picoseconds. op_short
+  // must still find step 0 and module_a, which end before op_long starts.
+  AddPsEvent(plane_builder, op_line, "op_short", 1'000, 300);
+  AddPsEvent(plane_builder, op_line, "op_long", 1'500, 5'000);
+  AddPsEvent(plane_builder, op_line, "op_early", 0, 200);
+
+  ASSERT_OK_AND_ASSIGN(const OpContextMap op_contexts, ParseOpContexts(plane));
+
+  EXPECT_THAT(op_contexts,
+              IsSupersetOf({Pair("op_early", OpContext{"step:0", "module_a"}),
+                            Pair("op_short", OpContext{"step:0", "module_a"}),
+                            Pair("op_long", OpContext{"step:1", "module_b"})}));
+}
+
+TEST(TpuTraceParserTest, SparseCoreKeepsContextForEventsVisitedOutOfPsOrder) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name("/device:TPU:0 SparseCore 0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+  tsl::profiler::XLineBuilder step_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kSparseCoreStepCounter);
+  step_line.SetName(tsl::profiler::kSparseCoreStepLineName);
+  AddPsEvent(plane_builder, step_line, "0", 0, 1'400);
+  AddPsEvent(plane_builder, step_line, "1", 1'400, 8'600);
+  tsl::profiler::XLineBuilder module_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kSparseCoreModule);
+  module_line.SetName(tsl::profiler::kSparseCoreModuleLineName);
+  AddPsEvent(plane_builder, module_line, "sc_mod(42)", 0, 1'400);
+  AddPsEvent(plane_builder, module_line, "sc_mod(43)", 1'400, 8'600);
+  tsl::profiler::XLineBuilder op_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kSparseCoreOps);
+  op_line.SetName(tsl::profiler::kSparseCoreOpLineName);
+  // Same layout as in TensorCoreKeepsContextForEventsVisitedOutOfPsOrder:
+  // the parser reorders the line, and op_long reaches the parent tracker
+  // before op_short, although op_short starts earlier in picoseconds.
+  AddPsEvent(plane_builder, op_line, "op_short", 1'000, 300);
+  AddPsEvent(plane_builder, op_line, "op_long", 1'500, 5'000);
+  AddPsEvent(plane_builder, op_line, "op_early", 0, 200);
+
+  ASSERT_OK_AND_ASSIGN(const OpContextMap op_contexts, ParseOpContexts(plane));
+
+  EXPECT_THAT(
+      op_contexts,
+      IsSupersetOf({Pair("op_early", OpContext{"step:0", "sc_mod(42)"}),
+                    Pair("op_short", OpContext{"step:0", "sc_mod(42)"}),
+                    Pair("op_long", OpContext{"step:1", "sc_mod(43)"})}));
+}
+
+// An op event at [offset_ps, offset_ps + duration_ps).
+struct PsOp {
+  absl::string_view name;
+  int64_t offset_ps;
+  int64_t duration_ps;
+};
+
+// Returns a TensorCore or SparseCore plane with steps 0 and 1, modules
+// module_a and module_b with the same spans, and an op line with `ops` in
+// the given order. The step boundary is at 10'500 ps, inside the 10 ns
+// nanosecond.
+tensorflow::profiler::XPlane MakeContextPlane(bool sparse_core,
+                                              const std::vector<PsOp>& ops) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name(sparse_core ? "/device:TPU:0 SparseCore 0" : "/device:TPU:0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+  tsl::profiler::XLineBuilder step_line = plane_builder.GetOrCreateLine(
+      sparse_core ? TpuComponent::kSparseCoreStepCounter
+                  : TpuComponent::kTensorCoreStepCounter);
+  tsl::profiler::XLineBuilder module_line = plane_builder.GetOrCreateLine(
+      sparse_core ? TpuComponent::kSparseCoreModule
+                  : TpuComponent::kTensorCoreHloModule);
+  tsl::profiler::XLineBuilder op_line =
+      plane_builder.GetOrCreateLine(sparse_core ? TpuComponent::kSparseCoreOps
+                                                : TpuComponent::kTensorCoreHLO);
+  if (sparse_core) {
+    step_line.SetName(tsl::profiler::kSparseCoreStepLineName);
+    module_line.SetName(tsl::profiler::kSparseCoreModuleLineName);
+    op_line.SetName(tsl::profiler::kSparseCoreOpLineName);
+  } else {
+    op_line.SetName(tsl::profiler::kXlaOpLineName);
+  }
+  AddPsEvent(plane_builder, step_line, "0", 0, 10'500);
+  AddPsEvent(plane_builder, step_line, "1", 10'500, 9'500);
+  AddPsEvent(plane_builder, module_line, "module_a", 0, 10'500);
+  AddPsEvent(plane_builder, module_line, "module_b", 10'500, 9'500);
+  for (const PsOp& op : ops) {
+    AddPsEvent(plane_builder, op_line, op.name, op.offset_ps, op.duration_ps);
+  }
+  return plane;
+}
+
+class TpuTraceParserContextTest : public testing::TestWithParam<bool> {};
+
+TEST_P(TpuTraceParserContextTest, ReorderedLineGetsSameContextAsSortedLine) {
+  // In tracker order, in_step_long comes before in_step_short in step 0, and
+  // after_boundary (step 1) comes before before_boundary (step 0), because
+  // each pair starts in the same nanosecond. So the picosecond start time
+  // goes back once inside step 0 and once across the step boundary.
+  constexpr PsOp kInStepShort = {"in_step_short", 2'000, 300};
+  constexpr PsOp kInStepLong = {"in_step_long", 2'500, 5'000};
+  constexpr PsOp kBeforeBoundary = {"before_boundary", 10'100, 300};
+  constexpr PsOp kAfterBoundary = {"after_boundary", 10'600, 5'000};
+  constexpr PsOp kLate = {"late", 17'000, 1'000};
+  const bool sparse_core = GetParam();
+  // The ps-sorted line keeps its stored order. The other line has `late`
+  // first, so the parser reorders it.
+  const tensorflow::profiler::XPlane sorted_plane = MakeContextPlane(
+      sparse_core,
+      {kInStepShort, kInStepLong, kBeforeBoundary, kAfterBoundary, kLate});
+  const tensorflow::profiler::XPlane reordered_plane = MakeContextPlane(
+      sparse_core,
+      {kLate, kInStepShort, kInStepLong, kBeforeBoundary, kAfterBoundary});
+
+  ASSERT_OK_AND_ASSIGN(const OpContextMap sorted_contexts,
+                       ParseOpContexts(sorted_plane));
+  ASSERT_OK_AND_ASSIGN(const OpContextMap reordered_contexts,
+                       ParseOpContexts(reordered_plane));
+
+  EXPECT_THAT(
+      sorted_contexts,
+      IsSupersetOf({Pair("in_step_short", OpContext{"step:0", "module_a"}),
+                    Pair("in_step_long", OpContext{"step:0", "module_a"}),
+                    Pair("before_boundary", OpContext{"step:0", "module_a"}),
+                    Pair("after_boundary", OpContext{"step:1", "module_b"}),
+                    Pair("late", OpContext{"step:1", "module_b"})}));
+  EXPECT_EQ(reordered_contexts, sorted_contexts);
+}
+
+TEST_P(TpuTraceParserContextTest, EventOnStepBoundaryGetsLaterStep) {
+  // at_boundary starts exactly where step 1 and module_b start. The line
+  // stores after_boundary first. Both start in the same nanosecond and
+  // at_boundary is shorter than 1 ns, so the parser keeps the stored order and
+  // visits at_boundary after an event that starts later in picoseconds.
+  constexpr PsOp kInStep = {"in_step", 2'000, 300};
+  constexpr PsOp kAfterBoundary = {"after_boundary", 10'600, 5'000};
+  constexpr PsOp kAtBoundary = {"at_boundary", 10'500, 100};
+  const tensorflow::profiler::XPlane plane =
+      MakeContextPlane(GetParam(), {kInStep, kAfterBoundary, kAtBoundary});
+
+  ASSERT_OK_AND_ASSIGN(const OpContextMap op_contexts, ParseOpContexts(plane));
+
+  EXPECT_THAT(
+      op_contexts,
+      IsSupersetOf({Pair("in_step", OpContext{"step:0", "module_a"}),
+                    Pair("after_boundary", OpContext{"step:1", "module_b"}),
+                    Pair("at_boundary", OpContext{"step:1", "module_b"})}));
+}
+
+INSTANTIATE_TEST_SUITE_P(TensorCoreAndSparseCore, TpuTraceParserContextTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SparseCore" : "TensorCore";
+                         });
+
+TEST(TpuTraceParserTest, SparseCoreParsesLineWithEventsOutOfTimeOrder) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name("/device:TPU:0 SparseCore 0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+  tsl::profiler::XLineBuilder op_line =
+      plane_builder.GetOrCreateLine(TpuComponent::kSparseCoreOps);
+  op_line.SetName(tsl::profiler::kSparseCoreOpLineName);
+  // The child comes before its parent in the line.
+  AddEvent(plane_builder, op_line, "child_op", /*start_ns=*/1500,
+           /*duration_ns=*/3000);
+  AddEvent(plane_builder, op_line, "parent_op", /*start_ns=*/1000,
+           /*duration_ns=*/5000);
+
+  EXPECT_THAT(ParseSelfTimes(plane),
+              IsOkAndHolds(UnorderedElementsAre(Pair("parent_op", 2000),
+                                                Pair("child_op", 3000))));
 }
 
 }  // namespace

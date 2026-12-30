@@ -41,6 +41,23 @@ cc_library(
 )
 
 cc_library(
+    name = "gpu_cost_analysis_factory",
+    srcs = ["gpu_cost_analysis_factory.cc"],
+    hdrs = ["gpu_cost_analysis_factory.h"],
+    deps = [
+        "//plugin/xprof/protobuf:hardware_types_proto_cc",
+        "@org_xprof//xprof/convert/events_db:hlo_op_meta_parser",
+        "@org_xprof//xprof/utils:device_caps_utils",
+        "@org_xprof//xprof/utils:hlo_cost_analysis_wrapper",
+        "@org_xprof//xprof/utils:xprof_gpu_cost_analysis",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/service:hlo_cost_analysis",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+        "@xla//xla/tsl/profiler/utils:xplane_utils",
+    ],
+)
+
+cc_library(
     name = "pywrap_events_db_c_api",
     srcs = ["pywrap_events_db_c_api.cc"],
     hdrs = ["pywrap_events_db_c_api.h"],

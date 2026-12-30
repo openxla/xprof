@@ -246,6 +246,7 @@
           </span>
           <span class="hover-overlay-title">{{ op.title }}</span>
           <span *ngIf="op.snippet" class="hover-detail hover-overlay-snippet">{{ op.snippet }}</span>
+          <span class="hover-overlay-hint">{{ op.hint }}</span>
         </ng-container>
         <ng-container *ngIf="!h.overlayPreview">
         <ng-container *ngIf="h.target || h.trackName; else binSummary">

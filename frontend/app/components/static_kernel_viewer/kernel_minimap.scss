@@ -233,6 +233,12 @@
   &.dragging-scrub {
     cursor: col-resize;
   }
+
+  &.overlay-hovered,
+  &.overlay-hovered .minimap-lens,
+  &.overlay-hovered .lens-handle {
+    cursor: pointer;
+  }
 }
 
 .minimap-grid {
@@ -657,4 +663,12 @@
 
 .hover-overlay-snippet {
   min-width: 0;
+}
+
+.hover-overlay-hint {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--minimap-pill-ink-muted, #555);
+  border-left: 1px solid var(--minimap-pill-border, #ccc);
+  padding-left: 6px;
 }

@@ -260,7 +260,7 @@ const MARKER_HOVER_TOLERANCE_PERCENT = 0.3;
 
 const DEFAULT_REGIONS_TRACK_NAME = 'Regions';
 const DEFAULT_PALLAS_TRACK_NAME = 'Pallas Primitives';
-/** Top header strip (px) where wide range bands respond to hover. */
+/** Top header strip (px) where wide range bands respond to hover and clicks. */
 const OVERLAY_RANGE_STRIP_HEIGHT_PX = 14;
 const HOVER_PILL_LEFT_EDGE_PERCENT = 14;
 const HOVER_PILL_RIGHT_EDGE_PERCENT = 86;
@@ -463,6 +463,8 @@ export interface MinimapOverlayHoverPreview {
   readonly badgeTextColor: string;
   readonly title: string;
   readonly snippet?: string;
+  /** What a click on the marker does. */
+  readonly hint: string;
 }
 
 /** Floating hover pill state when inspecting the minimap ribbon. */
@@ -1452,6 +1454,10 @@ export class KernelMinimap
   /** Emits when the user starts or finishes dragging the minimap lens/handles. */
   @Output() readonly draggingChange = new EventEmitter<boolean>();
 
+  /** Emits when the user clicks an annotation or bookmark marker to locate it. */
+  @Output()
+  readonly annotationMarkerClick = new EventEmitter<MinimapAnnotationMarker>();
+
   private trackElementRef?: ElementRef<HTMLElement>;
 
   @ViewChild('trackElement')
@@ -1526,6 +1532,7 @@ export class KernelMinimap
   private overlayCanvasPixelHeight = 0;
   private projectedMarkers: ProjectedMinimapMarkers = EMPTY_PROJECTED_MARKERS;
   private hoveredOverlayTargetId?: string;
+  private mouseDownOverlayTarget?: MinimapOverlayHitTarget;
 
   get isOverlayHovered(): boolean {
     return this.hoveredOverlayTargetId !== undefined;
@@ -1567,6 +1574,7 @@ export class KernelMinimap
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['annotationMarkers']) {
       this.clearOverlayHoverState();
+      this.mouseDownOverlayTarget = undefined;
       this.syncOverlayProjectionAndRedraw(/* forceProject= */ true);
     }
   }
@@ -1644,13 +1652,26 @@ export class KernelMinimap
     this.applyAndEmitVisibleRange(newStart, newEnd);
   }
 
+  /**
+   * Starts a press that drags in `mode`, or that activates the marker under it
+   * when the pointer does not move.
+   */
+  private beginOverlayAwarePress(mode: DragMode, event: MouseEvent): void {
+    this.mouseDownOverlayTarget = this.hitTestOverlayAtPoint(
+      event.clientX,
+      event.clientY,
+      event.target,
+    );
+    this.startDragging(mode, event);
+  }
+
   onLensMouseDown(event: MouseEvent): void {
     if (event.button !== 0) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
-    this.startDragging('pan', event);
+    this.beginOverlayAwarePress('pan', event);
   }
 
   onLeftHandleMouseDown(event: MouseEvent): void {
@@ -1659,7 +1680,7 @@ export class KernelMinimap
     }
     event.preventDefault();
     event.stopPropagation();
-    this.startDragging('resize-left', event);
+    this.beginOverlayAwarePress('resize-left', event);
   }
 
   onRightHandleMouseDown(event: MouseEvent): void {
@@ -1668,7 +1689,7 @@ export class KernelMinimap
     }
     event.preventDefault();
     event.stopPropagation();
-    this.startDragging('resize-right', event);
+    this.beginOverlayAwarePress('resize-right', event);
   }
 
   onTrackMouseDown(event: MouseEvent): void {
@@ -1676,13 +1697,14 @@ export class KernelMinimap
       return;
     }
     event.preventDefault();
-    this.startDragging('scrub', event);
+    this.beginOverlayAwarePress('scrub', event);
     this.scrubAnchorUs = this.clientXToBundle(event.clientX);
   }
 
   onTrackDoubleClick(event: MouseEvent): void {
     event.preventDefault();
     event.stopPropagation();
+    this.mouseDownOverlayTarget = undefined;
     this.resetZoom();
   }
 
@@ -1855,6 +1877,7 @@ export class KernelMinimap
           this.cachedTicks = [];
           this.projectedMarkers = EMPTY_PROJECTED_MARKERS;
           this.hoveredOverlayTargetId = undefined;
+          this.mouseDownOverlayTarget = undefined;
           this.state = undefined;
           this.hoverInfo = undefined;
           this.lastRenderedZoomed = false;
@@ -1991,6 +2014,9 @@ export class KernelMinimap
         this.changeDetectorRef.markForCheck();
       });
     }
+    if (boundsChanged) {
+      this.mouseDownOverlayTarget = undefined;
+    }
     if (
       (boundsChanged || themeChanged || trackHeightChanged) &&
       this.syncOverlayProjectionAndRedraw(/* forceProject= */ boundsChanged)
@@ -2041,6 +2067,12 @@ export class KernelMinimap
       return;
     }
     const deltaPx = event.clientX - this.dragStartClientX;
+    if (Math.abs(deltaPx) >= BRUSH_DRAG_THRESHOLD_PX) {
+      this.mouseDownOverlayTarget = undefined;
+    }
+    if (this.mouseDownOverlayTarget) {
+      return;
+    }
     const deltaBundles = (deltaPx / this.dragTrackWidthPx) * totalDuration;
     const minSpan = Math.min(this.getMinVisibleSpan(), totalDuration);
 
@@ -2101,9 +2133,20 @@ export class KernelMinimap
     }
     const mode = this.dragMode;
     const deltaPx = Math.abs(event.clientX - this.dragStartClientX);
+    const clickedOverlay = this.mouseDownOverlayTarget;
+    this.mouseDownOverlayTarget = undefined;
     this.stopDragging();
 
     this.ngZone.run(() => {
+      if (
+        deltaPx < BRUSH_DRAG_THRESHOLD_PX &&
+        event.detail < 2 &&
+        clickedOverlay
+      ) {
+        this.activateOverlayTarget(clickedOverlay);
+        this.changeDetectorRef.markForCheck();
+        return;
+      }
       if (mode === 'scrub' && deltaPx < BRUSH_DRAG_THRESHOLD_PX) {
         // Clicking outside the lens centers the current viewport window at the
         // clicked bundle.
@@ -2572,6 +2615,21 @@ export class KernelMinimap
     return true;
   }
 
+  private getPrimaryOverlayMarker(
+    target: MinimapOverlayHitTarget,
+  ): MinimapAnnotationMarker {
+    return target.type === 'range'
+      ? target.band.marker
+      : target.cluster.markers[0];
+  }
+
+  private activateOverlayTarget(target: MinimapOverlayHitTarget): void {
+    const marker = this.getPrimaryOverlayMarker(target);
+    if (marker) {
+      this.annotationMarkerClick.emit(marker);
+    }
+  }
+
   private buildOverlayHoverPreview(
     target: MinimapOverlayHitTarget,
   ): MinimapOverlayHoverPreview {
@@ -2594,10 +2652,10 @@ export class KernelMinimap
         badgeTextColor: text,
         title: first.previewText || first.label,
         snippet: `+${cluster.markers.length - 1} more`,
+        hint: 'Click to locate',
       };
     }
-    const marker =
-      target.type === 'range' ? target.band.marker : target.cluster.markers[0];
+    const marker = this.getPrimaryOverlayMarker(target);
     const {fill, text} = resolveClusterColors(
       minimapMarkerClusterKind(marker),
       this.cachedOverlayColors,
@@ -2612,6 +2670,7 @@ export class KernelMinimap
       badgeTextColor: text,
       title: marker.label,
       snippet: marker.previewText || replySuffix,
+      hint: 'Click to locate',
     };
   }
 

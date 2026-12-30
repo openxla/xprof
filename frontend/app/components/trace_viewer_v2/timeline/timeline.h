@@ -1962,6 +1962,21 @@ class Timeline {
   // Targets beyond `kMaxTemporaryHighlightTargets` are dropped.
   void SetTemporaryHighlight(std::vector<TemporaryHighlightTarget> targets);
 
+  enum class HloNeighborKind {
+    kOperand,
+    kConsumer,
+  };
+
+  // Highlights the event that the HLO operand or consumer `op_name` of the
+  // selected event resolved to, see SetSelectedEventDependencies(). Clears the
+  // highlight and returns false if it resolved to no loaded event.
+  bool SetTemporaryHighlightAdjacentEvent(absl::string_view op_name,
+                                          HloNeighborKind kind);
+
+  // Highlights the selected event. Clears the highlight and returns false if
+  // no event is selected.
+  bool SetTemporaryHighlightSelectedEvent();
+
   void ClearTemporaryHighlight();
 
   // The events of the targets of the temporary highlight, in the order of the
@@ -3248,6 +3263,9 @@ class Timeline {
     std::optional<uint64_t> data_epoch;
   };
 
+  // Replaces the temporary highlight by the event at `event_index`. Clears it
+  // and returns false if there is no such event.
+  bool SetTemporaryHighlightEvent(int event_index);
   // Returns the index of the event of `highlight`, or -1 if it has none. Looks
   // the event up again if the timeline data changed since it was last looked
   // up, and only then.

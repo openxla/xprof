@@ -55,6 +55,7 @@ TemporaryHighlightTarget TimeRangeTarget(Microseconds start_us,
 class TemporaryHighlightTest : public RealTimelineImGuiFixture {
  protected:
   static constexpr int kFusion1 = 0;
+  static constexpr int kFusion2OfProcess1 = 1;
   static constexpr int kFusion3 = 2;
   static constexpr int kFusion2OfProcess2 = 3;
 
@@ -621,6 +622,127 @@ TEST_F(TemporaryHighlightDrawTest, KeepsSelectionAndViewWhenDrawn) {
 
   EXPECT_EQ(timeline_.selected_event_index(), kFusion3);
   EXPECT_EQ(timeline_.visible_range(), TimeRange(50.0, 100.0));
+}
+
+// Selects `fusion.3`, whose operand `fusion.1` runs before it and whose
+// consumer `fusion.4` does not run on its track.
+class TemporaryHighlightOfHloNeighborTest : public TemporaryHighlightTest {
+ protected:
+  void SetUp() override {
+    TemporaryHighlightTest::SetUp();
+    timeline_.set_selected_event_index_for_test(kFusion3);
+    timeline_.SetSelectedEventDependencies(/*operand_names=*/{"fusion.1"},
+                                           /*consumer_names=*/{"fusion.4"});
+  }
+};
+
+TEST_F(TemporaryHighlightOfHloNeighborTest, FindsEventThatClickSelects) {
+  const bool highlighted = timeline_.SetTemporaryHighlightAdjacentEvent(
+      "fusion.1", Timeline::HloNeighborKind::kOperand);
+  const std::vector<int> highlighted_events =
+      timeline_.temporary_highlight_event_indices_for_test();
+  timeline_.SelectAdjacentEvent("fusion.1", /*is_operand=*/true);
+
+  EXPECT_TRUE(highlighted);
+  EXPECT_THAT(highlighted_events, ElementsAre(kFusion1));
+  EXPECT_EQ(timeline_.selected_event_index(), kFusion1);
+}
+
+TEST_F(TemporaryHighlightOfHloNeighborTest, FindsResolvedConsumerEvent) {
+  timeline_.set_selected_event_index_for_test(kFusion2OfProcess1);
+  timeline_.SetSelectedEventDependencies(/*operand_names=*/{"fusion.1"},
+                                         /*consumer_names=*/{"fusion.3"});
+
+  EXPECT_TRUE(timeline_.SetTemporaryHighlightAdjacentEvent(
+      "fusion.3", Timeline::HloNeighborKind::kConsumer));
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              ElementsAre(kFusion3));
+}
+
+TEST_F(TemporaryHighlightOfHloNeighborTest, DoesNotSelectEvent) {
+  timeline_.SetTemporaryHighlightAdjacentEvent(
+      "fusion.1", Timeline::HloNeighborKind::kOperand);
+
+  EXPECT_EQ(timeline_.selected_event_index(), kFusion3);
+}
+
+TEST_F(TemporaryHighlightOfHloNeighborTest, AcceptsNameWithPercent) {
+  EXPECT_TRUE(timeline_.SetTemporaryHighlightAdjacentEvent(
+      "%fusion.1", Timeline::HloNeighborKind::kOperand));
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              ElementsAre(kFusion1));
+}
+
+TEST_F(TemporaryHighlightOfHloNeighborTest, ClearsIfNameDidNotResolve) {
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 1.0)});
+
+  // `fusion.4` is a consumer, but it has no event on the track of `fusion.3`.
+  EXPECT_FALSE(timeline_.SetTemporaryHighlightAdjacentEvent(
+      "fusion.4", Timeline::HloNeighborKind::kConsumer));
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              IsEmpty());
+}
+
+TEST_F(TemporaryHighlightOfHloNeighborTest, ClearsIfNameIsOfOtherSide) {
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 1.0)});
+
+  // `fusion.1` is an operand, not a consumer.
+  EXPECT_FALSE(timeline_.SetTemporaryHighlightAdjacentEvent(
+      "fusion.1", Timeline::HloNeighborKind::kConsumer));
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              IsEmpty());
+}
+
+TEST_F(TemporaryHighlightOfHloNeighborTest, ClearsIfOtherEventIsSelectedNow) {
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 1.0)});
+  // The dependencies are still those of `fusion.3`.
+  timeline_.set_selected_event_index_for_test(kFusion2OfProcess1);
+
+  EXPECT_FALSE(timeline_.SetTemporaryHighlightAdjacentEvent(
+      "fusion.1", Timeline::HloNeighborKind::kOperand));
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              IsEmpty());
+}
+
+TEST_F(TemporaryHighlightTest, FindsSelectedEvent) {
+  timeline_.set_selected_event_index_for_test(kFusion2OfProcess2);
+  // Seed a prior target and observe redraws to verify SetTemporaryHighlightEvent
+  // replaces existing targets and requests a redraw on success.
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 1.0)});
+  int redraws = 0;
+  timeline_.set_redraw_callback([&]() { ++redraws; });
+
+  // Its name and time alone would not tell which `fusion.2` it is.
+  EXPECT_TRUE(timeline_.SetTemporaryHighlightSelectedEvent());
+  EXPECT_EQ(redraws, 1);
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              ElementsAre(kFusion2OfProcess2));
+
+  // Reloading advances data_epoch_ so lookup must re-resolve using the stored
+  // `pid` (disambiguating process 2 from process 1).
+  timeline_.SetTimelineData(MakeData());
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              ElementsAre(kFusion2OfProcess2));
+
+  // Reloading with two differently named tracks under pid = 2 both containing
+  // `fusion.2` at [30, 35] exercises the stored `track_name` ("XLA Ops").
+  timeline_.SetTimelineData(CreateTimelineData(
+      {{"fusion.2", 30.0, 5.0, /*level=*/0},
+       {"fusion.2", 30.0, 5.0, /*level=*/1}},
+      {MakeThreadGroup("Other Track", /*parent_index=*/-1, /*start_level=*/0,
+                       /*level_count=*/1, /*expanded=*/true, /*pid=*/2),
+       MakeThreadGroup("XLA Ops", /*parent_index=*/-1, /*start_level=*/1,
+                       /*level_count=*/1, /*expanded=*/true, /*pid=*/2)}));
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              ElementsAre(1));
+}
+
+TEST_F(TemporaryHighlightTest, ClearsIfNoEventIsSelected) {
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 1.0)});
+
+  EXPECT_FALSE(timeline_.SetTemporaryHighlightSelectedEvent());
+  EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              IsEmpty());
 }
 
 }  // namespace

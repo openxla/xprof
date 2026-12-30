@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
@@ -54,10 +57,59 @@ void Timeline::SetTemporaryHighlight(
   if (redraw_callback_) redraw_callback_();
 }
 
+bool Timeline::SetTemporaryHighlightAdjacentEvent(absl::string_view op_name,
+                                                  HloNeighborKind kind) {
+  absl::ConsumePrefix(&op_name, "%");
+  int event_index = -1;
+  // The dependencies are those of another event if they were set before the
+  // selection changed.
+  if (dependencies_.event_index == selected_event_index_) {
+    const auto& indices = kind == HloNeighborKind::kOperand
+                              ? dependencies_.producer_indices
+                              : dependencies_.consumer_indices;
+    for (const int index : indices) {
+      if (GetEventName(index) == op_name) {
+        event_index = index;
+        break;
+      }
+    }
+  }
+  return SetTemporaryHighlightEvent(event_index);
+}
+
+bool Timeline::SetTemporaryHighlightSelectedEvent() {
+  return SetTemporaryHighlightEvent(selected_event_index_);
+}
+
 void Timeline::ClearTemporaryHighlight() {
   if (temporary_highlights_.empty()) return;
   temporary_highlights_.clear();
   if (redraw_callback_) redraw_callback_();
+}
+
+bool Timeline::SetTemporaryHighlightEvent(int event_index) {
+  if (event_index < 0 ||
+      static_cast<size_t>(event_index) >= timeline_data_.TimedEventCount()) {
+    ClearTemporaryHighlight();
+    return false;
+  }
+  const size_t index = static_cast<size_t>(event_index);
+  TemporaryHighlightTarget target = {
+      .kind = TemporaryHighlightTarget::Kind::kEvent,
+      .start_us = timeline_data_.EntryStartUs(index),
+      .duration_us = timeline_data_.EntryTotalUs(index),
+      .name = std::string(GetEventName(event_index))};
+  if (const Group* const group = timeline_data_.FindGroupForLevel(
+          timeline_data_.GetEntryLevelSafe(index))) {
+    target.pid = group->pid;
+    target.track_name = group->name;
+  }
+  temporary_highlights_.clear();
+  temporary_highlights_.push_back({.target = std::move(target),
+                                   .event_index = event_index,
+                                   .data_epoch = data_epoch_});
+  if (redraw_callback_) redraw_callback_();
+  return true;
 }
 
 int Timeline::FindTemporaryHighlightEvent(TemporaryHighlight& highlight) {

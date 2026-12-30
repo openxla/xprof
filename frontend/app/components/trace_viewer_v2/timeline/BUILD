@@ -350,6 +350,7 @@ cc_test(
     deps = [
         ":constants",
         ":timeline",
+        ":timeline_test_fixture",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_googletest//:gtest_main",
         "@imgui",

@@ -1,11 +1,17 @@
 import {
+  AfterViewInit,
   ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
+  ComponentRef,
   HostListener,
   inject,
+  inputBinding,
   OnDestroy,
+  outputBinding,
+  viewChild,
   ViewChild,
+  ViewContainerRef,
 } from '@angular/core';
 import {MatSidenav} from '@angular/material/sidenav';
 import {NavigationEnd, Params, Router} from '@angular/router';
@@ -25,12 +31,17 @@ import {Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics'
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
 import {
+  DARK_THEME_QUERY_PARAM,
+  extractUrlSearch,
+} from 'org_xprof/frontend/app/common/utils/dark_theme_preference';
+import {
   getGm3QueryParamOverride,
   GM3_QUERY_PARAM,
   GM3_ROOT_CLASS,
   isGm3Enabled,
 } from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import {CommunicationService} from 'org_xprof/frontend/app/services/communication_service/communication_service';
+import {DarkThemeService} from 'org_xprof/frontend/app/services/dark_theme_service/dark_theme_service';
 import {
   DATA_SERVICE_INTERFACE_TOKEN,
   DataServiceV2Interface,
@@ -46,6 +57,8 @@ import {LoadingState} from 'org_xprof/frontend/app/store/state';
 import {ReplaySubject} from 'rxjs';
 import {takeUntil} from 'rxjs/operators';
 
+import {DarkModeToggle} from './dark_mode_toggle';
+
 /** Representation of a categorized tool group for the rack navigation. */
 export interface CategorizedTools {
   category: ToolCategory;
@@ -60,6 +73,7 @@ const TRANSIENT_TOOL_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'moduleName',
   'module_name',
   ...KERNEL_VIEWER_QUERY_PARAMS,
+  DARK_THEME_QUERY_PARAM,
   'tool',
   'sessionId',
   'firstLoad',
@@ -96,7 +110,7 @@ const ALL_HOSTS_SUPPORTED_TOOLS: ReadonlySet<string> = new Set([
     '[class.xprof-gm3]': 'isGm3Enabled',
   },
 })
-export class MainPage implements OnDestroy {
+export class MainPage implements AfterViewInit, OnDestroy {
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly dataService: DataServiceV2Interface = inject(
@@ -104,10 +118,19 @@ export class MainPage implements OnDestroy {
   );
   private readonly store: Store<{}> = inject(Store);
   private readonly communicationService = inject(CommunicationService);
+  private readonly darkThemeService = inject(DarkThemeService);
   private readonly router = inject(Router);
   private readonly cdr = inject(ChangeDetectorRef);
 
   @ViewChild(MatSidenav) sidenav?: MatSidenav;
+  /**
+   * Hosts the dark mode toggle. Angular adds a comment node to the DOM when
+   * this query is first read, so read it only while Material 3 is on.
+   */
+  private readonly toolbarSpacer = viewChild('toolbarSpacer', {
+    read: ViewContainerRef,
+  });
+  private darkModeToggle?: ComponentRef<DarkModeToggle>;
   loading = true;
   loadingMessage = '';
   isSideNavOpen = true;
@@ -121,6 +144,7 @@ export class MainPage implements OnDestroy {
 
   isNewNavEnabled = false;
   isGm3Enabled = false;
+  readonly isDarkTheme = this.darkThemeService.isDarkTheme;
   private gm3QueryOverride: 'true' | 'false' | undefined;
   currentRun = '';
   currentTag = '';
@@ -179,23 +203,29 @@ export class MainPage implements OnDestroy {
     this.isNewNavEnabled = newNavParam === 'true' || newNavParam === '1';
     const startupOverride = getGm3QueryParamOverride();
     this.applyGm3State(startupOverride);
+    this.darkThemeService.initialize(this.isGm3Enabled);
 
     this.router.events.pipe(takeUntil(this.destroyed)).subscribe((event) => {
       if (!(event instanceof NavigationEnd)) {
         return;
       }
+      const navSearch = extractUrlSearch(event.urlAfterRedirects);
       const navOverride =
-        getGm3QueryParamOverride(
-          new URL(event.urlAfterRedirects, 'http://localhost').search,
-        ) ?? getGm3QueryParamOverride();
+        getGm3QueryParamOverride(navSearch) ?? getGm3QueryParamOverride();
       if (navOverride !== undefined) {
         this.applyGm3State(navOverride);
         this.syncGm3SessionParam(navOverride);
+      }
+      this.darkThemeService.syncOnNavigation(navSearch, this.isGm3Enabled);
+      this.syncDarkModeToggle();
+      if (navOverride !== undefined || this.isGm3Enabled) {
         this.cdr.markForCheck();
       }
     });
 
     searchParams.delete('use_pb');
+    // `DarkThemeService` already read this one-time override above.
+    searchParams.delete(DARK_THEME_QUERY_PARAM);
     let deletedInvalidGm3 = false;
     if (searchParams.has(GM3_QUERY_PARAM)) {
       if (startupOverride !== undefined) {
@@ -587,10 +617,41 @@ export class MainPage implements OnDestroy {
     }
   }
 
-  ngOnDestroy() {
-    if (this.isGm3Enabled) {
-      document.documentElement.classList.remove(GM3_ROOT_CLASS);
+  /**
+   * Mounts the toggle from code because an `@if` block in the template would
+   * leave a comment node in the toolbar even when Material 3 is off.
+   */
+  private syncDarkModeToggle(): void {
+    if (!this.isGm3Enabled) {
+      this.darkModeToggle?.destroy();
+      this.darkModeToggle = undefined;
+      return;
     }
+    if (!this.darkModeToggle) {
+      const toggle = this.toolbarSpacer()?.createComponent(DarkModeToggle, {
+        bindings: [
+          inputBinding('isDark', this.isDarkTheme),
+          outputBinding('toggled', () => {
+            this.darkThemeService.toggle();
+          }),
+        ],
+      });
+      if (toggle) {
+        this.darkModeToggle = toggle;
+        toggle.changeDetectorRef.detectChanges();
+      }
+    }
+  }
+
+  ngAfterViewInit(): void {
+    this.syncDarkModeToggle();
+  }
+
+  ngOnDestroy() {
+    // Keep the root theme classes: `App` owns their cleanup, so a
+    // `tensorboard-reload` does not flash the light theme while this component
+    // is remounted.
+
     // Unsubscribes all pending subscriptions.
     this.destroyed.next();
     this.destroyed.complete();

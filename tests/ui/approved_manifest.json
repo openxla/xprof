@@ -318,35 +318,59 @@
       "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
       "timestamp": "2026-12-22T08:15:26.156399+00:00"
     },
+    "theme.gm3_light_and_dark:00_overview_page": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "a465bbb01bcc857b",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (156 px, 0.0135%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
+    },
+    "theme.gm3_light_and_dark:01_set_theme_dark": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "3c793d0f585fe8ee",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (161 px, 0.0140%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
+    },
     "theme.gm3_light_and_dark:02_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e49bac161c626369",
-      "rationale": "Intentional dark-mode Material 3 styling on Memory Profile summary cards, tables, and transparent AreaChart SVG in theme.gm3_light_and_dark (469,820 px, 40.7830%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T23:55:00+00:00"
+      "diff_hash": "cce6a5371d99d442",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (167 px, 0.0145%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
     },
     "theme.gm3_light_and_dark:03_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "dfd050532b5a8c61",
-      "rationale": "Intentional dark-mode Material 3 styling on Framework Op Stats controls (Include IDLE button, section divider, search icons, and table borders) in theme.gm3_light_and_dark (5,608 px, 0.4868%); 0 DOM, network, or flag-off diff.",
-      "timestamp": "2026-12-31T01:30:50+00:00"
+      "diff_hash": "46c1a9d3fbf76487",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (167 px, 0.0145%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
+    },
+    "theme.gm3_light_and_dark:04_switch_tool_Input Pipeline Analysis": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "e57020dceb03e157",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (167 px, 0.0145%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
+    },
+    "theme.gm3_light_and_dark:05_switch_tool_Op Profile": {
+      "decision": "INTENTIONAL",
+      "diff_hash": "39c8fe6fe2d8fd3d",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (167 px, 0.0145%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
     },
     "theme.gm3_light_and_dark:06_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "583ffa7b42a70a11",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,424 px, 0.1236%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T21:08:00+00:00"
+      "diff_hash": "2db89d392e33672e",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (167 px, 0.0145%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
     },
     "theme.gm3_light_and_dark:07_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "0fa5ee4e9ac46201",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,430 px, 0.1241%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T21:08:00+00:00"
+      "diff_hash": "a9056c75762b7397",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (167 px, 0.0145%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
     },
     "theme.gm3_light_and_dark:08_set_theme_light": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b1130cf0f6cf7c3a",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button; 1,450 px, 0.1259%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T20:33:00+00:00"
+      "diff_hash": "f4a0b151d2ad5030",
+      "rationale": "Intentional GM3-gated <dark-mode-toggle> button in the toolbar when enable_gm3=true (163 px, 0.0141%, within pixel noise threshold; +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-31T02:53:50+00:00"
     },
     "triage.pipeline_and_hardware_bounds:00_overview_page": {
       "decision": "INTENTIONAL",

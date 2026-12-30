@@ -84,6 +84,9 @@ inline constexpr Pixel kInstantEventHoverChevronHalfWidth = 7.0f;
 inline constexpr Pixel kInstantEventHoverChevronHeight = 20.0f;
 inline constexpr Pixel kMinTextWidth = 5.0f;
 inline constexpr Pixel kMinUtilizationNormalization = 1.0f;
+// Minimum visible slice width in pixels to draw the 1px internal right-edge
+// hairline separating adjacent same-category ops.
+inline constexpr Pixel kOpCategoryEdgeHairlineMinWidth = 4.0f;
 inline constexpr Pixel kProcessTrackGap = 7.0f;
 // Role section headers are a bit taller than the other section headers, with a
 // tinted row and a colored accent bar on their left.

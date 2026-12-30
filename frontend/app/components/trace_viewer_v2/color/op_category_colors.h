@@ -22,6 +22,11 @@ enum class OpCategory : uint8_t {
 inline constexpr size_t kNumOpCategories = 5;
 inline constexpr size_t kNumOpCategoryTones = 3;
 
+// RGB darkening multipliers for the 1px internal right-edge hairline drawn on
+// wide (`>= 4px`) non-aggregated `XLA Ops` slices.
+inline constexpr float kLightOpCategoryEdgeDarkenFactor = 0.82f;
+inline constexpr float kDarkOpCategoryEdgeDarkenFactor = 0.72f;
+
 // Three intra-category luminance steps (`{lo, base, hi}`) around the canonical
 // base tone, encoded in ImGui `0xAABBGGRR` byte order.
 using OpCategoryToneTriplet = std::array<ImU32, kNumOpCategoryTones>;
@@ -75,6 +80,15 @@ ImU32 GetOpCategoryBaseColor(OpCategory category,
 // `table`, keeping identical op names consistent across steps and refetches.
 ImU32 GetOpCategoryTonalColor(OpCategory category, absl::string_view op_name,
                               const OpCategoryColorTable& table);
+
+// Returns the 1px internal right-edge RGB darken multiplier matching the
+// luminance polarity of `table` (`kDarkOpCategoryEdgeDarkenFactor` for dark
+// fills, `kLightOpCategoryEdgeDarkenFactor` for light fills).
+float GetOpCategoryEdgeDarkenFactorForTable(const OpCategoryColorTable& table);
+
+// Scales the RGB channels of `color` by `scale` (clamped to `[0, 255]`) while
+// preserving the alpha channel unchanged.
+ImU32 DarkenColorRgb(ImU32 color, float scale);
 
 }  // namespace traceviewer
 

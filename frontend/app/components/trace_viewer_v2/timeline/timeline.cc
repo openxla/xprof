@@ -4277,6 +4277,14 @@ internal::EventColorLookup Timeline::MakeEventColorLookup() const {
                                     op_category_ctx);
 }
 
+float Timeline::OpCategoryEdgeDarkenFactorForGroup(
+    const Group* absl_nullable group) const {
+  if (!IsOpCategoryColoringActive() || !internal::IsXlaOpsGroup(group)) {
+    return 0.0f;
+  }
+  return palette_.GetOpCategoryEdgeDarkenFactor();
+}
+
 void Timeline::SetOpCategoryColoringEnabled(bool enabled) {
   if (op_category_coloring_enabled_ == enabled) {
     return;
@@ -6572,8 +6580,9 @@ EventRect Timeline::CalculateEventRect(
   // Clip the event rectangle to the visible window bounds.
   const Pixel clipped_left = std::max(left, screen_x_offset);
   const Pixel clipped_right = std::min(right, timeline_right_boundary);
+  const bool right_clipped = right > timeline_right_boundary;
 
-  return {clipped_left, top, clipped_right, bottom};
+  return {clipped_left, top, clipped_right, bottom, right_clipped};
 }
 
 ImVec2 Timeline::CalculateEventTextRect(absl::string_view event_name,
@@ -7396,6 +7405,7 @@ bool Timeline::RevealCounterSampleInternal(absl::string_view name,
     if (redraw_callback_) redraw_callback_();
     return true;
   }
+  if (data_time_range_.duration() > 0.0 && !in_data_range) return false;
   if (matched_group == -1) return false;
 
   const auto it =
@@ -7468,24 +7478,20 @@ void Timeline::MaybeResolvePendingCounterReveal() {
       return;
     }
     if (!data_time_range_.Contains(target)) {
-      if (!last_fetch_request_range_.Contains(data_time_range_)) {
-        pending_counter_reveal_.reset();
-        return;
-      }
-      // Fall through to resolve to the nearest sample when the entire data
-      // range is already covered.
-    } else {
-      // The initial load may have started before the trace bounds were known.
-      // Its final URL window can also replace an earlier focus.
-      // Focus once to request the missing window without undoing later pans.
-      if (pending_counter_reveal_->needs_focus) {
-        pending_counter_reveal_->needs_focus = false;
-        if (!visible_range_target().Contains(target)) {
-          FocusTimeRange(target);
-        }
-      }
+      // The trace has no sample at the target, see RevealCounterSample().
+      pending_counter_reveal_.reset();
       return;
     }
+    // The initial load may have started before the trace bounds were known.
+    // Its final URL window can also replace an earlier focus.
+    // Focus once to request the missing window without undoing later pans.
+    if (pending_counter_reveal_->needs_focus) {
+      pending_counter_reveal_->needs_focus = false;
+      if (!visible_range_target().Contains(target)) {
+        FocusTimeRange(target);
+      }
+    }
+    return;
   }
   const PendingCounterReveal pending = std::move(*pending_counter_reveal_);
   pending_counter_reveal_.reset();
@@ -8332,9 +8338,24 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
       draw_list->AddTriangleFilled(top, left_bottom, right_bottom, color);
     } else {
-      draw_list->AddRectFilled(ImVec2(rect.left, rect.top),
-                               ImVec2(rect.right, rect.bottom), event_color,
-                               corner_rounding, kImDrawFlags);
+      const float edge_darken_factor = OpCategoryEdgeDarkenFactorForGroup(grp);
+      const bool draw_op_category_hairline =
+          edge_darken_factor > 0.0f && !rect.right_clipped &&
+          corner_rounding == 0.0f &&
+          rect.right - rect.left >= kOpCategoryEdgeHairlineMinWidth;
+      if (draw_op_category_hairline) {
+        draw_list->AddRectFilled(ImVec2(rect.left, rect.top),
+                                 ImVec2(rect.right - 1.0f, rect.bottom),
+                                 event_color, corner_rounding, kImDrawFlags);
+        draw_list->AddRectFilled(
+            ImVec2(rect.right - 1.0f, rect.top),
+            ImVec2(rect.right, rect.bottom),
+            DarkenColorRgb(event_color, edge_darken_factor));
+      } else {
+        draw_list->AddRectFilled(ImVec2(rect.left, rect.top),
+                                 ImVec2(rect.right, rect.bottom), event_color,
+                                 corner_rounding, kImDrawFlags);
+      }
     }
     if (is_hovered) {
       hovered_event_index_ = event_index;

@@ -58,6 +58,7 @@ import {
   type CanvasSyncResult,
   type CommentAnchor,
   type CommentAnchorEvent,
+  CommentDraftStore,
   type CommentsChangeEvent,
   CommentsPanel,
   type CommentThread,
@@ -67,6 +68,7 @@ import {
   getThreadAnchor,
   loadOpenCommentCount,
   loadStoredComments,
+  type LocateOutcome,
   normalizeCanvasTimeRange,
   rangesMatch,
   type RegionAnnotationAnchor,
@@ -254,8 +256,13 @@ function toCommentAnchor(
   ) {
     return null;
   }
+  const selectionId =
+    event.eventIndex !== undefined || Boolean(event.uid)
+      ? getSelectedEventId(event)
+      : undefined;
   return {
     label: event.hloOpName || event.name,
+    ...(selectionId !== undefined ? {selectionId} : {}),
     event: {
       name: event.name,
       startUs: event.startUs,
@@ -914,6 +921,7 @@ declare interface TfTraceViewer {
   templateUrl: './trace_viewer_container.ng.html',
   styleUrls: ['./trace_viewer_container.scss'],
   providers: [
+    CommentDraftStore,
     {
       // Let the pointer pass through Material tooltips. Otherwise moving onto
       // a tooltip shown from inside the pinned source code tooltip counts as
@@ -1689,76 +1697,134 @@ export class TraceViewerContainer
   /**
    * Selects the timeline event with the given name and time and brings it into
    * view. The event is identified by name and time, not by index, because its
-   * index changes when trace data is reloaded.
+   * index changes when trace data is reloaded. Returns whether it was found.
    */
   revealEvent(
     event: Pick<FlowEventDetail, 'name' | 'startUs' | 'durationUs'>,
-  ): void {
-    this.traceViewerModule?.application
-      ?.instance()
-      ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
+  ): boolean {
+    const selected = this.captureSelection(() => {
+      this.traceViewerModule?.application
+        ?.instance()
+        ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
+    });
+    return selected !== undefined && selected.eventIndex !== -1;
+  }
+
+  /**
+   * Runs `navigate` and returns the selection that it made, if any. The
+   * timeline reports a selection before `navigate` returns.
+   */
+  private captureSelection(
+    navigate: () => void,
+  ): EntrySelectedEventDetail | undefined {
+    let selected: EntrySelectedEventDetail | undefined;
+    const listener = (e: Event) => {
+      if (isEntrySelectedEvent(e)) selected = e.detail;
+    };
+    window.addEventListener(EVENT_SELECTED_EVENT_NAME, listener);
+    try {
+      navigate();
+    } finally {
+      window.removeEventListener(EVENT_SELECTED_EVENT_NAME, listener);
+    }
+    return selected;
+  }
+
+  /** How the last annotation located from the Annotations panel was handled. */
+  protected locateOutcome?: LocateOutcome;
+
+  private locateEvent(event: CommentAnchorEvent): LocateOutcome {
+    if (this.revealEvent(event)) return 'exact';
+    // An instant event can have no duration (`NaN`).
+    const durationUs =
+      Number.isFinite(event.durationUs) && event.durationUs > 0
+        ? event.durationUs
+        : 0;
+    return this.locateTime(event.startUs, event.startUs + durationUs);
+  }
+
+  /** Returns whether `[startUs, endUs]` overlaps the loaded trace bounds. */
+  private isInDataTimeRange(startUs: number, endUs: number): boolean {
+    const app = this.traceViewerModule?.application?.instance?.();
+    if (!app) return false;
+    if (!app.getDataTimeRange) return true;
+    const range = app.getDataTimeRange();
+    return range !== undefined && endUs >= range[0] && startUs <= range[1];
+  }
+
+  /** Shows the time of an anchor that is not in the loaded trace data. */
+  private locateTime(startUs: number, endUs: number): LocateOutcome {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app || !this.isInDataTimeRange(startUs, endUs)) return 'not_found';
+    if (app.focusTimeRange) {
+      app.focusTimeRange(startUs, endUs);
+    } else {
+      const halfWindow = 500;
+      app.setVisibleRange?.(startUs - halfWindow, endUs + halfWindow);
+    }
+    return 'time_fallback';
   }
 
   /** Navigates the timeline to the target described by `anchor`. */
-  locateAnnotation(anchor: AnnotationAnchor): void {
+  locateAnnotation(anchor: AnnotationAnchor): LocateOutcome {
     switch (anchor.kind) {
       case 'event':
-        this.revealEvent(anchor.event);
-        return;
+        return this.locateEvent(anchor.event);
       case 'flow':
-        this.revealEvent(
+        return this.locateEvent(
           anchor.direction === 'incoming' ? anchor.fromEvent : anchor.toEvent,
         );
-        return;
       case 'detail_field':
-        this.revealEvent(anchor.event);
-        return;
+        return this.locateEvent(anchor.event);
       case 'view': {
         const start = Math.min(anchor.startUs, anchor.endUs);
         const end = Math.max(anchor.startUs, anchor.endUs);
+        if (!this.isInDataTimeRange(start, end)) return 'not_found';
         const app = this.traceViewerModule?.application?.instance?.();
         if (app?.showTimeRange) {
           app.showTimeRange(start, end);
         } else {
           app?.setVisibleRange?.(start, end);
         }
-        return;
+        return 'exact';
       }
       case 'time_range':
       case 'region': {
+        const start = Math.min(anchor.startUs, anchor.endUs);
+        const end = Math.max(anchor.startUs, anchor.endUs);
+        if (!this.isInDataTimeRange(start, end)) return 'not_found';
         this.traceViewerModule?.application
           ?.instance()
           ?.focusTimeRange?.(anchor.startUs, anchor.endUs);
-        return;
+        return 'exact';
       }
       case 'bookmark': {
+        if (!this.isInDataTimeRange(anchor.timeUs, anchor.timeUs)) {
+          return 'not_found';
+        }
         this.traceViewerModule?.application
           ?.instance()
           ?.focusTimeRange?.(anchor.timeUs, anchor.timeUs);
-        return;
+        return 'exact';
       }
       case 'counter': {
-        const app = this.traceViewerModule?.application?.instance();
-        const revealed =
-          app?.revealCounterSample !== undefined
-            ? app.revealCounterSample(
+        let revealed = false;
+        const selected = this.captureSelection(() => {
+          revealed =
+            this.traceViewerModule?.application
+              ?.instance()
+              ?.revealCounterSample?.(
                 anchor.name,
                 anchor.timeUs,
                 anchor.pid ?? -1,
-              )
-            : false;
-        if (!revealed) {
-          if (app?.focusTimeRange !== undefined) {
-            app.focusTimeRange(anchor.timeUs, anchor.timeUs);
-          } else {
-            const halfWindow = 500;
-            app?.setVisibleRange?.(
-              anchor.timeUs - halfWindow,
-              anchor.timeUs + halfWindow,
-            );
-          }
-        }
-        return;
+              ) ?? false;
+        });
+        if (!revealed) return this.locateTime(anchor.timeUs, anchor.timeUs);
+        // The timeline selects the nearest sample when the original one is not
+        // loaded. It selects nothing yet if it has to load the sample first.
+        const isOriginalSample =
+          !selected || Math.abs(selected.startUs - anchor.timeUs) < 1;
+        return isOriginalSample ? 'exact' : 'time_fallback';
       }
       default: {
         const exhaustive: never = anchor;
@@ -2410,6 +2476,7 @@ export class TraceViewerContainer
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly ngZone = inject(NgZone);
   private readonly el: ElementRef = inject(ElementRef);
+  private readonly commentDraftStore = inject(CommentDraftStore);
 
   constructor() {
     this.search$
@@ -2781,6 +2848,7 @@ export class TraceViewerContainer
         this.awaitingLoadAfterDatasetReset = false;
         this.selectedRegionAnchor = null;
         this.resetTraceUndoState();
+        this.commentDraftStore.clear();
       }
       if (
         changes['commentsSessionId'] ||
@@ -2790,6 +2858,7 @@ export class TraceViewerContainer
           this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
       ) {
         this.composerFocusRequest = 0;
+        this.locateOutcome = undefined;
         if (!this.rightSidePanelEnabled) {
           this.selectedRegionAnchor = null;
         }
@@ -3214,6 +3283,7 @@ export class TraceViewerContainer
     this.hoveredMiniGraphNode = undefined;
     this.focusedMiniGraphNode = undefined;
     this.resetTemporaryHighlight();
+    this.locateOutcome = undefined;
     this.selectedEventIndex = -1;
     this.selectedEventPresentInTimeline = false;
     this.resolvedOperandNames = new Set();
@@ -3409,6 +3479,10 @@ export class TraceViewerContainer
     if (!isEntrySelectedEvent(e)) {
       return;
     }
+    if (this.locateOutcome !== undefined) {
+      this.locateOutcome = undefined;
+      this.cdRef.markForCheck();
+    }
     this.selectedRegionAnchor = null;
     if (this.commentAnchor?.annotation?.kind === 'region') {
       this.commentAnchor = null;
@@ -3450,6 +3524,7 @@ export class TraceViewerContainer
 
   private readonly eventsSelectedEventListener = (e: Event) => {
     if (isEventsSelectedEvent(e)) {
+      this.locateOutcome = undefined;
       const boxSelection = parseSelectModeBoxSelection(
         e.detail.events_selected_data,
         e.detail,
@@ -3480,6 +3555,7 @@ export class TraceViewerContainer
     ) {
       // WASM emits an empty `{}` detail when a box selection is cleared (including
       // dragging an empty selection box while a single event was selected).
+      this.locateOutcome = undefined;
       this.selectedRegionAnchor = null;
       this.hasSelectedEvent = false;
       this.hasSelectedEvents = false;

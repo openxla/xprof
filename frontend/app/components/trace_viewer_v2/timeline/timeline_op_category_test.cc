@@ -1,3 +1,4 @@
+#include <cfloat>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -13,10 +14,13 @@
 #include "frontend/app/components/trace_viewer_v2/color/op_category_colors.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_test_fixture.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer {
 namespace {
+
+using ::testing::FloatEq;
 
 // Builds a two-track interned timeline with an `XLA Ops` track and a
 // non-`XLA Ops` track sharing event names across repeated steps.
@@ -629,5 +633,182 @@ TEST(TimelineOpCategoryTest,
             kSentinelHostBlended);
 }
 
+using TimelineOpCategoryMockImGuiTest = testing::MockTimelineImGuiFixture;
+using TimelineOpCategoryRealImGuiTest = testing::RealTimelineImGuiFixture;
+
+TEST_F(TimelineOpCategoryMockImGuiTest,
+       DrawEventDraws1pxRightEdgeHairlineOnlyWhenWideAndActiveOnXlaOps) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+
+  timeline_.SetTimelineData(MakeInternedXlaAndHostData());
+  timeline_.SetOpNameCategories({{"fusion.1", OpCategory::kCollectives}});
+
+  const EventRect wide_rect{
+      .left = 100.0f, .top = 10.0f, .right = 120.0f, .bottom = 28.0f};
+  const EventRect narrow_rect{
+      .left = 100.0f, .top = 10.0f, .right = 103.5f, .bottom = 28.0f};
+  ImDrawList draw_list(ImGui::GetDrawListSharedData());
+
+  auto draw_and_count_verts = [&](int group_idx, int event_idx,
+                                  const EventRect& rect) -> int {
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f));
+    ImGui::Begin("test", /*p_open=*/nullptr, ImGuiWindowFlags_NoDecoration);
+    draw_list._ResetForNewFrame();
+    draw_list.PushClipRectFullScreen();
+    draw_list.PushTexture(ImGui::GetIO().Fonts->TexRef);
+    timeline_.CallDrawEvent(group_idx, event_idx, rect, &draw_list);
+    ImGui::End();
+    ImGui::Render();
+    return draw_list.VtxBuffer.Size;
+  };
+
+  // Disabled: no right-edge hairline quad (only 1 quad = 4 vertices).
+  EXPECT_EQ(draw_and_count_verts(/*group_idx=*/0, /*event_idx=*/0, wide_rect),
+            4);
+
+  timeline_.SetOpCategoryColoringEnabled(true);
+
+  // Active on XLA Ops with width >= 4px: non-overlapping fill quad + 1px
+  // hairline quad (8 vertices total).
+  ASSERT_EQ(draw_and_count_verts(/*group_idx=*/0, /*event_idx=*/0, wide_rect),
+            8);
+  const ImU32 fill_color = color_palette_.GetOpCategoryColor(
+      OpCategory::kCollectives, "fusion.1");
+  const ImU32 expected_edge =
+      DarkenColorRgb(fill_color, kLightOpCategoryEdgeDarkenFactor);
+  EXPECT_FLOAT_EQ(draw_list.VtxBuffer[0].pos.x, wide_rect.left);
+  EXPECT_FLOAT_EQ(draw_list.VtxBuffer[1].pos.x, wide_rect.right - 1.0f);
+  EXPECT_EQ(draw_list.VtxBuffer[4].col, expected_edge);
+  EXPECT_FLOAT_EQ(draw_list.VtxBuffer[4].pos.x, wide_rect.right - 1.0f);
+  EXPECT_FLOAT_EQ(draw_list.VtxBuffer[5].pos.x, wide_rect.right);
+
+  // Right-clipped XLA Ops slice: no hairline at viewport boundary (4 verts).
+  const EventRect right_clipped_rect{
+      .left = 100.0f,
+      .top = 10.0f,
+      .right = 120.0f,
+      .bottom = 28.0f,
+      .right_clipped = true,
+  };
+  EXPECT_EQ(draw_and_count_verts(/*group_idx=*/0, /*event_idx=*/0,
+                                 right_clipped_rect),
+            4);
+
+  // Hovered XLA Ops slice uses rounded corners: suppress square hairline so
+  // sharp corners do not protrude outside `kHoverCornerRounding`.
+  io.AddMousePosEvent(110.0f, 18.0f);
+  const int hovered_verts =
+      draw_and_count_verts(/*group_idx=*/0, /*event_idx=*/0, wide_rect);
+  EXPECT_GT(hovered_verts, 8);
+  for (int i = 0; i < hovered_verts; ++i) {
+    EXPECT_NE(draw_list.VtxBuffer[i].col, expected_edge);
+  }
+  io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+
+  // Active on XLA Ops with width < 4px: no hairline (4 vertices).
+  EXPECT_EQ(
+      draw_and_count_verts(/*group_idx=*/0, /*event_idx=*/0, narrow_rect), 4);
+
+  // Active on non-XLA Ops track: no hairline even when wide (4 vertices).
+  EXPECT_EQ(draw_and_count_verts(/*group_idx=*/1, /*event_idx=*/6, wide_rect),
+            4);
+}
+
+TEST(TimelineOpCategoryTest, CalculateEventRectFlagsRightClippedSlices) {
+  ColorPalette palette = ColorPalette::Default();
+  testing::MockTimeline timeline(palette);
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+
+  const EventRect unclipped = timeline.CalculateEventRect(
+      /*start=*/10.0, /*end=*/50.0, /*screen_x_offset=*/0.0f,
+      /*screen_y_offset=*/0.0f, /*px_per_time_unit=*/2.0,
+      /*level_in_group=*/0, /*timeline_width=*/200.0f,
+      /*event_height=*/18.0f, /*padding_bottom=*/1.0f);
+  EXPECT_FALSE(unclipped.right_clipped);
+
+  const EventRect clipped = timeline.CalculateEventRect(
+      /*start=*/80.0, /*end=*/120.0, /*screen_x_offset=*/0.0f,
+      /*screen_y_offset=*/0.0f, /*px_per_time_unit=*/2.0,
+      /*level_in_group=*/0, /*timeline_width=*/200.0f,
+      /*event_height=*/18.0f, /*padding_bottom=*/1.0f);
+  EXPECT_TRUE(clipped.right_clipped);
+  EXPECT_FLOAT_EQ(clipped.right, 200.0f);
+}
+
+TEST_F(TimelineOpCategoryRealImGuiTest,
+       GpuFlameBatchSetsEdgeDarkenFactorOnlyOnDynamicRawXlaOpsNotMipTiles) {
+  ImGui::GetIO().DisplaySize = ImVec2(1280.0f, 720.0f);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // 1. Dynamic raw events on XLA Ops (level 0) + Framework Ops (level 1).
+  FlameChartTimelineData small_data = MakeInternedXlaAndHostData();
+  timeline_.set_data_time_range({0.0, 60.0});
+  timeline_.SetTimelineData(std::move(small_data));
+  timeline_.SetVisibleRange({0.0, 60.0}, /*animate=*/false);
+  timeline_.SetOpNameCategories({{"fusion.1", OpCategory::kCollectives}});
+
+  // Disabled -> all batches have edge_darken_factor == 0.
+  const std::vector<Timeline::GpuFlameBatch>& disabled_batches =
+      testing::DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(disabled_batches.size(), 2u);
+  EXPECT_THAT(disabled_batches[0].edge_darken_factor, FloatEq(0.0f));
+  EXPECT_THAT(disabled_batches[1].edge_darken_factor, FloatEq(0.0f));
+
+  // Enabled in Light theme -> only XLA Ops dynamic batch gets light factor.
+  timeline_.SetOpCategoryColoringEnabled(true);
+  const std::vector<Timeline::GpuFlameBatch>& light_batches =
+      testing::DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(light_batches.size(), 2u);
+  EXPECT_TRUE(light_batches[0].is_dynamic);
+  EXPECT_THAT(light_batches[0].edge_darken_factor,
+              FloatEq(kLightOpCategoryEdgeDarkenFactor));
+  EXPECT_THAT(light_batches[1].edge_darken_factor, FloatEq(0.0f));
+
+  // Switched to Dark theme -> XLA Ops dynamic batch gets dark factor.
+  ASSERT_OK(color_palette_.FromPreset("Dracula"));
+  const std::vector<Timeline::GpuFlameBatch>& dark_batches =
+      testing::DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(dark_batches.size(), 2u);
+  EXPECT_THAT(dark_batches[0].edge_darken_factor,
+              FloatEq(kDarkOpCategoryEdgeDarkenFactor));
+  EXPECT_THAT(dark_batches[1].edge_darken_factor, FloatEq(0.0f));
+
+  // 2. Aggregated MIP tile batch on XLA Ops must NEVER enable the hairline.
+  FlameChartTimelineData mip_data;
+  mip_data.interned_string_pool = {"", "fusion.1"};
+  mip_data.groups = {
+      Group{
+          .name = std::string(kXlaOps),
+          .start_level = 0,
+          .nesting_level = kThreadNestingLevel,
+          .expanded = true,
+      },
+  };
+  constexpr int kMipEvents = 5000;
+  mip_data.level_offsets = {0, kMipEvents};
+  mip_data.Reserve(kMipEvents);
+  for (int i = 0; i < kMipEvents; ++i) {
+    mip_data.entry_start_times.push_back(static_cast<double>(i * 10));
+    mip_data.entry_total_times.push_back(8.0);
+    mip_data.entry_name_indices.push_back(1);
+    mip_data.entry_levels.push_back(0);
+  }
+  timeline_.set_data_time_range({0.0, static_cast<double>(kMipEvents * 10)});
+  timeline_.SetTimelineData(std::move(mip_data));
+  timeline_.SetVisibleRange({0.0, static_cast<double>(kMipEvents * 10)},
+                            /*animate=*/false);
+
+  const std::vector<Timeline::GpuFlameBatch>& mip_batches =
+      testing::DrawFrameAndGetBatches(timeline_);
+  ASSERT_FALSE(mip_batches.empty());
+  for (const Timeline::GpuFlameBatch& batch : mip_batches) {
+    EXPECT_FALSE(batch.is_dynamic);
+    EXPECT_THAT(batch.edge_darken_factor, FloatEq(0.0f));
+  }
+}
 }  // namespace
 }  // namespace traceviewer

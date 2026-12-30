@@ -4717,7 +4717,7 @@ bool Timeline::RestoreSavedFullOverview() {
     if (had_dependencies) {
       EmitSelectedEventDependencies();
     }
-    if (!search_query_lower_.empty()) {
+    if (!search_query_.empty()) {
       if (search_results_.empty()) {
         RecomputeSearchResults();
       } else {
@@ -4832,7 +4832,7 @@ void Timeline::ResetForNewDataset() {
   group_index_to_scroll_to_ = -1;
 
   // Search.
-  search_query_lower_.clear();
+  search_query_.clear();
   ReleaseContainer(search_results_);
   matching_event_indices_.clear();
   current_search_result_index_ = -1;
@@ -7817,7 +7817,7 @@ void Timeline::DrawEvent(int group_index, int event_index,
     ImU32 event_color = GetEventColor(grp, event_index);
 
     bool matches_search = false;
-    if (!search_query_lower_.empty()) {
+    if (!search_query_.empty()) {
       matches_search = matching_event_indices_.contains(event_index);
       if (!matches_search) {
         // Gray out non-matching events with muted grayscale and lower opacity
@@ -8012,7 +8012,7 @@ void Timeline::DrawEventsForLevel(int group_index,
       });
 
   const size_t visible_count = last_idx - first_idx;
-  if (search_query_lower_.empty() && px_per_time_unit > 0.0) {
+  if (search_query_.empty() && px_per_time_unit > 0.0) {
     if (has_level && matches_mip_level &&
         level_mip_pyramids_[global_level].has_pyramid &&
         (level_mip_pyramids_[global_level].raw_events_compacted ||
@@ -8064,7 +8064,7 @@ void Timeline::DrawEventsForLevel(int group_index,
     }
   }
 
-  if (search_query_lower_.empty() &&
+  if (search_query_.empty() &&
       TryDrawDynamicGpuEventsForLevel(DynamicGpuLevelDrawRequest{
           .group_index = group_index,
           .global_level = global_level,
@@ -8101,7 +8101,7 @@ void Timeline::DrawEventsForLevel(int group_index,
 
     const bool is_instant = dur <= 1e-06;
     const bool is_selected = (selected_event_index_ == event_index);
-    const bool matches_search = !search_query_lower_.empty() &&
+    const bool matches_search = !search_query_.empty() &&
                                 matching_event_indices_.contains(event_index);
 
     if (is_instant) {
@@ -11752,12 +11752,11 @@ void Timeline::MaybeRequestData() {
 }
 
 void Timeline::SetSearchQuery(absl::string_view query) {
-  const std::string new_query_lower = absl::AsciiStrToLower(query);
-  if (search_query_lower_ == new_query_lower) {
+  if (search_query_ == query) {
     if (redraw_callback_) redraw_callback_();
     return;
   }
-  search_query_lower_ = new_query_lower;
+  search_query_ = std::string(query);
   pending_navigation_event_id_.reset();
   search_results_.clear();
   matching_event_indices_.clear();
@@ -11795,11 +11794,10 @@ void Timeline::ScanLocalSearchResults(bool skip_prefix_matches) {
       return;
     }
     const absl::string_view name = GetEventName(group, idx);
-    if (skip_prefix_matches &&
-        absl::StartsWithIgnoreCase(name, search_query_lower_)) {
+    if (skip_prefix_matches && absl::StartsWith(name, search_query_)) {
       return;
     }
-    if (!MatchesSearchQuery(timeline_data_, idx, search_query_lower_, name)) {
+    if (!MatchesSearchQuery(timeline_data_, idx, search_query_, name)) {
       return;
     }
     if (level < 0) {
@@ -11856,7 +11854,7 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
   matching_event_indices_.clear();
   current_search_result_index_ = -1;
 
-  if (search_query_lower_.empty()) {
+  if (search_query_.empty()) {
     if (redraw_callback_) redraw_callback_();
     return;
   }
@@ -11928,8 +11926,8 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
     }
   }
 
-  // Merge local loaded events that match by substring or event arguments, which
-  // backend prefix search does not return.
+  // Merge local loaded events that backend case-sensitive prefix search does
+  // not return (case-mismatched prefixes, substrings, or event arguments).
   ScanLocalSearchResults(/*skip_prefix_matches=*/true);
 
   if (search_results_.empty()) {

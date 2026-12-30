@@ -3146,10 +3146,11 @@ class Timeline {
   // `matching_event_indices_`.
   void AppendLocalSearchResult(int index, int level, const Group* group,
                                absl::string_view name);
-  // Scans loaded events matching `search_query_lower_` (hoisting group lookup
+  // Scans loaded events matching `search_query_` (hoisting group lookup
   // per level on contiguous layouts) and appends them via
   // `AppendLocalSearchResult()`. When `skip_prefix_matches` is true, skips
-  // events already in `matching_event_indices_` or prefix-matched by name.
+  // events already in `matching_event_indices_` or case-sensitive prefix
+  // matches handled by backend prefix search.
   void ScanLocalSearchResults(bool skip_prefix_matches);
 
   // Handles mouse input for creating curtains.
@@ -4277,7 +4278,8 @@ class Timeline {
   // The in-progress track drag, if any.
   std::optional<TrackDrag> track_drag_;
 
-  std::string search_query_lower_;
+  // The query as typed, because backend prefix search is case-sensitive.
+  std::string search_query_;
   std::vector<SearchResult> search_results_;
   int current_search_result_index_ = -1;
   std::optional<EventId> pending_navigation_event_id_;

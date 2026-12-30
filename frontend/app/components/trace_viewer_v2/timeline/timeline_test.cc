@@ -3919,6 +3919,125 @@ TEST(TimelineTest, SetSearchQueryMatchesEntryArgsAndSparseEntryArgs) {
   EXPECT_EQ(timeline.get_search_results_count(), 0);
 }
 
+TEST(TimelineTest, SetSearchResultsPreservesCaseMismatchedLocalPrefixMatches) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.groups.push_back({.name = "Group 1",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true,
+                         .pid = 1,
+                         .tid = 1});
+  data.level_offsets = {0, 3};
+  data.level_event_indices = {0, 1, 2};
+  data.entry_names = {"Fusion.1", "fusion.2", "my_fusion"};
+  data.entry_levels = {0, 0, 0};
+  data.entry_start_times = {100.0, 200.0, 300.0};
+  data.entry_total_times = {10.0, 10.0, 10.0};
+  data.entry_event_ids = {101, 102, 103};
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 1000.0});
+
+  timeline.SetSearchQuery("fusion");
+  ASSERT_EQ(timeline.get_search_results_count(), 3);
+
+  // Backend prefix search is case-sensitive and returns only "fusion.2".
+  ParsedTraceEvents backend_results;
+  backend_results.flame_events = {
+      {.ph = Phase::kComplete,
+       .event_id = 102,
+       .pid = 1,
+       .tid = 1,
+       .name = "fusion.2",
+       .ts = 200.0,
+       .dur = 10.0},
+  };
+  timeline.SetSearchResults(backend_results);
+
+  EXPECT_EQ(timeline.get_search_results_count(), 3);
+  std::vector<absl::string_view> resolved_names;
+  for (const Timeline::SearchResult& res :
+       timeline.get_search_results_for_test()) {
+    resolved_names.push_back(res.name);
+  }
+  EXPECT_THAT(resolved_names,
+              UnorderedElementsAre("Fusion.1", "fusion.2", "my_fusion"));
+  EXPECT_THAT(CollectSetBits(timeline.get_matching_event_indices_for_test()),
+              UnorderedElementsAre(0, 1, 2));
+
+  // If backend also returns the mixed-case event, it must not be duplicated.
+  backend_results.flame_events.push_back({.ph = Phase::kComplete,
+                                          .event_id = 101,
+                                          .pid = 1,
+                                          .tid = 1,
+                                          .name = "Fusion.1",
+                                          .ts = 100.0,
+                                          .dur = 10.0});
+  timeline.SetSearchResults(backend_results);
+
+  EXPECT_EQ(timeline.get_search_results_count(), 3);
+  std::vector<absl::string_view> deduped_names;
+  for (const Timeline::SearchResult& res :
+       timeline.get_search_results_for_test()) {
+    deduped_names.push_back(res.name);
+  }
+  EXPECT_THAT(deduped_names,
+              UnorderedElementsAre("Fusion.1", "fusion.2", "my_fusion"));
+}
+
+TEST(TimelineTest, SetSearchQueryCaseChangeUpdatesPrefixSkipFilter) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  auto make_data = []() {
+    FlameChartTimelineData data;
+    data.groups.push_back({.name = "Group 1",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = 1,
+                           .tid = 1});
+    data.level_offsets = {0, 2};
+    data.level_event_indices = {0, 1};
+    data.entry_names = {"Fusion.1", "fusion.2"};
+    data.entry_levels = {0, 0};
+    data.entry_start_times = {100.0, 200.0};
+    data.entry_total_times = {10.0, 10.0};
+    data.entry_event_ids = {101, 102};
+    return data;
+  };
+  timeline.SetTimelineData(make_data());
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 1000.0});
+
+  timeline.SetSearchQuery("fusion");
+  // Empty backend response keeps case-mismatched "Fusion.1", skips exact
+  // case-sensitive prefix "fusion.2".
+  timeline.SetSearchResults(ParsedTraceEvents{});
+  ASSERT_EQ(timeline.get_search_results_for_test().size(), 1u);
+  EXPECT_EQ(timeline.get_search_results_for_test()[0].name, "Fusion.1");
+
+  // Changing query casing immediately rebuilds local matches (so a failed
+  // follow-up backend request cannot leave the old merged result active) and
+  // updates the case-sensitive prefix filter.
+  timeline.SetSearchQuery("Fusion");
+  ASSERT_EQ(timeline.get_search_results_for_test().size(), 2u);
+  EXPECT_EQ(timeline.get_current_search_result_index(), -1);
+  timeline.SetSearchResults(ParsedTraceEvents{});
+  ASSERT_EQ(timeline.get_search_results_for_test().size(), 1u);
+  EXPECT_EQ(timeline.get_search_results_for_test()[0].name, "fusion.2");
+
+  // ResetForNewDataset clears both search_query_ and search_results_, so
+  // searching for the same query after reloading recomputes matches rather
+  // than returning early on the equality guard.
+  timeline.ResetForNewDataset();
+  EXPECT_EQ(timeline.get_search_results_count(), 0);
+  timeline.SetTimelineData(make_data());
+  timeline.SetSearchQuery("Fusion");
+  EXPECT_EQ(timeline.get_search_results_count(), 2);
+}
+
 struct SearchQueryRedrawCase {
   absl::string_view test_name;
   absl::string_view initial_query;
@@ -34272,7 +34391,7 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_TRUE(timeline_.timeline_data().level_event_indices.empty());
 
   // Verify SetSearchResults operates cleanly without entry_levels
-  timeline_.SetSearchQuery("opa");
+  timeline_.SetSearchQuery("OpA");
   ParsedTraceEvents search_results;
   TraceEvent ev;
   ev.ph = Phase::kComplete;

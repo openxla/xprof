@@ -2,7 +2,7 @@
 
 import atexit
 import collections
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import contextlib
 import copy
 import functools
@@ -17,7 +17,7 @@ import tempfile
 import textwrap
 import threading
 import time
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from absl import logging
 
@@ -117,6 +117,147 @@ def build_truncation_fields(
         round(float(total_value), ndigits) if total_value is not None else None
     )
   return fields
+
+
+# Values of the `detail` argument of tools that print compact rows by default.
+# "summary" prints compact rows. "full" prints the complete rows.
+DETAIL_SUMMARY = "summary"
+DETAIL_FULL = "full"
+Detail = Literal["summary", "full"]
+
+# The `note` of a summary result.
+SUMMARY_NOTE = (
+    "Compact rows: some fields are cut, left out, or moved to shared_fields."
+    " Pass --detail=full for the complete rows."
+)
+
+
+def mark_unbounded(payload: dict[str, Any], limit_flag: str) -> None:
+  """Marks a summary result whose row limit asks for all rows.
+
+  Args:
+    payload: The summary result; updated in place. It must have a `note`.
+    limit_flag: The CLI flag of the row limit, for example "--limit".
+  """
+  payload["unbounded"] = True
+  payload["note"] = (
+      f"{payload['note']} {limit_flag} asks for all rows, so the size of this"
+      f" output has no bound. Pass a positive {limit_flag} for a bounded"
+      " result."
+  )
+
+
+def check_detail(detail: str) -> None:
+  """Raises ValueError if `detail` is not "summary" or "full"."""
+  if detail not in (DETAIL_SUMMARY, DETAIL_FULL):
+    raise ValueError(
+        f"detail must be {DETAIL_SUMMARY!r} or {DETAIL_FULL!r}, got {detail!r}."
+    )
+
+
+def shorten_text(text: str, max_chars: int, *, keep_end: bool = False) -> str:
+  """Cuts a long text to a fixed length and marks the cut.
+
+  Args:
+    text: The text to cut.
+    max_chars: The number of characters of `text` to keep.
+    keep_end: If True, keeps the end of `text` (for example the file name of a
+      path). If False, keeps the start.
+
+  Returns:
+    `text` unchanged if it has at most `max_chars` characters. Otherwise the
+    kept characters and a marker such as `...(+120 chars)` that gives the
+    number of characters left out.
+  """
+  if len(text) <= max_chars:
+    return text
+  marker = f"...(+{len(text) - max_chars} chars)"
+  if keep_end:
+    return marker + text[len(text) - max_chars :]
+  return text[:max_chars] + marker
+
+
+def _is_empty_value(value: Any) -> bool:
+  """Returns True for None, False, zero, and empty strings, lists and dicts."""
+  if value is None:
+    return True
+  if isinstance(value, (bool, int, float)):
+    return value == 0
+  if isinstance(value, (str, list, dict)):
+    return not value
+  return False
+
+
+def compact_record(
+    record: Mapping[str, Any],
+    *,
+    optional_fields: Collection[str] = (),
+    max_chars: Mapping[str, int] | None = None,
+    keep_end_fields: Collection[str] = (),
+    float_decimals: int | None = None,
+) -> dict[str, Any]:
+  """Returns a compact copy of one output row.
+
+  The copy keeps the field order of `record`. Readers that use
+  `row.get(field, <empty value>)` get the same value for a field that is left
+  out.
+
+  Args:
+    record: The output row.
+    optional_fields: Fields to leave out when their value is None, False, zero,
+      or an empty string, list or dict.
+    max_chars: The maximum number of characters of each named string field.
+      Longer values are cut with `shorten_text`. If None, no field is cut.
+    keep_end_fields: Fields of `max_chars` that keep the end of the text instead
+      of the start.
+    float_decimals: If set, the number of decimal places of float values.
+
+  Returns:
+    The compact row.
+  """
+  max_chars = max_chars or {}
+  compact: dict[str, Any] = {}
+  for field, value in record.items():
+    if field in optional_fields and _is_empty_value(value):
+      continue
+    if isinstance(value, str) and field in max_chars:
+      value = shorten_text(
+          value, max_chars[field], keep_end=field in keep_end_fields
+      )
+    elif isinstance(value, float) and float_decimals is not None:
+      value = round(value, float_decimals)
+    compact[field] = value
+  return compact
+
+
+def split_shared_fields(
+    records: Sequence[Mapping[str, Any]], fields: Sequence[str]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+  """Moves the fields that have one value in all records out of the records.
+
+  Args:
+    records: The output rows.
+    fields: The fields that can move, in output order.
+
+  Returns:
+    The rows without the moved fields, and the moved fields with their values.
+    A field moves only when there are at least 2 rows and each row has the
+    field with the same value.
+  """
+  shared: dict[str, Any] = {}
+  if len(records) > 1:
+    first = records[0]
+    for field in fields:
+      if field in first and all(
+          field in record and record[field] == first[field]
+          for record in records
+      ):
+        shared[field] = first[field]
+  rows = [
+      {field: value for field, value in record.items() if field not in shared}
+      for record in records
+  ]
+  return rows, shared
 
 
 def is_rpc_exception(exception: BaseException) -> bool:

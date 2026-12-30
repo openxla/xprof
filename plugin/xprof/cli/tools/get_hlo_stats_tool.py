@@ -15,6 +15,33 @@ from xprof.protobuf import hlo_stats_pb2
 
 _OP_NAME_REGEX = re.compile(r"%([^%=]+) =")
 
+# An HTML tag. Quoted attribute values can contain ">", for example a
+# `<lambda>` frame in the `title` of a source cell.
+_HTML_TAG_RE = re.compile(r"<(?:[^>'\"]|'[^']*'|\"[^\"]*\")*>")
+
+# Fields of a summary row that are left out when they are empty or zero.
+_SUMMARY_OPTIONAL_FIELDS = frozenset({
+    "core_type",
+    "flops",
+    "measured_flop_rate",
+    "parent_op_name",
+    "source_file",
+    "source_line",
+    "tf_op_name",
+})
+
+# Maximum characters of the long text fields of a summary row. A source path
+# keeps its end, which has the file name.
+_SUMMARY_MAX_CHARS = {"source_file": 96, "tf_op_name": 256}
+_SUMMARY_KEEP_END_FIELDS = frozenset({"source_file"})
+
+# Decimal places of the floats in a summary row.
+_SUMMARY_FLOAT_DECIMALS = 4
+
+# Fields that a summary moves to `shared_fields` when all rows have the same
+# value.
+_SUMMARY_SHAREABLE_FIELDS = ("program_id", "core_type")
+
 
 @dataclasses.dataclass
 class HloOperationStats:
@@ -361,7 +388,7 @@ def _parse_hlo_stats_payload(
 
 
 @decorators.cached(expire=86400)
-def get_hlo_stats(
+def _get_full_hlo_stats(
     session_id: str,
     *,
     limit: int = 20,
@@ -370,36 +397,19 @@ def get_hlo_stats(
     include_nested: bool = False,
     bypass_cache: bool = False,
 ) -> str:
-  """Fetches detailed performance statistics for HLO operations.
-
-  By default only top-level operations are returned. Nested operations, such
-  as SparseCore ops inside a TensorCore offload op, have `rank` 0,
-  `self_time_percent` 0 and a non-empty `parent_op_name`. Their time is spent
-  on the SparseCore, not the TensorCore, so it is not part of the device time
-  that top-level rows are ranked against; never add it to top-level rows.
+  """Returns the complete result of `get_hlo_stats` (`detail="full"`).
 
   Args:
     session_id: The unique XProf session ID.
-    limit: The maximum number of records to return. Defaults to 20.
-    sort_by: The metric to sort by. Options: 'self_time', 'total_time',
-      'occurrences', 'flops', 'bandwidth'. Defaults to 'self_time'.
+    limit: The maximum number of records to return. 0 returns all records.
+    sort_by: The metric to sort by.
     category_filter: Optional category name to filter operations.
-    include_nested: Whether to also return nested operations, sorted together
-      with top-level ones and marked by `parent_op_name`. Defaults to False.
+    include_nested: Whether to also return nested operations.
     bypass_cache: Whether to bypass cache and recompute metrics.
 
   Returns:
-    A JSON-formatted string. On success this is an object whose `records`
-    key holds the HLO operation statistics, sorted by `sort_by` and cut to
-    `limit` rows. The object also has `truncated` (True if `limit` dropped
-    rows), `total_records` (matching rows before `limit`),
-    `top_level_records` (matching non-nested rows before `limit`),
-    `returned_records`, and `total_self_time_ms_all_records` (self time of
-    all matching top-level rows before `limit`; nested rows are excluded).
-    Read totals from these fields, not by summing `records`. When the trace
-    parses but contains no HLO-level operations, a Tier 2 envelope
-    ``{"status": "NO_DATA", "records": [], ...}`` with zeroed truncation
-    fields is returned instead, with exit code 0.
+    The JSON-formatted string that `get_hlo_stats` documents, with complete
+    rows.
 
   Raises:
     RuntimeError: If fetching or parsing HLO stats fails.
@@ -542,3 +552,113 @@ def get_hlo_stats(
       },
       indent=2,
   )
+
+
+def _summarize_record(record: dict[str, Any]) -> dict[str, Any]:
+  """Returns the compact form of one HLO stats row.
+
+  An HTML `source_file` cell (with the stack in a `title` attribute) keeps
+  only its visible text, the file path.
+
+  Args:
+    record: One complete row of `records`.
+
+  Returns:
+    The compact row.
+  """
+  source_file = record.get("source_file")
+  if isinstance(source_file, str) and "<" in source_file:
+    record = {
+        **record,
+        "source_file": _HTML_TAG_RE.sub("", source_file).strip(),
+    }
+  return decorators.compact_record(
+      record,
+      optional_fields=_SUMMARY_OPTIONAL_FIELDS,
+      max_chars=_SUMMARY_MAX_CHARS,
+      keep_end_fields=_SUMMARY_KEEP_END_FIELDS,
+      float_decimals=_SUMMARY_FLOAT_DECIMALS,
+  )
+
+
+def get_hlo_stats(
+    session_id: str,
+    *,
+    limit: int = 20,
+    sort_by: str = "self_time",
+    category_filter: str | None = None,
+    include_nested: bool = False,
+    bypass_cache: bool = False,
+    detail: decorators.Detail = "summary",
+) -> str:
+  """Fetches detailed performance statistics for HLO operations.
+
+  By default only top-level operations are returned. Nested operations, such
+  as SparseCore ops inside a TensorCore offload op, have `rank` 0,
+  `self_time_percent` 0 and a non-empty `parent_op_name`. Their time is spent
+  on the SparseCore, not the TensorCore, so it is not part of the device time
+  that top-level rows are ranked against; never add it to top-level rows.
+
+  Args:
+    session_id: The unique XProf session ID.
+    limit: The maximum number of records to return. Defaults to 20. 0 returns
+      all records.
+    sort_by: The metric to sort by. Options: 'self_time', 'total_time',
+      'occurrences', 'flops', 'bandwidth'. Defaults to 'self_time'.
+    category_filter: Optional category name to filter operations.
+    include_nested: Whether to also return nested operations, sorted together
+      with top-level ones and marked by `parent_op_name`. Defaults to False.
+    bypass_cache: Whether to bypass cache and recompute metrics.
+    detail: "summary" (the default) returns the same rows in compact form: a row
+      leaves out `tf_op_name`, `source_file`, `source_line`, `parent_op_name`,
+      `core_type`, `flops` and `measured_flop_rate` when they are empty or zero,
+      `source_file` keeps its visible path cut to its last 96 characters,
+      `tf_op_name` is cut to 256 characters, floats have 4 decimal places, and
+      `program_id` and `core_type` move to `shared_fields` when all rows have
+      the same value. "full" returns the complete rows.
+
+  Returns:
+    A JSON-formatted string. On success this is an object whose `records`
+    key holds the HLO operation statistics, sorted by `sort_by` and cut to
+    `limit` rows. The object also has `truncated` (True if `limit` dropped
+    rows), `total_records` (matching rows before `limit`),
+    `top_level_records` (matching non-nested rows before `limit`),
+    `returned_records`, and `total_self_time_ms_all_records` (self time of
+    all matching top-level rows before `limit`; nested rows are excluded).
+    Read totals from these fields, not by summing `records`. A summary also
+    has `shared_fields` (if any), `detail` and a `note`. When `limit` is 0,
+    a summary also has `unbounded` set to True. When the trace parses but
+    contains no HLO-level operations, a Tier 2 envelope
+    ``{"status": "NO_DATA", "records": [], ...}`` with zeroed truncation
+    fields is returned instead, with exit code 0.
+
+  Raises:
+    RuntimeError: If fetching or parsing HLO stats fails.
+    ValueError: If `detail` is unknown.
+  """
+  decorators.check_detail(detail)
+  result = _get_full_hlo_stats(
+      session_id,
+      limit=limit,
+      sort_by=sort_by,
+      category_filter=category_filter,
+      include_nested=include_nested,
+      bypass_cache=bypass_cache,
+  )
+  if detail == decorators.DETAIL_FULL:
+    return result
+  payload = json.loads(result)
+  records = payload.get("records")
+  if not records:
+    return result
+  payload["records"], shared = decorators.split_shared_fields(
+      [_summarize_record(record) for record in records],
+      _SUMMARY_SHAREABLE_FIELDS,
+  )
+  if shared:
+    payload["shared_fields"] = shared
+  payload["detail"] = detail
+  payload["note"] = decorators.SUMMARY_NOTE
+  if limit <= 0:
+    decorators.mark_unbounded(payload, "--limit")
+  return json.dumps(payload, indent=2)

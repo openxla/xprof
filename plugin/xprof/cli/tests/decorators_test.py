@@ -140,6 +140,60 @@ class DecoratorsTest(unittest.TestCase):
         },
     )
 
+  def test_shorten_text_keeps_start_or_end_with_marker(self):
+    self.assertEqual(
+        (
+            decorators.shorten_text("abcdefgh", 3),
+            decorators.shorten_text("abcdefgh", 3, keep_end=True),
+            decorators.shorten_text("abc", 3),
+        ),
+        ("abc...(+5 chars)", "...(+5 chars)fgh", "abc"),
+    )
+
+  def test_compact_record_drops_empty_optional_fields_only(self):
+    record = {
+        "name": "",
+        "rank": 0,
+        "flops": 0.0,
+        "nested": False,
+        "text": "abcdefgh",
+        "rate": 0.123456789,
+        "count": 3,
+    }
+    self.assertEqual(
+        decorators.compact_record(
+            record,
+            optional_fields={"flops", "nested", "rank"},
+            max_chars={"text": 4},
+            float_decimals=4,
+        ),
+        {"name": "", "text": "abcd...(+4 chars)", "rate": 0.1235, "count": 3},
+    )
+
+  def test_split_shared_fields_moves_only_common_values(self):
+    records = [
+        {"host": "h0", "chip": 0, "kind": "a"},
+        {"host": "h0", "chip": 1, "kind": "a"},
+        {"host": "h0", "chip": 2},
+    ]
+    self.assertEqual(
+        decorators.split_shared_fields(records, ("host", "chip", "kind")),
+        (
+            [{"chip": 0, "kind": "a"}, {"chip": 1, "kind": "a"}, {"chip": 2}],
+            {"host": "h0"},
+        ),
+    )
+
+  def test_split_shared_fields_keeps_single_row(self):
+    self.assertEqual(
+        decorators.split_shared_fields([{"host": "h0"}], ("host",)),
+        ([{"host": "h0"}], {}),
+    )
+
+  def test_check_detail_rejects_unknown_value(self):
+    with self.assertRaisesRegex(ValueError, "detail must be"):
+      decorators.check_detail("all")
+
   def test_compute_path_fingerprint_no_trace_inputs_sentinel(self):
     """Verifies empty directory emits NO_TRACE_INPUTS."""
     empty_dir = self.temp_dir / "empty_dir"

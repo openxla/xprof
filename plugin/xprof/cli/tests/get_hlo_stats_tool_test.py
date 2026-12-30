@@ -8,6 +8,7 @@ formatting, and has proper error response paths.
 import io
 import json
 import sys
+from typing import Any
 from unittest import mock
 
 from google.protobuf import json_format
@@ -18,6 +19,10 @@ from xprof.cli.internal import decorators
 from xprof.cli.internal.oss import xprof_client
 from xprof.cli.tools import get_hlo_stats_tool
 from xprof.protobuf import hlo_stats_pb2
+
+# A `detail` value that the tool rejects. It is typed `Any` so that the type
+# checker accepts the call.
+_UNKNOWN_DETAIL: Any = "all"
 
 
 class GetHloStatsToolTest(parameterized.TestCase):
@@ -609,9 +614,9 @@ class GetHloStatsToolTest(parameterized.TestCase):
     self.mock_client.fetch.return_value = (None, db.SerializeToString())
 
     with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
-      records = json.loads(get_hlo_stats_tool.get_hlo_stats("session_123"))[
-          "records"
-      ]
+      records = json.loads(
+          get_hlo_stats_tool.get_hlo_stats("session_123", detail="full")
+      )["records"]
 
     self.assertEqual(
         [r["op_name"] for r in records],
@@ -710,6 +715,58 @@ class GetHloStatsToolTest(parameterized.TestCase):
     )["records"]
     self.assertEqual(records[1]["parent_op_name"], "rs.1.call-done")
     self.assertEqual(records[1]["core_type"], "SparseCore")
+
+  def test_summary_strips_html_source_and_drops_empty_fields(self):
+    db = self._create_fake_database()
+    db.hlo_stats_record[0].source_info.file_name = (
+        "<div class='source-info-cell' title='train.py:3 <lambda>\n'>model.py"
+    )
+    self.mock_client.fetch.return_value = (None, db.SerializeToString())
+
+    payload = json.loads(get_hlo_stats_tool.get_hlo_stats("session_123"))
+
+    self.assertEqual(payload["records"][0]["source_file"], "model.py")
+    self.assertNotIn("tf_op_name", payload["records"][2])
+    self.assertEqual(payload["detail"], "summary")
+
+  @parameterized.named_parameters(("default_limit", 20), ("no_limit", 0))
+  def test_summary_cuts_long_source_path_to_its_end(self, limit):
+    path = "/a" * 100 + "/model.py"  # 209 characters.
+    db = self._create_fake_database()
+    db.hlo_stats_record[0].source_info.file_name = path
+    self.mock_client.fetch.return_value = (None, db.SerializeToString())
+
+    records = json.loads(
+        get_hlo_stats_tool.get_hlo_stats("session_123", limit=limit)
+    )["records"]
+
+    self.assertEqual(records[0]["source_file"], "...(+113 chars)" + path[-96:])
+
+  @parameterized.named_parameters(("no_limit", 0, True), ("limit", 2, False))
+  def test_summary_marks_unbounded_limit(self, limit, expected):
+    db = self._create_fake_database()
+    self.mock_client.fetch.return_value = (None, db.SerializeToString())
+
+    payload = json.loads(
+        get_hlo_stats_tool.get_hlo_stats("session_123", limit=limit)
+    )
+
+    self.assertEqual(payload.get("unbounded", False), expected)
+
+  def test_full_detail_returns_complete_rows(self):
+    db = self._create_fake_database()
+    self.mock_client.fetch.return_value = (None, db.SerializeToString())
+
+    payload = json.loads(
+        get_hlo_stats_tool.get_hlo_stats("session_123", detail="full")
+    )
+
+    self.assertEqual(payload["records"][2]["tf_op_name"], "")
+    self.assertNotIn("detail", payload)
+
+  def test_unknown_detail_raises(self):
+    with self.assertRaisesRegex(ValueError, "detail must be"):
+      get_hlo_stats_tool.get_hlo_stats("session_123", detail=_UNKNOWN_DETAIL)
 
 
 if __name__ == "__main__":

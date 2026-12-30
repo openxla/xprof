@@ -117,7 +117,11 @@ def _top_ops_from_hlo_stats(
   """
   stats = json.loads(
       get_hlo_stats_tool.get_hlo_stats(
-          session_id, limit=0, include_nested=True, bypass_cache=bypass_cache
+          session_id,
+          limit=0,
+          include_nested=True,
+          bypass_cache=bypass_cache,
+          detail="full",
       )
   )
   # Nested rows (rank 0 with a parent op) are time on another core; keep only

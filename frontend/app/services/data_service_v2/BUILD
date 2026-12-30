@@ -19,6 +19,7 @@ xprof_ng_module(
         "@org_xprof//frontend/app/common/constants",
         "@org_xprof//frontend/app/common/interfaces",
         "@org_xprof//frontend/app/common/utils",
+        "@org_xprof//frontend/app/common/utils:gm3_flag",
         "@org_xprof//frontend/app/components/op_profile:op_profile_data",
         "@org_xprof//frontend/app/store",
     ],

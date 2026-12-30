@@ -45,6 +45,10 @@ import {
 import {HostMetadata} from 'org_xprof/frontend/app/common/interfaces/hosts';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {
+  getGm3QueryParamOverride,
+  GM3_QUERY_PARAM,
+} from 'org_xprof/frontend/app/common/utils/gm3_flag';
+import {
   escapeHtml,
   getKernelViewerLink,
 } from 'org_xprof/frontend/app/common/utils/utils';
@@ -259,6 +263,7 @@ function loadFeatureFlagsFromStorage(): FeatureFlagWithValue[] {
 const QUERY_OVERRIDABLE_FLAG_IDS: ReadonlySet<string> = new Set([
   'use_pb',
   'enable_right_side_panel',
+  GM3_QUERY_PARAM,
 ]);
 
 /**
@@ -270,22 +275,49 @@ function loadFeatureFlagsForSettings(): FeatureFlagWithValue[] {
   const searchParams = new URLSearchParams(window.location.search);
   return loadFeatureFlagsFromStorage().map((flag) => {
     if (!QUERY_OVERRIDABLE_FLAG_IDS.has(flag.id)) return flag;
-    // The last value of a repeated query parameter wins.
-    const override = searchParams.getAll(flag.id).pop();
+    // Only enable_gm3 falls back to window.parent.location.search at runtime.
+    const override =
+      flag.id === GM3_QUERY_PARAM
+        ? getGm3QueryParamOverride()
+        : searchParams.getAll(flag.id).pop();
     if (override !== 'true' && override !== 'false') return flag;
     return {...flag, value: override === 'true'};
   });
 }
 
-/** Removes the given query parameters from the URL of the page. */
-function removeQueryParams(names: readonly string[]): void {
-  const url = new URL(window.location.href);
+function removeQueryParamsFromWindow(
+  targetWindow: Window,
+  names: readonly string[],
+): void {
+  const url = new URL(targetWindow.location.href);
   const present = names.filter((name) => url.searchParams.has(name));
   if (present.length === 0) return;
   for (const name of present) {
     url.searchParams.delete(name);
   }
-  window.history.replaceState(window.history.state, '', url.toString());
+  targetWindow.history.replaceState(
+    targetWindow.history.state,
+    '',
+    url.toString(),
+  );
+}
+
+/**
+ * Removes the given query parameters from the URL of the page, and also
+ * clears `enable_gm3` from `window.parent` when running in a same-origin
+ * iframe.
+ */
+function removeQueryParams(names: readonly string[]): void {
+  removeQueryParamsFromWindow(window, names);
+  const parentNames = names.filter((name) => name === GM3_QUERY_PARAM);
+  if (parentNames.length === 0) return;
+  try {
+    if (window.parent && window.parent !== window) {
+      removeQueryParamsFromWindow(window.parent, parentNames);
+    }
+  } catch {
+    // Ignore cross-origin parent frame access failures.
+  }
 }
 
 function getDefaultSmoothNavigation(): boolean {

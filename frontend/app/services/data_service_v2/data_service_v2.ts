@@ -28,6 +28,11 @@ import {DataTable} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {type Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
 import {HostMetadata} from 'org_xprof/frontend/app/common/interfaces/hosts';
 import {type SmartSuggestionReport} from 'org_xprof/frontend/app/common/interfaces/smart_suggestion.jsonpb_decls';
+import {
+  getGm3QueryParamOverride,
+  GM3_QUERY_PARAM,
+  readParentWindowSearch,
+} from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import * as utils from 'org_xprof/frontend/app/common/utils/utils';
 import {
   OpProfileData,
@@ -307,9 +312,21 @@ export class DataServiceV2 implements DataServiceV2Interface {
       linkParams.set('run', sessionId);
 
       this.appendSessionContextParams(linkParams);
+      this.applyGm3QueryOverride(linkParams);
       return this.buildParentToolLink(linkParams);
     }
     return '';
+  }
+
+  private applyGm3QueryOverride(linkParams: URLSearchParams): void {
+    const gm3Override =
+      getGm3QueryParamOverride(this.platformLocation.search) ??
+      getGm3QueryParamOverride(readParentWindowSearch());
+    if (gm3Override !== undefined) {
+      linkParams.set(GM3_QUERY_PARAM, gm3Override);
+    } else {
+      linkParams.delete(GM3_QUERY_PARAM);
+    }
   }
 
   private appendSessionContextParams(linkParams: URLSearchParams): void {
@@ -343,6 +360,7 @@ export class DataServiceV2 implements DataServiceV2Interface {
     const linkParams = new URLSearchParams();
     linkParams.set('tool', toolName);
     linkParams.set('run', sessionId);
+    this.applyGm3QueryOverride(linkParams);
     for (const [key, value] of Object.entries(params)) {
       if (value) {
         linkParams.set(key, value);
@@ -732,6 +750,7 @@ export class DataServiceV2 implements DataServiceV2Interface {
   getRooflineModelLink(sessionId: string): string {
     const params = new URLSearchParams();
     this.appendSessionContextParams(params);
+    this.applyGm3QueryOverride(params);
     const host = this.getSearchParams().get('host');
     params.set('run', sessionId);
     params.set('tag', 'roofline_model');

@@ -1355,6 +1355,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       dur: event.isCounter ? undefined : durationUs,
       startUs,
       durationUs: event.isCounter ? undefined : durationUs,
+      selfTimeUs: event.isCounter ? undefined : event.selfTimeUs,
       startUsFormatted,
       durationUsFormatted: event.isCounter ? undefined : durationUsFormatted,
       trackName,

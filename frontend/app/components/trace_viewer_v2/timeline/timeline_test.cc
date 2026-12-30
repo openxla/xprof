@@ -24174,6 +24174,20 @@ std::vector<EventData> CaptureMinimapUpdates(Timeline& timeline,
   return updates;
 }
 
+// Returns a pointer into `updates` for the first lane's cell colors from the
+// first lanes+bins minimap update, or nullptr if no such update or lane exists.
+const std::vector<std::string>* FindFirstLaneCells(
+    const std::vector<EventData>& updates) {
+  const auto it = absl::c_find_if(updates, [](const EventData& u) {
+    return u.contains("lanes") && u.contains("bins");
+  });
+  if (it == updates.end()) return nullptr;
+  const auto& lanes =
+      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
+  if (lanes.empty()) return nullptr;
+  return &std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
+}
+
 // Formats an ImU32 color as the CSS `#rrggbb` string sent to the minimap.
 std::string CssHex(ImU32 color) {
   return absl::StrCat("#", absl::Hex(color & 0xFF, absl::kZeroPad2),
@@ -24310,19 +24324,106 @@ TEST(TimelineTest, MinimapStridedSamplingCoversOver4096EventsPerLevel) {
 
   const std::vector<EventData> updates =
       CaptureMinimapUpdates(timeline, std::move(data), {0.0, 205000.0});
-  ASSERT_FALSE(updates.empty());
-  const auto it = absl::c_find_if(updates, [](const EventData& u) {
-    return u.contains("lanes") && u.contains("bins");
-  });
-  ASSERT_NE(it, updates.end());
-  const auto& lanes =
-      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
-  ASSERT_FALSE(lanes.empty());
-  const auto& cells =
-      std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
-  ASSERT_FALSE(cells.empty());
+  const std::vector<std::string>* cells = FindFirstLaneCells(updates);
+  ASSERT_NE(cells, nullptr);
+  ASSERT_FALSE(cells->empty());
   // The last cell sits well inside the 200 ms tail span and must be non-empty.
-  EXPECT_FALSE(cells.back().empty());
+  EXPECT_FALSE(cells->back().empty());
+}
+
+TEST(TimelineTest, MinimapStridedSamplingClampsLevelWeightPerCell) {
+  // 320 lane cells over 102400 us => each cell is 320 us wide and each
+  // sampling bucket (> 4096 events) is 25 us wide.
+  constexpr double kCellWidth = 320.0;
+  constexpr double kTotalSpan = kCellWidth * 320.0;
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_TRUE(palette.SetTraceColors({0xff000000u, 0xffffffffu}).ok());
+  auto capture_with_level0 =
+      [&](std::vector<std::tuple<std::string, double, double>> level0) {
+        Timeline timeline(palette);
+        timeline.set_minimap_enabled(true);
+        FlameChartTimelineData data = BuildMinimapTestData(
+            {{.type = Group::Type::kFlame,
+              .name = "TPU:0",
+              .start_level = 0,
+              .nesting_level = 0,
+              .expanded = true}},
+            {std::move(level0), {{"full_b", 0.0, kCellWidth}}});
+        return CaptureMinimapUpdates(timeline, std::move(data),
+                                     {0.0, kTotalSpan});
+      };
+
+  // Bucket 0 samples 4096 events with weight 4096 * (1/16) = 256 us, and a
+  // second event adds 128 us in the same cell (384 us total). Clamping caps
+  // level 0 cumulatively at kCellWidth (320 us) to match full_b's 320 us.
+  std::vector<std::tuple<std::string, double, double>> dense;
+  dense.reserve(4097);
+  dense.push_back({"dense_a", 0.0, 1.0 / 16.0});
+  for (int i = 0; i < 4095; ++i) {
+    dense.push_back(
+        {"dense_a", 1.0 + static_cast<double>(i) / 256.0, 1.0 / 256.0});
+  }
+  dense.push_back({"dense_a", 25.0, 128.0});
+  const std::vector<EventData> strided_updates =
+      capture_with_level0(std::move(dense));
+  const std::vector<std::string>* strided_cells =
+      FindFirstLaneCells(strided_updates);
+  ASSERT_NE(strided_cells, nullptr);
+  ASSERT_FALSE(strided_cells->empty());
+
+  const std::vector<EventData> reference_updates =
+      capture_with_level0({{"dense_a", 0.0, kCellWidth}});
+  const std::vector<std::string>* reference_cells =
+      FindFirstLaneCells(reference_updates);
+  ASSERT_NE(reference_cells, nullptr);
+  ASSERT_FALSE(reference_cells->empty());
+
+  EXPECT_EQ(reference_cells->front(), "#808080ff");
+  EXPECT_EQ(strided_cells->front(), reference_cells->front());
+}
+
+TEST(TimelineTest, MinimapStridedSamplingScalesNarrowButNotWideScopeTiles) {
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_TRUE(palette.SetTraceColors({0xff000000u, 0xffffffffu}).ok());
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  // 4099 events over 220000 us => ~53.71 us sampling bucket and 343.75 us
+  // scope resolution. The 4096 narrow_step events collapse into one sample
+  // (count 4096, weight 32 us) that merges with other_step (count 1, weight
+  // 32 us) into an equal black/white blend.
+  std::vector<std::tuple<std::string, double, double>> steps;
+  steps.reserve(4099);
+  for (int i = 0; i < 4096; ++i) {
+    steps.push_back(
+        {"narrow_step", static_cast<double>(i) / 128.0, 1.0 / 128.0});
+  }
+  steps.push_back({"other_step", 64.0, 32.0});
+  // Pair wide_step with a shorter event in the same sampling bucket so the
+  // sampler visits wide_step with stride 2; because wide_step exceeds
+  // scope_resolution, it stays unscaled (count == 1, omitted key).
+  steps.push_back({"wide_step", 10000.0, 200000.0});
+  steps.push_back({"inner_step", 10010.0, 10.0});
+  FlameChartTimelineData data =
+      BuildMinimapTestData({{.type = Group::Type::kFlame,
+                             .name = "Steps",
+                             .start_level = 0,
+                             .nesting_level = 0,
+                             .expanded = true}},
+                           {std::move(steps)});
+
+  const auto updates =
+      CaptureMinimapUpdates(timeline, std::move(data), {0.0, 220000.0});
+  const auto it = absl::c_find_if(
+      updates, [](const EventData& u) { return u.contains("regions"); });
+  ASSERT_NE(it, updates.end());
+  const auto& regions =
+      std::any_cast<const std::vector<EventData>&>(it->at("regions"));
+  ASSERT_EQ(regions.size(), 2u);
+  ASSERT_TRUE(regions[0].contains("count"));
+  EXPECT_EQ(std::any_cast<int>(regions[0].at("count")), 4097);
+  EXPECT_EQ(std::any_cast<std::string>(regions[0].at("color")), "#808080");
+  EXPECT_EQ(std::any_cast<std::string>(regions[1].at("name")), "wide_step");
+  EXPECT_FALSE(regions[1].contains("count"));
 }
 
 TEST(TimelineTest, MinimapKeepsOverviewOnEmptyZoomedRefetch) {

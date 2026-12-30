@@ -3183,9 +3183,9 @@ class Timeline {
   bool HasMovedBeyondClickDistance() const;
 
   // Returns whether releasing the left mouse button now would end a click on
-  // the timeline rather than a drag: no close button took the press, and the
-  // pointer has stayed within the click distance of where the button was
-  // pressed (if that position was recorded).
+  // the timeline rather than a drag: no close button, overlay pill, or label
+  // resizer took the press, and the pointer has stayed within the click
+  // distance of where the button was pressed (if that position was recorded).
   bool IsReleaseAClick() const;
 
   // Helper to handle selection or time range addition upon mouse release.
@@ -3331,6 +3331,20 @@ class Timeline {
   // Returns whether the mouse currently hovers any rendered overlay pill from
   // the previous frame (used to suppress underlying track hover/tooltips).
   bool IsPointerOverOverlayPill() const;
+  // Returns true when foreground chrome (an overlay pill or the label
+  // splitter) owns the pointer and underlying canvas hover/tooltip effects
+  // should be suppressed.
+  bool IsTimelineCanvasHoverSuppressed() const {
+    return pointer_over_overlay_pill_ || pointer_over_label_resizer_ ||
+           is_resizing_label_column_;
+  }
+  // Releases active ImGui mouse-button ownership when canceling a label resize.
+  void CancelLabelResize();
+  // Draws the transparent sibling child window for the track-label splitter
+  // and returns whether the splitter is currently hovered.
+  bool DrawLabelResizer(const ImVec2& ruler_start_pos, Pixel resizer_height,
+                        Pixel total_tracks_height,
+                        std::optional<Pixel>& pending_press_origin_x);
   ImRect GetInteractiveOverlayArea() const;
   struct OverlayPillHitTarget;
   struct OverlayPillHoverState {
@@ -3964,6 +3978,13 @@ class Timeline {
   ImVec2 tracks_start_screen_pos_ = {0.0f, 0.0f};
   // Whether the user is currently resizing the label column.
   bool is_resizing_label_column_ = false;
+  // Whether the current left mouse button press was captured by the
+  // label-column resizer so releasing it is never treated as a timeline click.
+  bool label_resizer_pressed_ = false;
+  // Whether the pointer is currently over the label-column resizer handle
+  // (excluding active timeline/track/minimap drags and overlay pills). Kept so
+  // `Tracks` can suppress underlying hover/tooltips and cursor overrides.
+  bool pointer_over_label_resizer_ = false;
 
   // Stores the relative Y coordinate offset of the center of each level from
   // the top of the track area. Precalculated upon updates to the tree state.

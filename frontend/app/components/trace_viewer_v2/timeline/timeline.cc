@@ -4854,6 +4854,9 @@ void Timeline::ResetForNewDataset(TrackStateReset track_state) {
   overlay_pill_pressed_ = false;
   overlay_pill_hovered_this_frame_ = false;
   pointer_over_overlay_pill_ = false;
+  CancelLabelResize();
+  label_resizer_pressed_ = false;
+  pointer_over_label_resizer_ = false;
   selection_start_pos_.reset();
   selection_end_pos_.reset();
   is_dragging_ = false;
@@ -4970,13 +4973,18 @@ void Timeline::Draw() {
   event_clicked_this_frame_ = false;
   deferred_prompt_hovered_this_frame_ = false;
   overlay_pill_hovered_this_frame_ = false;
+  if (is_resizing_label_column_ && !ImGui::IsMouseDown(0)) {
+    is_resizing_label_column_ = false;
+  }
   if (ImGui::IsMouseClicked(0)) {
     close_button_pressed_ = false;
     overlay_pill_pressed_ = false;
+    label_resizer_pressed_ = false;
     pressed_overlay_pill_.reset();
     // If a blur-and-refocus click arrives before a frame without the button
     // held, cancel the stale interaction before pre-draw panning runs.
     if (is_dragging_) CancelActiveMouseInteraction();
+    CancelLabelResize();
   }
   pointer_over_overlay_pill_ = IsPointerOverOverlayPill();
   bool is_resizer_hovered = false;
@@ -5006,6 +5014,18 @@ void Timeline::Draw() {
   // window's available width, minus the scrollbar size.
   const Pixel content_region_avail_width =
       ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;
+
+  // Apply an ongoing label-column resize before computing
+  // `current_timeline_width_` and positioning `LabelResizer` so the ruler,
+  // tracks, and splitter hit rect all stay in sync on the same frame.
+  if (is_resizing_label_column_) {
+    const Pixel max_label_width = std::max(
+        10.0f, content_region_avail_width -
+                   std::max(kTimelinePaddingRight,
+                            kSplitterWidth - kSplitterOffset));
+    label_width_ = std::clamp(label_width_ + ImGui::GetIO().MouseDelta.x, 10.0f,
+                              max_label_width);
+  }
 
   current_timeline_width_ =
       content_region_avail_width - label_width_ - kTimelinePaddingRight;
@@ -5077,6 +5097,18 @@ void Timeline::Draw() {
     total_tracks_height =
         std::max(total_tracks_height, pending_track_moves_->content_height);
   }
+  const Pixel resizer_height = ImGui::GetWindowHeight();
+  const ImRect resizer_screen_rect(
+      ImVec2(ruler_start_screen_pos.x + label_width_ - kSplitterOffset,
+             ruler_start_screen_pos.y),
+      ImVec2(ruler_start_screen_pos.x + label_width_ - kSplitterOffset +
+                 kSplitterWidth,
+             ruler_start_screen_pos.y + resizer_height));
+  pointer_over_label_resizer_ =
+      total_tracks_height > 0.0f && resizer_height > 0.0f && !is_dragging_ &&
+      !is_dragging_track() && !minimap_dragging_ &&
+      !pointer_over_overlay_pill_ &&
+      resizer_screen_rect.Contains(ImGui::GetIO().MousePos);
   const bool restored_scroll_this_frame = should_restore_scroll_;
   if (should_restore_scroll_) {
     // Pass the updated content height and target scroll offset *before*
@@ -5200,34 +5232,11 @@ void Timeline::Draw() {
     ImGui::SetCursorPos(
         ImVec2(0, tracks_start_pos.y + total_tracks_height - 1.0f));
     ImGui::Dummy(ImVec2(content_region_avail_width, 1.0f));
-
-    // Handle label resizing manually since we removed the table
-    ImGui::SetCursorPos(ImVec2(
-        tracks_start_pos.x + label_width_ - kSplitterOffset,
-        tracks_start_pos.y));
-    ImGui::InvisibleButton("##LabelResizer",
-                           ImVec2(kSplitterWidth, group_offsets_.back()));
-    if (ImGui::IsItemActive()) {
-      label_width_ += ImGui::GetIO().MouseDelta.x;
-      label_width_ = std::max(10.0f, label_width_);
-      is_resizing_label_column_ = true;
-    } else {
-      is_resizing_label_column_ = false;
-    }
-    is_resizer_hovered = ImGui::IsItemHovered();
-    if (is_resizer_hovered) {
-      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-      if (!is_resizing_label_column_) {
-        ImGui::SetTooltip("%s", kDragToResizeTooltip);
-      }
-    } else if (is_resizing_label_column_) {
-      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    }
-  } else {
-    is_resizing_label_column_ = false;
   }
 
-  HandleEventDeselection();
+  if (!pointer_over_label_resizer_) {
+    HandleEventDeselection();
+  }
 
   // Handle continuous keyboard and mouse wheel input for timeline navigation.
   // These functions are called every frame to ensure smooth and responsive
@@ -5235,13 +5244,17 @@ void Timeline::Draw() {
   // The performance impact is fine because HandleKeyboard/HandleWheel() only
   // performs lightweight checks and calculations.
   std::optional<Pixel> pending_press_origin_x;
-  bool is_interacting = is_resizing_label_column_ || is_dragging_track() ||
-                        minimap_dragging_ || pending_track_moves_.has_value();
+  bool is_interacting =
+      is_resizing_label_column_ ||
+      (pointer_over_label_resizer_ && ImGui::IsMouseDown(0)) ||
+      is_dragging_track() || minimap_dragging_ ||
+      pending_track_moves_.has_value();
   if (!is_resizing_label_column_) {
     is_interacting |= HandleKeyboard();
     is_interacting |= HandleWheel();
-    // The mouse is busy dragging the track, not panning or selecting.
-    if (!is_dragging_track()) {
+    // The mouse is busy dragging the track or hovering the label resizer,
+    // not panning, zooming, or selecting on the timeline.
+    if (!is_dragging_track() && !pointer_over_label_resizer_) {
       is_interacting |= HandleMouse(pending_press_origin_x);
     }
   }
@@ -5276,6 +5289,11 @@ void Timeline::Draw() {
     }
   }
   ImGui::EndChild();
+
+  // Handle label resizing manually since we removed the table.
+  is_resizer_hovered =
+      DrawLabelResizer(ruler_start_pos, resizer_height, total_tracks_height,
+                       pending_press_origin_x);
 
   // Draw the selected time range in a separate overlay child window.
   // This ensures it is drawn on top of the "Tracks" child window (because it's
@@ -5410,6 +5428,76 @@ void Timeline::Draw() {
     // matches the freshly rebuilt overlay hit targets.
     redraw_callback_();
   }
+}
+
+void Timeline::CancelLabelResize() {
+  if (is_resizing_label_column_ && ImGui::GetCurrentContext() != nullptr) {
+    ImGui::ClearActiveID();
+    ImGui::SetKeyOwner(ImGuiKey_MouseLeft, ImGuiKeyOwner_NoOwner);
+  }
+  is_resizing_label_column_ = false;
+}
+
+bool Timeline::DrawLabelResizer(const ImVec2& ruler_start_pos,
+                                Pixel resizer_height, Pixel total_tracks_height,
+                                std::optional<Pixel>& pending_press_origin_x) {
+  const bool was_resizing = is_resizing_label_column_;
+  is_resizing_label_column_ = false;
+  if (total_tracks_height <= 0.0f || resizer_height <= 0.0f) {
+    return false;
+  }
+
+  // Placed in a transparent sibling child window declared after "Tracks" so it
+  // sits above per-track `TimelineChild_*` windows across both the ruler and
+  // tracks areas. Rather than toggling `ImGuiWindowFlags_NoInputs` (which
+  // introduces a 1-frame hit-test lag in `ImGui::NewFrame()`), gate the
+  // invisible button submission on `allow_resizer_input`.
+  ImGui::SetCursorPos(ImVec2(
+      ruler_start_pos.x + label_width_ - kSplitterOffset, ruler_start_pos.y));
+  const ImGuiWindowFlags resizer_flags =
+      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+      ImGuiWindowFlags_NoBackground;
+  const bool allow_resizer_input =
+      was_resizing || (!is_dragging_ && !is_dragging_track() &&
+                       !minimap_dragging_ && !pointer_over_overlay_pill_);
+  bool is_resizer_hovered = false;
+  if (ImGui::BeginChild("LabelResizer", ImVec2(kSplitterWidth, resizer_height),
+                        0, resizer_flags) &&
+      allow_resizer_input) {
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    ImGui::InvisibleButton("##LabelResizer",
+                           ImVec2(kSplitterWidth, resizer_height));
+    ImGui::PopItemFlag();
+    if (ImGui::IsItemActive()) {
+      is_resizing_label_column_ = true;
+      label_resizer_pressed_ = true;
+      pending_press_origin_x.reset();
+    }
+    is_resizer_hovered = ImGui::IsItemHovered();
+    if (is_resizer_hovered || is_resizing_label_column_) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    }
+    if (is_resizer_hovered && !is_resizing_label_column_) {
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        ShowCardTooltip(kDragToResizeTooltip);
+        // Dear ImGui hides a newly opened auto-fit tooltip for one measurement
+        // frame; keep pumping frames until it is visible.
+        const ImGuiWindow* const tooltip =
+            ImGui::GetCurrentContext()->TooltipPreviousWindow;
+        if (tooltip == nullptr || tooltip->Hidden) {
+          motion_in_progress_ = true;
+        }
+      } else {
+        // Pump frames under the demand-driven scheduler until the hover-tooltip
+        // delay elapses.
+        motion_in_progress_ = true;
+      }
+    }
+  }
+  ImGui::EndChild();
+  return is_resizer_hovered;
 }
 
 bool Timeline::DrawHeaderRow(const Group* group_ptr,
@@ -6093,8 +6181,12 @@ bool Timeline::HandleProcessTrackHeaderClick(
       !IsGroupExpandable(group_index, timeline_data_)) {
     return false;
   }
-  // Releasing the mouse to drop a dragged track is not a click.
-  if (is_dragging_track()) return false;
+  // Releasing the mouse to drop a dragged track or over the label splitter is
+  // not a header click (completed label resizes are filtered by
+  // `IsReleaseAClick()` via `label_resizer_pressed_`).
+  if (is_dragging_track() || pointer_over_label_resizer_) {
+    return false;
+  }
 
   const Pixel timeline_start_x = tracks_start_screen_pos.x + label_width_;
   const Pixel timeline_end_x =
@@ -7796,7 +7888,7 @@ void Timeline::DrawEvent(int group_index, int event_index,
     bool is_hovered = false;
     // As the shapes for instant events are triangles, we need to check for
     // hover in a different way than regular events.
-    if (!pointer_over_overlay_pill_) {
+    if (!IsTimelineCanvasHoverSuppressed()) {
       if (is_instant) {
         // Even if the instant event is triangular, to solve the "fat finger"
         // problem, we still want to check for hover in a rectangle around the
@@ -8454,7 +8546,7 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
                          /*thickness=*/kSelectedBorderThickness);
   }
 
-  if (ImGui::IsWindowHovered() && !pointer_over_overlay_pill_) {
+  if (ImGui::IsWindowHovered() && !IsTimelineCanvasHoverSuppressed()) {
     DrawCounterTooltip(group_index, data, px_per_time_unit_val, pos, height,
                        y_ratio, draw_list);
   }
@@ -8980,7 +9072,7 @@ void Timeline::DrawUtilizationAreaChart(int group_index, int start_level,
   }
 
   // Draw tooltips when hovering over the chart.
-  if (ImGui::IsWindowHovered() && !pointer_over_overlay_pill_) {
+  if (ImGui::IsWindowHovered() && !IsTimelineCanvasHoverSuppressed()) {
     const ImVec2 mouse_pos = ImGui::GetMousePos();
     if (mouse_pos.x >= pos.x && mouse_pos.x < pos.x + timeline_width &&
         mouse_pos.y >= pos.y && mouse_pos.y < pos.y + group_height) {
@@ -9279,7 +9371,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     if (time_range_x_start >= timeline_x_start) {
       bool is_hovering_start = false;
       if (range_index.has_value() && !is_dragging_ &&
-          !pointer_over_overlay_pill_ &&
+          !IsTimelineCanvasHoverSuppressed() &&
           std::abs(ImGui::GetMousePos().x - time_range_x_start) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -9318,7 +9410,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     if (time_range_x_end <= timeline_x_start + timeline_width) {
       bool is_hovering_end = false;
       if (range_index.has_value() && !is_dragging_ &&
-          !pointer_over_overlay_pill_ &&
+          !IsTimelineCanvasHoverSuppressed() &&
           std::abs(ImGui::GetMousePos().x - time_range_x_end) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -10617,9 +10709,12 @@ bool Timeline::HasMovedBeyondClickDistance() const {
 }
 
 bool Timeline::IsReleaseAClick() const {
-  // Releasing a press that a close button or overlay pill took is not a click
-  // on what is under the overlay.
-  if (close_button_pressed_ || overlay_pill_pressed_) return false;
+  // Releasing a press that a close button, overlay pill, or label resizer took
+  // is not a click on what is under the overlay.
+  if (close_button_pressed_ || overlay_pill_pressed_ ||
+      label_resizer_pressed_) {
+    return false;
+  }
   // Neither is the end of a drag, even when the pointer is back near where the
   // drag started.
   if (HasMovedBeyondClickDistance()) return false;

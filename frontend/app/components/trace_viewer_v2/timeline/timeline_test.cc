@@ -7685,6 +7685,9 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_FALSE(emitted.back().second.contains(kEventSelectedUid));
 
   // Verify hover on event 0 also emits uid "0" so hover args fetch works.
+  // Render one layout frame first so `px_per_time_unit()` reflects the
+  // timeline width rather than zero (which would land on the label resizer).
+  SimulateFrame();
   emitted.clear();
   const float x0 = GetTimelineStartX() +
                    timeline_.TimeToPixel(40.0, timeline_.px_per_time_unit());
@@ -23862,6 +23865,10 @@ TEST_F(MockTimelineImGuiFixture,
 
   ImGuiIO& io = ImGui::GetIO();
   io.AddMousePosEvent(resize_handle_x, resize_handle_y);
+  // Keep the pointer stationary past `ImGuiHoveredFlags_ForTooltip` delay
+  // (`HoverDelayShort = 0.15s`, with `io.DeltaTime = 0.1f`).
+  SimulateFrame();
+  SimulateFrame();
 
   ImGui::NewFrame();
   timeline_.Draw();
@@ -23869,10 +23876,14 @@ TEST_F(MockTimelineImGuiFixture,
   EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
 
-  // Tooltip should be displayed.
+  // Tooltip should be displayed with card styling.
   ImGuiWindow* tooltip_window = ImGui::FindWindowByName("##Tooltip_00");
   ASSERT_NE(tooltip_window, nullptr);
   EXPECT_TRUE(tooltip_window->Active);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowRounding, kCardTooltipRounding);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowPadding.x, kCardTooltipPadding.x);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowPadding.y, kCardTooltipPadding.y);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowBorderSize, 1.0f);
 
   // SelectionOverlay should draw splitter with kSplitterHoverColor.
   ImGuiWindow* overlay_window = nullptr;
@@ -23965,6 +23976,574 @@ TEST_F(MockTimelineImGuiFixture,
   ImGui::EndFrame();
 
   // Release mouse button.
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
+class LabelResizerHoverMouseModeTest
+    : public TimelineImGuiTestFixture<Timeline>,
+      public ::testing::WithParamInterface<MouseMode> {};
+
+TEST_P(LabelResizerHoverMouseModeTest,
+       PreservesResizeCursorAcrossBothHalvesAndRuler) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_mouse_mode(GetParam());
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float splitter_x = win_x + GetTimelineStartX();
+  const float tracks_y = win_y + kFirstEventY;
+  const float ruler_y = win_y + kRulerHeight * 0.5f;
+
+  ImGuiIO& io = ImGui::GetIO();
+
+  // Left half over tracks.
+  io.AddMousePosEvent(splitter_x - 2.0f, tracks_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  ImGui::EndFrame();
+
+  // Right half over tracks (overlaps `GetTimelineArea()` and track child).
+  io.AddMousePosEvent(splitter_x + 2.0f, tracks_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  ImGui::EndFrame();
+
+  // Left half over ruler.
+  io.AddMousePosEvent(splitter_x - 2.0f, ruler_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  ImGui::EndFrame();
+
+  // Right half over ruler.
+  io.AddMousePosEvent(splitter_x + 2.0f, ruler_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  ImGui::EndFrame();
+}
+
+INSTANTIATE_TEST_SUITE_P(AllMouseModes, LabelResizerHoverMouseModeTest,
+                         ::testing::Values(MouseMode::kSelect, MouseMode::kPan,
+                                           MouseMode::kZoom,
+                                           MouseMode::kTiming));
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerRightHalfDragResizesWidthWithoutTimelineInteraction) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  const TimeRange initial_range(0.0, 100.0);
+  timeline_.SetVisibleRange(initial_range, /*animate=*/false);
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float initial_label_width = timeline_.GetLabelWidth();
+  const float start_x = win_x + initial_label_width + 2.0f;
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(start_x, track_y);
+  SimulateFrame();
+
+  // Press on the right half of the resizer and drag right by 30px.
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  io.AddMousePosEvent(start_x + 30.0f, track_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(IsTooltipShown());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width + 30.0f);
+  EXPECT_EQ(timeline_.visible_range(), initial_range);
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+  EXPECT_EQ(timeline_.visible_range(), initial_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, LabelResizerRulerAreaDragResizesWidth) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float initial_label_width = timeline_.GetLabelWidth();
+  const float start_x = win_x + initial_label_width + 2.0f;
+  const float ruler_y = win_y + kRulerHeight * 0.5f;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(start_x, ruler_y);
+  SimulateFrame();
+
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  io.AddMousePosEvent(start_x + 25.0f, ruler_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(IsTooltipShown());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width + 25.0f);
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ActiveTimelinePanDragSweepingOverLabelResizerContinues) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.set_data_time_range({0.0, 1000.0});
+  const TimeRange initial_range(400.0, 500.0);
+  timeline_.SetVisibleRange(initial_range, /*animate=*/false);
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float initial_label_width = timeline_.GetLabelWidth();
+  const float splitter_x = win_x + initial_label_width;
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(splitter_x + 100.0f, track_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+
+  // Sweep directly onto the right half of the splitter while dragging.
+  io.AddMousePosEvent(splitter_x + 2.0f, track_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeAll);
+  EXPECT_FALSE(IsTooltipShown());
+  ImGui::EndFrame();
+  const TimeRange range_at_right_half = timeline_.visible_range();
+  EXPECT_GT(range_at_right_half.start(), initial_range.start());
+
+  // Continue dragging across the left half and into the label column.
+  io.AddMousePosEvent(splitter_x - 30.0f, track_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width);
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(IsTooltipShown());
+  ImGui::EndFrame();
+  EXPECT_GT(timeline_.visible_range().start(), range_at_right_half.start());
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ActiveTimelineSelectDragSweepingOverLabelResizerContinues) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  timeline_.set_event_tooltip_enabled(false);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float initial_label_width = timeline_.GetLabelWidth();
+  const float splitter_x = win_x + initial_label_width;
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(splitter_x + 100.0f, track_y - 5.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+
+  // Sweep over the right half of the splitter while box-selecting.
+  io.AddMousePosEvent(splitter_x + 2.0f, track_y + 5.0f);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Arrow);
+  EXPECT_FALSE(IsTooltipShown());
+  ImGui::EndFrame();
+
+  // Sweep past the left half and release: event 0 should be box-selected.
+  io.AddMousePosEvent(splitter_x - 20.0f, track_y + 5.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width);
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().contains(0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerTooltipUsesCardStyleWithHoverDelayAndSuppressesOnDrag) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float right_half_x = win_x + GetTimelineStartX() + 2.0f;
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(right_half_x, track_y);
+
+  // Immediately on the move frame, cursor is ResizeEW, but `ForTooltip` delay
+  // has not elapsed and the underlying event tooltip must not bleed through.
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(IsTooltipShown());
+  ImGui::EndFrame();
+
+  // Hover stationary past `HoverDelayShort` (0.15s with `io.DeltaTime = 0.1f`).
+  SimulateFrame();
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  ImGuiWindow* tooltip_window = ImGui::FindWindowByName("##Tooltip_00");
+  ASSERT_NE(tooltip_window, nullptr);
+  EXPECT_TRUE(tooltip_window->Active);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowRounding, kCardTooltipRounding);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowPadding.x, kCardTooltipPadding.x);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowPadding.y, kCardTooltipPadding.y);
+  EXPECT_FLOAT_EQ(tooltip_window->WindowBorderSize, 1.0f);
+  EXPECT_FLOAT_EQ(
+      tooltip_window->DC.CursorMaxPos.x - tooltip_window->DC.CursorStartPos.x,
+      ImGui::CalcTextSize(kDragToResizeTooltip).x);
+  ImGui::EndFrame();
+
+  // Starting a drag suppresses the tooltip while keeping ResizeEW.
+  io.AddMouseButtonEvent(0, true);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(IsTooltipShown());
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerTooltipSchedulesRedrawsUntilVisibleAndStops) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  timeline_.set_animations_enabled(false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  // Hover over the ruler portion of the splitter where no track HoverFade runs.
+  const float splitter_x = win_x + GetTimelineStartX();
+  const float ruler_y = win_y + kRulerHeight * 0.5f;
+
+  int redraws = 0;
+  timeline_.set_redraw_callback([&]() { ++redraws; });
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(splitter_x, ruler_y);
+
+  // Pump frames only while `Draw()` requests redraws until the tooltip is
+  // actually visible (not hidden for Dear ImGui's initial auto-fit frame).
+  bool tooltip_visible = false;
+  int frames_pumped = 0;
+  for (int i = 0; i < 10; ++i) {
+    redraws = 0;
+    ImGui::NewFrame();
+    timeline_.Draw();
+    ++frames_pumped;
+    ImGuiWindow* const tooltip = ImGui::FindWindowByName("##Tooltip_00");
+    if (tooltip != nullptr && tooltip->Active && !tooltip->Hidden) {
+      tooltip_visible = true;
+      ImGui::EndFrame();
+      break;
+    }
+    ImGui::EndFrame();
+    ASSERT_GT(redraws, 0)
+        << "Demand-driven scheduler stalled before splitter tooltip appeared "
+           "on frame "
+        << frames_pumped;
+  }
+  EXPECT_TRUE(tooltip_visible);
+  EXPECT_EQ(redraws, 0)
+      << "Splitter tooltip should stop requesting redraws once visible";
+
+  // Confirm another idle hover frame still requests no redraws.
+  redraws = 0;
+  SimulateFrame();
+  EXPECT_EQ(redraws, 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerActivatesImmediatelyAfterMinimapDragEnds) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Counter Group",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  CounterData counter_data;
+  counter_data.timestamps = {0.0, 50.0, 100.0};
+  counter_data.values = {1.0, 5.0, 2.0};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 10.0;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float right_half_x = win_x + GetTimelineStartX() + 2.0f;
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  // While minimap dragging is active, the splitter ignores pointer input.
+  timeline_.set_minimap_dragging(true);
+  io.AddMousePosEvent(right_half_x, track_y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  ImGui::EndFrame();
+
+  // Immediately on the frame minimap dragging ends (with a same-frame press),
+  // the splitter must own the cursor, suppress the underlying counter tooltip,
+  // and activate dragging without a 1-frame NoInputs lag.
+  timeline_.set_minimap_dragging(false);
+  io.AddMouseButtonEvent(0, true);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FALSE(IsTooltipShown());
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerBlurAndRefocusClickCancelsStaleResize) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float splitter_x = win_x + GetTimelineStartX();
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(splitter_x, track_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  const float width_before_blur = timeline_.GetLabelWidth();
+
+  // Simulate window blur followed immediately by a refocus click on the canvas
+  // before a mouse-up frame renders.
+  io.ClearInputMouse();
+  io.AddMousePosEvent(splitter_x + 120.0f, track_y);
+  io.AddMouseButtonEvent(0, true);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), width_before_blur);
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), width_before_blur);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerClampsWidthToViewportAndStaysDraggable) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float max_label_width = std::max(
+      10.0f, window->Size.x - ImGui::GetStyle().ScrollbarSize -
+                 std::max(kTimelinePaddingRight,
+                          kSplitterWidth - kSplitterOffset));
+  const float splitter_x = win_x + GetTimelineStartX();
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(splitter_x, track_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  // Drag left to clamp at 10px, then drag far past the right edge of the
+  // viewport: width clamps without stranding the splitter or aborting the drag.
+  io.AddMousePosEvent(win_x, track_y);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 10.0f);
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  io.AddMousePosEvent(win_x + window->Size.x + 200.0f, track_y);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), max_label_width);
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  // Dragging back left in the same gesture still works.
+  io.AddMousePosEvent(win_x + window->Size.x + 100.0f, track_y);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), max_label_width - 100.0f);
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerReleaseAfterDragKeepsHoverCursorOnFirstFrame) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float splitter_x = win_x + GetTimelineStartX();
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(splitter_x, track_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  // Move far outside the prior 8px splitter strip in one drag frame, then
+  // immediately release on the very next frame.
+  io.AddMousePosEvent(splitter_x + 100.0f, track_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  ImGui::EndFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ResetForNewDatasetMidLabelResizeReleasesActiveItem) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float splitter_x = win_x + GetTimelineStartX();
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(splitter_x, track_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  const float width_before_reset = timeline_.GetLabelWidth();
+
+  timeline_.ResetForNewDataset();
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  io.AddMousePosEvent(splitter_x + 80.0f, track_y);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), width_before_reset);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerSameFrameMoveAndPressDoesNotJumpWidth) {
+  timeline_.SetTimelineData(SingleFullWidthEvent());
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  SimulateFrame();
+
+  ImGuiWindow* const window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float win_x = window->Pos.x;
+  const float win_y = window->DC.CursorStartPos.y;
+  const float initial_width = timeline_.GetLabelWidth();
+  const float splitter_x = win_x + initial_width;
+  const float track_y = win_y + kFirstEventY;
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Start with the pointer far to the right of the splitter.
+  io.AddMousePosEvent(splitter_x + 300.0f, track_y);
+  SimulateFrame();
+
+  // Move directly onto the splitter and press on the same frame: the pre-press
+  // jump (-300px) must not be applied to `label_width_`.
+  io.AddMousePosEvent(splitter_x, track_y);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_width);
+
+  // Subsequent drag delta resizes normally.
+  io.AddMousePosEvent(splitter_x + 40.0f, track_y);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_width + 40.0f);
+
   io.AddMouseButtonEvent(0, false);
   SimulateFrame();
 }

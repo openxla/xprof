@@ -1,0 +1,168 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Density is driven by Angular Material menu tokens set on the item host, so
+// the label inside `.mat-mdc-menu-item-text` (which reads the tokens directly)
+// picks up the right type scale. Setting `font-size` on the button does not
+// reach that span.
+:host {
+  display: block;
+
+  // Comfortable (default): 40px rows, body-medium.
+  --rack-menu-item-height: 40px;
+  --rack-menu-icon-size: var(--rack-icon-size-md);
+  --rack-menu-icon-settings: var(--rack-icon-settings-md);
+  --rack-menu-supporting-font: var(--mat-sys-body-small);
+  --rack-menu-supporting-tracking: var(--mat-sys-body-small-tracking);
+
+  // stylelint-disable ng-components/use-material-overrides -- Portable M3 custom properties (OSS build has no material_sass mixin dep)
+  --mat-menu-item-label-text-font: var(--mat-sys-body-medium-font);
+  --mat-menu-item-label-text-size: var(--mat-sys-body-medium-size);
+  --mat-menu-item-label-text-line-height: var(--mat-sys-body-medium-line-height);
+  --mat-menu-item-label-text-weight: var(--mat-sys-body-medium-weight);
+  --mat-menu-item-label-text-tracking: var(--mat-sys-body-medium-tracking);
+  --mat-menu-item-label-text-color: var(--mat-sys-on-surface);
+  --mat-menu-item-icon-color: var(--mat-sys-on-surface-variant);
+  --mat-menu-item-icon-size: var(--rack-menu-icon-size);
+  --mat-menu-item-spacing: var(--spacing-2);
+  --mat-menu-item-leading-spacing: var(--spacing-3);
+  --mat-menu-item-trailing-spacing: var(--spacing-3);
+  --mat-menu-item-with-icon-leading-spacing: var(--spacing-3);
+  --mat-menu-item-with-icon-trailing-spacing: var(--spacing-3);
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+// Compact: 32px rows, body-small.
+:host([density='compact']) {
+  --rack-menu-item-height: 32px;
+
+  // stylelint-disable ng-components/use-material-overrides -- Portable M3 custom properties (OSS build has no material_sass mixin dep)
+  --mat-menu-item-label-text-font: var(--mat-sys-body-small-font);
+  --mat-menu-item-label-text-size: var(--mat-sys-body-small-size);
+  --mat-menu-item-label-text-line-height: var(--mat-sys-body-small-line-height);
+  --mat-menu-item-label-text-weight: var(--mat-sys-body-small-weight);
+  --mat-menu-item-label-text-tracking: var(--mat-sys-body-small-tracking);
+  --mat-menu-item-spacing: var(--spacing-1);
+  --mat-menu-item-leading-spacing: var(--spacing-3);
+  --mat-menu-item-trailing-spacing: var(--spacing-3);
+  --mat-menu-item-with-icon-leading-spacing: var(--spacing-3);
+  --mat-menu-item-with-icon-trailing-spacing: var(--spacing-3);
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+// Micro: 24px rows, body-small, 16px icons, tighter side padding.
+:host([density='micro']) {
+  --rack-menu-item-height: 24px;
+  --rack-menu-icon-size: var(--rack-icon-size-sm);
+  --rack-menu-icon-settings: var(--rack-icon-settings-sm);
+  --rack-menu-supporting-font: var(--mat-sys-label-small);
+  --rack-menu-supporting-tracking: var(--mat-sys-label-small-tracking);
+
+  // stylelint-disable ng-components/use-material-overrides -- Portable M3 custom properties (OSS build has no material_sass mixin dep)
+  --mat-menu-item-label-text-font: var(--mat-sys-body-small-font);
+  --mat-menu-item-label-text-size: var(--mat-sys-body-small-size);
+  --mat-menu-item-label-text-line-height: var(--mat-sys-body-small-line-height);
+  --mat-menu-item-label-text-weight: var(--mat-sys-body-small-weight);
+  --mat-menu-item-label-text-tracking: var(--mat-sys-body-small-tracking);
+  --mat-menu-item-spacing: var(--spacing-1);
+  --mat-menu-item-leading-spacing: var(--spacing-2);
+  --mat-menu-item-trailing-spacing: var(--spacing-2);
+  --mat-menu-item-with-icon-leading-spacing: var(--spacing-2);
+  --mat-menu-item-with-icon-trailing-spacing: var(--spacing-2);
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+:host([disabled]),
+:host([disabled]) * {
+  cursor: default;
+}
+
+button[mat-menu-item] {
+  height: var(--rack-menu-item-height);
+  min-height: var(--rack-menu-item-height);
+}
+
+button[mat-menu-item]:disabled {
+  cursor: default;
+}
+
+:host([selected]) button[mat-menu-item] {
+  background-color: var(--mat-sys-secondary-container);
+  // stylelint-disable ng-components/use-material-overrides -- Selected menu item M3 tokens
+  --mat-menu-item-label-text-color: var(--mat-sys-on-secondary-container);
+  --mat-menu-item-icon-color: var(--mat-sys-on-secondary-container);
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+:host([selected]) button[mat-menu-item]:not(:disabled):hover {
+  background-color: color-mix(in srgb, var(--mat-sys-on-secondary-container) 8%, var(--mat-sys-secondary-container));
+}
+
+:host([selected]) button[mat-menu-item]:not(:disabled).cdk-keyboard-focused,
+:host([selected]) button[mat-menu-item]:not(:disabled).cdk-program-focused,
+:host([selected]) button[mat-menu-item]:not(:disabled).mat-mdc-menu-item-highlighted {
+  background-color: color-mix(in srgb, var(--mat-sys-on-secondary-container) 12%, var(--mat-sys-secondary-container));
+}
+
+// Scoped to host for projected [slot=start]/[slot=end] mat-icon sizing under
+// Emulated encapsulation without editing shared global styles in parallel CLs.
+button[mat-menu-item] mat-icon,
+:host button[mat-menu-item] ::ng-deep mat-icon {
+  font-family: 'Google Symbols', 'Material Symbols Outlined', sans-serif;
+  font-variation-settings: var(--rack-menu-icon-settings);
+  font-size: var(--rack-menu-icon-size);
+  width: var(--rack-menu-icon-size);
+  height: var(--rack-menu-icon-size);
+  line-height: var(--rack-menu-icon-size);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  display: inline-block;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: 'liga';
+}
+
+button[mat-menu-item] mat-icon.trailing-icon {
+  order: 1;
+  margin-inline: auto 0;
+}
+
+.rack-menu-content[density='micro'] {
+  // Balance MatMenu's default 8px vertical content padding to 4px for 24px micro rows
+  margin: calc(-1 * var(--spacing-1)) 0;
+}
+
+:host mat-divider {
+  margin: var(--spacing-2) 0;
+}
+
+:host([density='compact']) mat-divider {
+  margin: var(--spacing-1) 0;
+}
+
+:host([density='micro']) mat-divider {
+  margin: 2px 0;
+}
+
+.supporting-text {
+  margin-inline-start: var(--mat-menu-item-spacing, var(--spacing-2, 8px));
+  font: var(--rack-menu-supporting-font);
+  letter-spacing: var(--rack-menu-supporting-tracking);
+  color: var(--mat-sys-on-surface-variant);
+}

@@ -81,3 +81,17 @@ py_library(
     srcs = ["kernel_utilization_utils.py"],
     # type_checking = True,
 )
+
+py_library(
+    name = "shape_groups",
+    srcs = ["shape_groups.py"],
+    data = [
+        "//plugin/xprof/cli/internal/oss:hlo_descriptor_set",
+    ],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal/oss:descriptor_sets",
+        "//plugin/xprof/protobuf:op_stats_proto_py",
+        "@pypi//protobuf",
+    ],
+)

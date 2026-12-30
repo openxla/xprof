@@ -224,6 +224,8 @@ py_library(
     ],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:shape_groups",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/protobuf:hlo_stats_proto_py",
         "@pypi//protobuf",

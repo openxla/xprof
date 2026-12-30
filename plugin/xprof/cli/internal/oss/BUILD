@@ -11,6 +11,29 @@ proto_descriptor_set(
     deps = ["@xla//xla/service:hlo_proto"],
 )
 
+# Schema of tensorflow.profiler.XSpace, loaded into a private DescriptorPool
+# by xplane_proto.
+proto_descriptor_set(
+    name = "xplane_descriptor_set",
+    visibility = ["//plugin:internal"],
+    deps = ["@tsl//tsl/profiler/protobuf:xplane_proto"],
+)
+
+py_library(
+    name = "descriptor_sets",
+    srcs = ["descriptor_sets.py"],
+    # type_checking = True,
+    deps = ["@pypi//protobuf"],
+)
+
+py_library(
+    name = "xplane_proto",
+    srcs = ["xplane_proto.py"],
+    data = [":xplane_descriptor_set"],
+    # type_checking = True,
+    deps = [":descriptor_sets"],
+)
+
 py_library(
     name = "hlo_tools",
     srcs = ["hlo_tools.py"],

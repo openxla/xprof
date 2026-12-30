@@ -7,6 +7,7 @@ formatting, and has proper error response paths.
 
 import io
 import json
+import pathlib
 import sys
 from unittest import mock
 
@@ -15,7 +16,9 @@ from google.protobuf import json_format
 from absl.testing import absltest
 from absl.testing import parameterized
 from xprof.cli.internal import decorators
+from xprof.cli.internal import shape_groups
 from xprof.cli.internal.oss import xprof_client
+from xprof.cli.internal.oss import xplane_proto
 from xprof.cli.tools import get_hlo_stats_tool
 from xprof.protobuf import hlo_stats_pb2
 
@@ -710,6 +713,138 @@ class GetHloStatsToolTest(parameterized.TestCase):
     )["records"]
     self.assertEqual(records[1]["parent_op_name"], "rs.1.call-done")
     self.assertEqual(records[1]["core_type"], "SparseCore")
+
+  def _write_two_group_trace(self, directory: pathlib.Path) -> pathlib.Path:
+    proto = shape_groups.hlo_proto_class()()
+    proto.hlo_module.name = "jit_step"
+    comp = proto.hlo_module.computations.add()
+    comp.id = 1
+    p0 = comp.instructions.add()
+    p0.id = 1
+    p0.name = "p0"
+    p0.opcode = "parameter"
+    p0.shape.element_type = 11
+    p0.shape.dimensions.append(4)
+    cp = comp.instructions.add()
+    cp.id = 2
+    cp.name = "copy.1"
+    cp.opcode = "copy"
+    cp.operand_ids.append(1)
+    cp.shape.element_type = 11
+    cp.shape.dimensions.append(4)
+    (directory / "jit_step(5).hlo_proto.pb").write_bytes(
+        proto.SerializeToString()
+    )
+
+    xspace = xplane_proto.xspace_class()()
+    plane = xspace.planes.add()
+    plane.name = "/device:TPU:0"
+    plane.event_metadata[1].name = "jit_step(5)"
+    plane.event_metadata[2].name = "p0"
+    plane.event_metadata[3].name = "copy.1"
+    ops = plane.lines.add()
+    ops.name = "XLA Ops"
+    ev_p0 = ops.events.add()
+    ev_p0.metadata_id = 2
+    ev_p0.offset_ps = 0
+    ev_p0.duration_ps = 500
+    cursor = 600
+    for dur in [1] * 10 + [100]:
+      ev = ops.events.add()
+      ev.metadata_id = 3
+      ev.offset_ps = cursor
+      ev.duration_ps = dur
+      cursor += dur + 10
+    mods = plane.lines.add()
+    mods.name = "XLA Modules"
+    mod_ev = mods.events.add()
+    mod_ev.metadata_id = 1
+    mod_ev.offset_ps = 0
+    mod_ev.duration_ps = cursor + 10
+    trace_path = directory / "host0.xplane.pb"
+    trace_path.write_bytes(xspace.SerializeToString())
+    return trace_path
+
+  def test_default_group_by_does_not_load_xspace(self):
+    self.mock_client.fetch.return_value = (None, b"{}")
+    mock_xspace = self.enter_context(
+        mock.patch.object(xplane_proto, "xspace_class", autospec=True)
+    )
+    get_hlo_stats_tool.get_hlo_stats("session_default")
+    mock_xspace.assert_not_called()
+
+  def test_group_by_shape_slices_groups_and_keeps_full_totals(self):
+    temp_dir = pathlib.Path(self.create_tempdir().full_path)
+    trace_path = self._write_two_group_trace(temp_dir)
+    self.mock_client.is_local_session.return_value = True
+    self.mock_client.select_paths.return_value = [str(trace_path)]
+
+    limited = json.loads(
+        get_hlo_stats_tool.get_hlo_stats(
+            str(temp_dir), group_by="shape", limit=1
+        )
+    )
+    self.assertEqual(limited["group_count"], 2)
+    self.assertLen(limited["groups"], 1)
+    self.assertTrue(limited["groups_truncated"])
+    self.assertEqual(limited["groups"][0]["opcode"], "parameter")
+    self.assertEqual(limited["high_variance_count"], 1)
+    self.assertLen(limited["high_variance_groups"], 1)
+    self.assertEqual(limited["top_by_cov"]["opcode"], "copy")
+    self.assertEqual(limited["total_self_time_ms"], 610 / 1e9)
+
+    full = json.loads(
+        get_hlo_stats_tool.get_hlo_stats(
+            str(temp_dir), group_by="shape", limit=0
+        )
+    )
+    self.assertLen(full["groups"], 2)
+    self.assertFalse(full["groups_truncated"])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unsupported_group_by",
+          kwargs={"group_by": "opcode"},
+          pattern="Unsupported group_by",
+      ),
+      dict(
+          testcase_name="negative_limit",
+          kwargs={"group_by": "shape", "limit": -1},
+          pattern="limit must be non-negative",
+      ),
+      dict(
+          testcase_name="unsupported_sort_by",
+          kwargs={"group_by": "shape", "sort_by": "flops"},
+          pattern="sort_by=",
+      ),
+      dict(
+          testcase_name="unsupported_category_filter",
+          kwargs={"group_by": "shape", "category_filter": "fusion"},
+          pattern="category_filter",
+      ),
+      dict(
+          testcase_name="unsupported_include_nested",
+          kwargs={"group_by": "shape", "include_nested": True},
+          pattern="include_nested",
+      ),
+  )
+  def test_group_by_shape_rejects_invalid_options(self, kwargs, pattern):
+    with self.assertRaisesRegex(ValueError, pattern):
+      get_hlo_stats_tool.get_hlo_stats("session_1", **kwargs)
+
+  def test_group_by_shape_propagates_missing_descriptor_set(self):
+    self.enter_context(
+        mock.patch.object(
+            xplane_proto,
+            "xspace_class",
+            side_effect=FileNotFoundError("Missing xplane_descriptor_set.pb"),
+            autospec=True,
+        )
+    )
+    with self.assertRaisesRegex(
+        FileNotFoundError, "Missing xplane_descriptor_set.pb"
+    ):
+      get_hlo_stats_tool.get_hlo_stats("session_missing", group_by="shape")
 
 
 if __name__ == "__main__":

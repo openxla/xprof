@@ -11,3 +11,137 @@
 .flex-space {
   flex: 1;
 }
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  display: block;
+  min-height: 100%;
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  .section-container {
+    background-color: var(--mat-sys-surface);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .callout.is-important {
+    border-color: var(--mat-sys-warning);
+    background: var(--mat-sys-warning-container);
+    color: var(--mat-sys-on-warning-container);
+
+    header {
+      background: var(--mat-sys-warning);
+      color: var(--mat-sys-on-warning);
+    }
+
+    a {
+      color: var(--mat-sys-primary);
+    }
+  }
+
+  mat-checkbox {
+    // stylelint-disable ng-components/use-material-overrides -- Dark-mode token bindings without Sass theme dep
+    --mat-checkbox-unselected-icon-color: var(--mat-sys-on-surface-variant);
+    --mat-checkbox-unselected-hover-icon-color: var(--mat-sys-on-surface);
+    --mat-checkbox-unselected-focus-icon-color: var(--mat-sys-on-surface);
+    --mat-checkbox-unselected-pressed-icon-color: var(--mat-sys-on-surface);
+    --mat-checkbox-selected-icon-color: var(--mat-sys-primary);
+    --mat-checkbox-selected-hover-icon-color: var(--mat-sys-primary);
+    --mat-checkbox-selected-focus-icon-color: var(--mat-sys-primary);
+    --mat-checkbox-selected-pressed-icon-color: var(--mat-sys-primary);
+    --mat-checkbox-selected-checkmark-color: var(--mat-sys-on-primary);
+    --mat-checkbox-label-text-color: var(--mat-sys-on-surface);
+    // stylelint-enable ng-components/use-material-overrides
+  }
+
+  ::ng-deep {
+    mat-form-field {
+      // stylelint-disable ng-components/use-material-overrides -- Dark-mode token bindings without Sass theme dep
+      --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+      --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+      --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+      --mat-form-field-outlined-disabled-outline-color: var(--mat-sys-outline-variant);
+      --mat-form-field-outlined-label-text-color: var(--mat-sys-on-surface-variant);
+      --mat-form-field-outlined-hover-label-text-color: var(--mat-sys-on-surface);
+      --mat-form-field-outlined-focus-label-text-color: var(--mat-sys-primary);
+      --mat-form-field-filled-container-color: var(--mat-sys-surface-container-highest);
+      --mat-form-field-filled-active-indicator-color: var(--mat-sys-outline);
+      --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+      --mat-select-enabled-arrow-color: var(--mat-sys-on-surface);
+      --mat-select-focused-arrow-color: var(--mat-sys-primary);
+      // stylelint-enable ng-components/use-material-overrides
+    }
+
+    mat-label,
+    .mat-mdc-floating-label {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    input[matInput] {
+      color: var(--mat-sys-on-surface);
+      caret-color: var(--mat-sys-primary);
+
+      &::placeholder {
+        color: var(--mat-sys-on-surface-variant);
+      }
+    }
+
+    mat-select > .mat-mdc-select-trigger span,
+    mat-select > .mat-mdc-select-trigger svg,
+    .mat-mdc-select-placeholder {
+      color: var(--mat-sys-on-surface);
+      fill: currentColor;
+    }
+
+    mat-checkbox label {
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-table {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-tr-head,
+    .google-visualization-table-th,
+    .google-chart-table-header-cell {
+      background-color: var(--mat-sys-surface-container);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-even,
+    .google-visualization-table-tr-odd,
+    .google-visualization-table-td,
+    .google-chart-table-table-cell {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-over,
+    .google-visualization-table-tr-over .google-visualization-table-td,
+    .google-visualization-table-tr-over .google-chart-table-table-cell {
+      background-color: var(--mat-sys-surface-container-high);
+    }
+
+    .google-visualization-table-tr-sel,
+    .google-visualization-table-tr-sel .google-visualization-table-td,
+    .google-visualization-table-tr-sel .google-chart-table-table-cell {
+      background-color: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+    }
+
+    .google-visualization-table-div-page {
+      background-color: var(--mat-sys-surface-container);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+  }
+}

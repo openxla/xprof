@@ -76,3 +76,80 @@
     flex-shrink: 0;
   }
 }
+
+// Dark theme for the side navigation. Only root-level dark scopes match, so a
+// nested `.dark-theme` card never turns it dark.
+//
+// stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without an @angular/material Sass import
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+  --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+  --mat-form-field-outlined-disabled-outline-color: var(
+    --mat-sys-outline-variant
+  );
+  --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+  --mat-select-enabled-arrow-color: var(--mat-sys-on-surface-variant);
+  --mat-select-focused-arrow-color: var(--mat-sys-primary);
+  --mat-select-disabled-trigger-text-color: var(--mat-sys-outline);
+  --mat-select-disabled-arrow-color: var(--mat-sys-outline);
+
+  .disabled {
+    color: var(--mat-sys-outline);
+  }
+
+  // `capture-profile` owns its own dark-mode button styling; scope these
+  // overrides to `capture-kernel`, which draws a black border inside its
+  // component stylesheet.
+  .button-container capture-kernel {
+    --mat-button-protected-container-color: var(
+      --mat-sys-surface-container-high
+    );
+    --mat-button-protected-label-text-color: var(--mat-sys-on-surface);
+    --mat-button-protected-state-layer-color: var(--mat-sys-on-surface);
+
+    ::ng-deep button {
+      border-color: var(--mat-sys-outline);
+    }
+  }
+}
+
+// The dropdown panels render in the CDK overlay, outside this component.
+// Single-select panels get `.sidenav-select-panel` via SideNav so these
+// dark-mode tokens stay scoped away from other `.panel-override` dropdowns.
+::ng-deep
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+  :is(.sidenav-select-panel, .multi-host-select-panel) {
+  --mat-select-panel-background-color: var(--mat-sys-surface-container);
+  --mat-option-label-text-color: var(--mat-sys-on-surface);
+  --mat-option-selected-state-label-text-color: var(--mat-sys-primary);
+  --mat-option-hover-state-layer-color: var(--mat-sys-surface-container-high);
+  --mat-option-focus-state-layer-color: var(
+    --mat-sys-surface-container-highest
+  );
+  --mat-option-selected-state-layer-color: var(
+    --mat-sys-surface-container-highest
+  );
+  --mat-pseudo-checkbox-full-unselected-icon-color: var(
+    --mat-sys-on-surface-variant
+  );
+  --mat-checkbox-label-text-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-icon-color: var(--mat-sys-on-surface-variant);
+  --mat-checkbox-unselected-hover-icon-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-focus-icon-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-hover-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-focus-state-layer-color: var(--mat-sys-on-surface);
+  --mat-checkbox-unselected-pressed-state-layer-color: var(
+    --mat-sys-on-surface
+  );
+
+  .sticky-header,
+  .sticky-footer {
+    background: var(--mat-sys-surface-container);
+    border-color: var(--mat-sys-outline-variant);
+  }
+}
+// stylelint-enable ng-components/use-material-overrides

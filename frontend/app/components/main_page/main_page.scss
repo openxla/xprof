@@ -63,6 +63,34 @@ mat-progress-bar {
   margin-left: 16px;
 }
 
+// Dark theme for the page shell. Only root-level dark scopes match, so a nested
+// `.dark-theme` card (such as those on the overview page) never turns it dark.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .profiler-toolbar {
+    background-color: var(--mat-sys-surface);
+    border-bottom-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .sidenav-toggle-button {
+    color: inherit;
+  }
+
+  mat-sidenav-container {
+    background-color: var(--mat-sys-surface);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-sidenav {
+    background-color: var(--mat-sys-surface);
+    border-right-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+}
+
 .sidenav-toggle-button {
   cursor: pointer;
   border: none;

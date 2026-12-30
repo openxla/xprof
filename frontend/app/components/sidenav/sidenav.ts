@@ -1,11 +1,15 @@
 import {
+  AfterViewInit,
   ChangeDetectionStrategy,
   Component,
   inject,
   OnDestroy,
   OnInit,
+  QueryList,
+  ViewChildren,
 } from '@angular/core';
 import {MatCheckboxChange} from '@angular/material/checkbox';
+import {MatSelect} from '@angular/material/select';
 import {
   ActivatedRouteSnapshot,
   NavigationEnd,
@@ -50,7 +54,7 @@ import {
   getRunToolsMap,
 } from 'org_xprof/frontend/app/store/selectors';
 import {firstValueFrom, Observable, ReplaySubject} from 'rxjs';
-import {defaultIfEmpty, filter, takeUntil} from 'rxjs/operators';
+import {defaultIfEmpty, filter, startWith, takeUntil} from 'rxjs/operators';
 
 function normalizeRouteParamValue(
   key: string,
@@ -218,6 +222,35 @@ const KERNEL_ZOOM_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'view_end',
 ]);
 
+const PANEL_OVERRIDE_CLASS = 'panel-override';
+const SIDENAV_SELECT_PANEL_CLASS = 'sidenav-select-panel';
+
+/**
+ * Appends `sidenav-select-panel` to sidenav single-select dropdowns that use
+ * the shared `panel-override` class so dark-mode overlay styles stay scoped to
+ * `SideNav` without changing the template's `panelClass` attribute.
+ */
+function scopeSidenavSelectPanel(select: MatSelect): void {
+  const {panelClass} = select;
+  if (typeof panelClass === 'string') {
+    const classes = panelClass.split(/\s+/).filter(Boolean);
+    if (
+      classes.includes(PANEL_OVERRIDE_CLASS) &&
+      !classes.includes(SIDENAV_SELECT_PANEL_CLASS)
+    ) {
+      select.panelClass = [...classes, SIDENAV_SELECT_PANEL_CLASS].join(' ');
+    }
+    return;
+  }
+  if (
+    Array.isArray(panelClass) &&
+    panelClass.includes(PANEL_OVERRIDE_CLASS) &&
+    !panelClass.includes(SIDENAV_SELECT_PANEL_CLASS)
+  ) {
+    select.panelClass = [...panelClass, SIDENAV_SELECT_PANEL_CLASS];
+  }
+}
+
 /**
  * Resolves Kernel Viewer query parameters from Angular route parameters
  * (`routeParams`, updated by in-app SPA navigations) and outer host-window URL
@@ -263,7 +296,7 @@ export function resolveKernelViewerParams(
   templateUrl: './sidenav.ng.html',
   styleUrls: ['./sidenav.scss'],
 })
-export class SideNav implements OnInit, OnDestroy {
+export class SideNav implements OnInit, AfterViewInit, OnDestroy {
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
   runToolsMap$: Observable<RunToolsMap>;
@@ -294,6 +327,8 @@ export class SideNav implements OnInit, OnDestroy {
   private readonly standaloneRunTools = new Map<string, string[]>();
   /** Standalone runs whose tools are being fetched. */
   private readonly standaloneToolsInFlight = new Set<string>();
+
+  @ViewChildren(MatSelect) matSelects?: QueryList<MatSelect>;
 
   private readonly router = inject(Router);
   // Using DataServiceV2 because methods used in sidenav is not defined in
@@ -682,6 +717,20 @@ export class SideNav implements OnInit, OnDestroy {
         }
         if (params.memory_space !== undefined) {
           this.navigationParams['memory_space'] = params.memory_space;
+        }
+      });
+  }
+
+  ngAfterViewInit(): void {
+    const matSelects = this.matSelects;
+    if (!matSelects) {
+      return;
+    }
+    matSelects.changes
+      .pipe(startWith(matSelects), takeUntil(this.destroyed))
+      .subscribe(() => {
+        for (const select of matSelects) {
+          scopeSidenavSelectPanel(select);
         }
       });
   }

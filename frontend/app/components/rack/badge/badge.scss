@@ -1,0 +1,193 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:host {
+  display: inline-flex;
+  position: relative;
+  vertical-align: middle;
+}
+
+.badge-wrapper {
+  display: inline-flex;
+  position: relative;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  font-family: 'Google Sans Text', var(--mat-sys-body-small-font, inherit);
+  font-weight: 500;
+  font-size: 11px;
+  line-height: 16px;
+  letter-spacing: 0.1px;
+  text-align: center;
+  vertical-align: middle;
+  border-radius: 8px;
+  padding: 0 4px;
+  min-width: 16px;
+  height: 16px;
+  border: 1px solid transparent;
+  z-index: 1;
+  user-select: none;
+  white-space: nowrap;
+}
+
+// Text badge styling (e.g. "Beta", "New")
+:host(.has-text) .badge {
+  padding: 0 4px;
+  text-transform: capitalize;
+}
+
+// Standalone vs Overlay Anchor Mode
+:host([anchor]) .badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  transform: translate(25%, -25%);
+}
+
+// Small dot variant
+:host([dot]) .badge {
+  min-width: 6px;
+  width: 6px;
+  height: 6px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+// ==========================================================================
+// 1. Tonal Style (Default for text badges like "Beta", soft container look)
+// ==========================================================================
+:host([style-type='tonal'][variant='primary']) .badge,
+:host([variant='primary']:not([style-type])) .badge {
+  background-color: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-primary-container);
+  border-color: transparent;
+}
+
+:host([style-type='tonal'][variant='error']) .badge {
+  background-color: var(--mat-sys-error-container);
+  color: var(--mat-sys-on-error-container);
+  border-color: transparent;
+}
+
+:host([style-type='tonal'][variant='warning']) .badge {
+  background-color: var(--mat-sys-warning-container, color-mix(in srgb, var(--mat-sys-warning) 16%, transparent));
+  color: var(--mat-sys-on-warning-container, var(--mat-sys-on-surface));
+  border-color: transparent;
+}
+
+:host([style-type='tonal'][variant='success']) .badge {
+  background-color: var(--mat-sys-success-container, color-mix(in srgb, var(--mat-sys-success) 16%, transparent));
+  color: var(--mat-sys-on-success-container, var(--mat-sys-success));
+  border-color: transparent;
+}
+
+:host([style-type='tonal'][variant='info']) .badge {
+  background-color: var(--mat-sys-info-container, color-mix(in srgb, var(--mat-sys-info) 16%, transparent));
+  color: var(--mat-sys-on-info-container, var(--mat-sys-info));
+  border-color: transparent;
+}
+
+:host([style-type='tonal'][variant='neutral']) .badge {
+  background-color: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface-variant);
+  border-color: transparent;
+}
+
+// ==========================================================================
+// 2. Filled Style (Default for numeric counts & dots, high contrast)
+// ==========================================================================
+:host([style-type='filled'][variant='primary']) .badge {
+  background-color: var(--mat-sys-primary);
+  color: var(--mat-sys-on-primary);
+  border-color: transparent;
+}
+
+:host([style-type='filled'][variant='error']) .badge,
+:host([variant='error']:not([style-type])) .badge {
+  background-color: var(--mat-sys-error);
+  color: var(--mat-sys-on-error);
+  border-color: transparent;
+}
+
+:host([style-type='filled'][variant='warning']) .badge,
+:host([variant='warning']:not([style-type])) .badge {
+  background-color: var(--mat-sys-warning);
+  color: var(--mat-sys-on-warning);
+  border-color: transparent;
+}
+
+:host([style-type='filled'][variant='success']) .badge,
+:host([variant='success']:not([style-type])) .badge {
+  background-color: var(--mat-sys-success);
+  color: var(--mat-sys-on-success);
+  border-color: transparent;
+}
+
+:host([style-type='filled'][variant='info']) .badge,
+:host([variant='info']:not([style-type])) .badge {
+  background-color: var(--mat-sys-info);
+  color: var(--mat-sys-on-info);
+  border-color: transparent;
+}
+
+:host([style-type='filled'][variant='neutral']) .badge,
+:host([variant='neutral']:not([style-type])) .badge {
+  background-color: var(--mat-sys-surface-variant);
+  color: var(--mat-sys-on-surface-variant);
+  border-color: transparent;
+}
+
+// ==========================================================================
+// 3. Outlined Style (Transparent background, 1px border)
+// ==========================================================================
+:host([style-type='outlined']) .badge {
+  background-color: transparent;
+}
+
+:host([style-type='outlined'][variant='primary']) .badge {
+  border-color: var(--mat-sys-primary);
+  color: var(--mat-sys-primary);
+}
+
+:host([style-type='outlined'][variant='error']) .badge {
+  border-color: var(--mat-sys-error);
+  color: var(--mat-sys-error);
+}
+
+:host([style-type='outlined'][variant='warning']) .badge {
+  border-color: var(--mat-sys-warning);
+  color: var(--mat-sys-warning);
+}
+
+:host([style-type='outlined'][variant='success']) .badge {
+  border-color: var(--mat-sys-success);
+  color: var(--mat-sys-success);
+}
+
+:host([style-type='outlined'][variant='info']) .badge {
+  border-color: var(--mat-sys-info);
+  color: var(--mat-sys-info);
+}
+
+:host([style-type='outlined'][variant='neutral']) .badge {
+  border-color: var(--mat-sys-outline-variant);
+  color: var(--mat-sys-on-surface-variant);
+}

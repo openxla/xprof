@@ -596,6 +596,7 @@ class LocalSessionAndHloTest(parameterized.TestCase):
         get_time_breakdown_tool.xprof_client.CachedXprofClient, instance=True
     )
     client.is_local_session.return_value = False
+    client.get_hosts.return_value = []
     self.enter_context(
         mock.patch.object(
             get_time_breakdown_tool.xprof_client,
@@ -806,6 +807,254 @@ class LocalSessionAndHloTest(parameterized.TestCase):
         ],
     )
     self.assertEqual(time_breakdown.windows(plane)[1], [(0, 100 * _US)])
+
+
+@_needs_protos
+class RemoteSessionTest(parameterized.TestCase):
+  """Covers sessions that are fetched host by host from an XProf server."""
+
+  def setUp(self):
+    super().setUp()
+    mock_cache = mock.create_autospec(decorators.Cache, instance=True)
+    mock_cache.get.return_value = decorators.Cache.UNKNOWN
+    self.enter_context(
+        mock.patch.object(
+            decorators, "get_cache", autospec=True, return_value=mock_cache
+        )
+    )
+    self.client = mock.create_autospec(
+        get_time_breakdown_tool.xprof_client.CachedXprofClient, instance=True
+    )
+    self.client.is_local_session.return_value = False
+    self.enter_context(
+        mock.patch.object(
+            get_time_breakdown_tool.xprof_client,
+            "get_client",
+            autospec=True,
+            return_value=self.client,
+        )
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="every_listed_host",
+          listed_hosts=["host_b", "host_a"],
+          fetched_hosts=["host_a", "host_b"],
+          core_keys=[f"host_a/{_TPU}", f"host_b/{_TPU}"],
+      ),
+      dict(
+          testcase_name="no_listed_host",
+          listed_hosts=[],
+          fetched_hosts=[""],
+          core_keys=[_TPU],
+      ),
+  )
+  def test_session_without_host_reads_each_host(
+      self, listed_hosts, fetched_hosts, core_keys
+  ):
+    self.client.get_hosts.return_value = listed_hosts
+    get_xspace_proto = self.enter_context(
+        mock.patch.object(
+            get_time_breakdown_tool.xplane_tools,
+            "get_xspace_proto",
+            autospec=True,
+            return_value=_tpu_xspace().SerializeToString(),
+        )
+    )
+
+    result = json.loads(
+        get_time_breakdown_tool.get_time_breakdown(
+            "remote_session", bypass_cache=True
+        )
+    )
+
+    self.client.get_hosts.assert_called_once_with("remote_session")
+    self.assertSequenceEqual(
+        get_xspace_proto.call_args_list,
+        [
+            mock.call(
+                "remote_session",
+                host=name,
+                include_hlo="false",
+                bypass_cache=True,
+            )
+            for name in fetched_hosts
+        ],
+    )
+    self.assertEqual(result["status"], "OK")
+    self.assertCountEqual(result["per_core"], core_keys)
+
+  def test_host_listing_rpc_error_reads_the_default_host(self):
+    self.client.get_hosts.side_effect = _FakeRpcError("no hosts")
+    get_xspace_proto = self.enter_context(
+        mock.patch.object(
+            get_time_breakdown_tool.xplane_tools,
+            "get_xspace_proto",
+            autospec=True,
+            return_value=_tpu_xspace().SerializeToString(),
+        )
+    )
+
+    result = json.loads(
+        get_time_breakdown_tool.get_time_breakdown("remote_session")
+    )
+
+    get_xspace_proto.assert_called_once_with(
+        "remote_session", host="", include_hlo="false", bypass_cache=False
+    )
+    self.assertEqual(result["status"], "OK")
+    self.assertCountEqual(result["per_core"], [_TPU])
+
+  def test_named_host_reads_only_that_host(self):
+    get_xspace_proto = self.enter_context(
+        mock.patch.object(
+            get_time_breakdown_tool.xplane_tools,
+            "get_xspace_proto",
+            autospec=True,
+            return_value=_tpu_xspace().SerializeToString(),
+        )
+    )
+
+    result = json.loads(
+        get_time_breakdown_tool.get_time_breakdown(
+            "remote_session", host="host_b"
+        )
+    )
+
+    self.client.get_hosts.assert_not_called()
+    get_xspace_proto.assert_called_once_with(
+        "remote_session", host="host_b", include_hlo="false", bypass_cache=False
+    )
+    self.assertEqual(result["status"], "OK")
+    self.assertEqual(result["host"], "host_b")
+    self.assertCountEqual(result["per_core"], [_TPU])
+
+  def _patch_gpu_fetches(self, hlo_response: Any) -> Any:
+    """Patches the server fetch for the GPU capture.
+
+    A fetch without HLO protos returns the capture without its metadata
+    plane. A fetch with HLO protos returns `hlo_response`, or raises it when
+    it is an exception.
+
+    Args:
+      hlo_response: The XSpace or exception for a fetch with HLO protos.
+
+    Returns:
+      The patched `get_xspace_proto`.
+    """
+    without_hlo = _new_xspace()
+    for plane in _gpu_xspace_with_embedded_hlo().planes:
+      if plane.name != time_breakdown.HLO_METADATA_PLANE:
+        without_hlo.planes.add().CopyFrom(plane)
+
+    def fetch(session_id, host, include_hlo, bypass_cache):
+      del session_id, host, bypass_cache
+      if include_hlo != "true":
+        return without_hlo.SerializeToString()
+      if isinstance(hlo_response, Exception):
+        raise hlo_response
+      return hlo_response.SerializeToString()
+
+    return self.enter_context(
+        mock.patch.object(
+            get_time_breakdown_tool.xplane_tools,
+            "get_xspace_proto",
+            autospec=True,
+            side_effect=fetch,
+        )
+    )
+
+  def _patch_server_hlo_files(self) -> Any:
+    return self.enter_context(
+        mock.patch.object(
+            get_time_breakdown_tool.hlo_tools,
+            "get_hlo_proto_files",
+            autospec=True,
+            return_value=[],
+        )
+    )
+
+  def test_only_the_first_gpu_host_is_read_again_with_hlo_protos(self):
+    self.client.get_hosts.return_value = ["host_a", "host_b"]
+    get_xspace_proto = self._patch_gpu_fetches(_gpu_xspace_with_embedded_hlo())
+    get_hlo_proto_files = self._patch_server_hlo_files()
+
+    result = json.loads(
+        get_time_breakdown_tool.get_time_breakdown("remote_session")
+    )
+
+    self.assertSequenceEqual(
+        get_xspace_proto.call_args_list,
+        [
+            mock.call(
+                "remote_session",
+                host="host_a",
+                include_hlo="false",
+                bypass_cache=False,
+            ),
+            mock.call(
+                "remote_session",
+                host="host_a",
+                include_hlo="true",
+                bypass_cache=False,
+            ),
+            mock.call(
+                "remote_session",
+                host="host_b",
+                include_hlo="false",
+                bypass_cache=False,
+            ),
+        ],
+    )
+    get_hlo_proto_files.assert_not_called()
+    self.assertEqual(result["status"], "OK")
+    self.assertNotIn("notes", result)
+    self.assertAlmostEqual(
+        result["summary"]["compute_ms"]["mean"],
+        0.010,
+        msg="Only the fusion is compute: program 2 makes `op.1` a while loop.",
+    )
+
+  def test_planes_come_from_the_fetch_without_hlo_protos(self):
+    self.client.get_hosts.return_value = ["host_a"]
+    # The server can drop events to fit a large XSpace with HLO protos.
+    metadata_only = _new_xspace()
+    for plane in _gpu_xspace_with_embedded_hlo().planes:
+      if plane.name == time_breakdown.HLO_METADATA_PLANE:
+        metadata_only.planes.add().CopyFrom(plane)
+    self._patch_gpu_fetches(metadata_only)
+    get_hlo_proto_files = self._patch_server_hlo_files()
+
+    result = json.loads(
+        get_time_breakdown_tool.get_time_breakdown("remote_session")
+    )
+
+    get_hlo_proto_files.assert_not_called()
+    self.assertEqual(result["status"], "OK")
+    self.assertNotIn("notes", result)
+    self.assertAlmostEqual(result["summary"]["compute_ms"]["mean"], 0.010)
+
+  @parameterized.named_parameters(
+      ("runtime_error", RuntimeError("response too large")),
+      ("file_not_found", FileNotFoundError("no xspace")),
+  )
+  def test_hlo_fetch_error_keeps_planes_and_uses_server_hlo_files(self, error):
+    self.client.get_hosts.return_value = ["host_a"]
+    self._patch_gpu_fetches(error)
+    get_hlo_proto_files = self._patch_server_hlo_files()
+
+    result = json.loads(
+        get_time_breakdown_tool.get_time_breakdown("remote_session")
+    )
+
+    get_hlo_proto_files.assert_called_once_with("remote_session")
+    self.assertEqual(result["status"], "OK")
+    self.assertLen(result["notes"], 1)
+    self.assertAlmostEqual(
+        result["summary"]["compute_ms"]["mean"],
+        0.030,
+        msg="Without HLO protos the loop kernel counts as compute too.",
+    )
 
 
 @dataclasses.dataclass

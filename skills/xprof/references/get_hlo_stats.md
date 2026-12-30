@@ -19,7 +19,8 @@ xprof get_hlo_stats <logdir> \
    [--limit=<LIMIT>] \
    [--sort_by=<METRIC>] \
    [--category_filter=<CATEGORY>] \
-   [--include_nested=True]
+   [--include_nested=True] \
+   [--group_by=shape]
 ```
 
 ### Arguments
@@ -34,6 +35,10 @@ xprof get_hlo_stats <logdir> \
     `'custom-call'`, `'convolution fusion'`, `'loop fusion'`).
 -   `--include_nested` (optional): Also return nested operations (default:
     `False`). See [Nested operations](#nested-operations).
+-   `--group_by` (optional): Pass `shape` to group positive-self-time `XLA Ops`
+    events by layout-free HLO proto shape signature instead of returning
+    per-operation `records` (default: unset, which skips loading XSpace). See
+    [Shape grouping](#shape-grouping).
 -   `--bypass_cache` (optional): Recompute metrics without reading from cache
     (default: `False`).
 
@@ -86,6 +91,46 @@ line when any were hidden. Pass `--include_nested=True` to see them. With
 `--include_nested=True`, nested rows count against `--limit`, so raise `--limit`
 if you still need the full top-N of top-level ops.
 
+### Shape grouping
+
+Pass `--group_by=shape` to group positive-self-time `XLA Ops` events across all
+numbered non-SparseCore TPU (TensorCore) and GPU device planes by layout-free
+HLO proto `(opcode, operand_shapes, result_shape, dtype)`. It excludes
+SparseCore planes. Shapes are never parsed from event text. The tool skips
+`NO_MODULE` and HLO protos without computations, and sums unrounded
+milliseconds across those included device planes.
+
+-   **Option limits**: Any `--group_by` value other than `shape` raises
+    `ValueError`. `--limit` defaults to `20`, `--limit=0` returns all groups,
+    and a negative `--limit` raises `ValueError`. `--sort_by` (`self_time`),
+    `--category_filter` (unset), and `--include_nested` (`False`) must all stay
+    at their defaults, or the call raises `ValueError`. Missing local trace
+    files or descriptor sets raise `FileNotFoundError`. Other read or parse
+    failures raise `RuntimeError`.
+-   **Output fields**: The JSON object replaces `records` with `groups` (sliced
+    to `--limit` when `--limit > 0`), `groups_truncated`, and whole-session
+    fields computed before slicing: `group_count`, `high_variance_count`,
+    `high_variance_groups`, `top_by_cov`, `top_by_cov_all`,
+    `num_occurrences_gt1_count`, `shaped_event_count`, `shaped_self_time_ms`,
+    `unshaped_event_count`, `unshaped_self_time_ms`, `unshaped_fraction`,
+    `unshaped_reasons`, `thresholds`, `std_definition`, `has_hlo_proto`, and
+    `total_self_time_ms`. Take totals from `total_self_time_ms`, not by summing
+    a truncated `groups` list.
+-   **Variance rule**: `std_ms` and `cov` use population standard deviation
+    (`std_definition: "population"`, `ddof=0`), not sample standard deviation.
+    A group sets `high_variance: true` only when both `count > 10`
+    (`thresholds.min_count_exclusive: 10`) and `cov > 1.0`
+    (`thresholds.high_variance_cov: 1.0`) hold strictly. A group with
+    `count == 10` is not flagged, even when `cov > 1.0`. `top_by_cov` picks the
+    highest-CoV group with strict `count > 10` (or null if none qualifies), so
+    it can still have `high_variance: false` when its `cov <= 1.0`.
+    `top_by_cov_all` picks the highest-CoV group across all shaped groups,
+    regardless of `count`.
+-   **Unshaped events**: Check `unshaped_fraction` and `unshaped_reasons`
+    (`no_hlo_proto`, `no_module`, `instruction_not_found`, `missing_shape`)
+    before concluding that all op time is grouped. Each reason records
+    `event_count` and `self_time_ms`.
+
 ## Example Usage
 
 1.  **Top 10 Operations by Self Time**:
@@ -104,4 +149,10 @@ if you still need the full top-N of top-level ops.
 
     ```bash
     xprof get_hlo_stats /path/to/logdir --include_nested=True --category_filter="reduce-scatter"
+    ```
+
+4.  **Group Operations by Shape (All Groups)**:
+
+    ```bash
+    xprof get_hlo_stats /path/to/logdir --group_by=shape --limit=0
     ```

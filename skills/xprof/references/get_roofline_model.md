@@ -297,6 +297,36 @@ through. For `derived_from_shapes` and `mixed` it reports the recomputed
 roofline efficiency, because the recompute replaces only custom call FLOPs and
 is exact at any derived share.
 
+### Efficiency Above 100% of Peak
+
+Apply this rule only to roofline efficiency (compute, memory bandwidth, or
+overall roofline against the matching hardware peak). It does not apply to
+static LLO bundle `util_pct`, which is a modelled slot ratio. It also does not
+apply to `measured_memory_bw_gibs` against HBM peak, because that field sums
+all memory spaces. Compare `hbm_bw_gibs` against HBM peak instead.
+
+-   **Above 110% of peak**: Report the value as a measurement or model anomaly,
+    not a performance win. Do not clamp it to 100%. Do not compute negative
+    roofline headroom from it.
+-   **Above 100% up to 110% of peak**: Report the value as a warning that may
+    come from measurement error or a small model mismatch. Do not clamp it to
+    100%. Do not compute negative roofline headroom from it.
+-   **Check and report all three common causes** (state briefly if one does not
+    apply to the op):
+    1.  **Dtype peak mismatch**: Check first whether the FLOP count is raw
+        (unnormalized). For raw counts, such as `derived_from_shapes`
+        contractions or raw FLOPs in `roofline_impact`, compare native 8-bit
+        operands (`f8e5m2`, `f8e4m3fn`, `s8`) against the 8-bit peak, not the
+        BF16 peak. For backend `xla_cost_model` rows, `measured_flop_rate` is
+        already BF16-normalized for `peak_flop_rate`. Do not divide it by the
+        8-bit peak, because that double-scales and understates efficiency.
+    2.  **Cost-model or shape-derived counts**: Check `flops_provenance`.
+        `derived_from_shapes` can count a full dense contraction. Static
+        `xla_cost_model` bytes can also assign a full transfer to one op.
+    3.  **Timing attribution**: Check whether the op is an async `*-start` or
+        `*-done` slice, or a very short or overlapped span. Its self time may
+        cover only launch or wait, not the full transfer.
+
 --------------------------------------------------------------------------------
 
 ## 6. Reading `top_operations`

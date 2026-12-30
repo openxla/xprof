@@ -112,6 +112,15 @@ button.comments-send-btn.mat-mdc-unelevated-button {
 }
 
 button.comments-filter-btn.mat-mdc-button {
+  margin-left: auto;
+}
+
+button.comments-sort-btn.mat-mdc-button {
+  margin-left: 4px;
+}
+
+button.comments-sort-btn.mat-mdc-button,
+button.comments-filter-btn.mat-mdc-button {
   min-width: 0;
   height: 28px;
   padding: 0 8px 0 12px;

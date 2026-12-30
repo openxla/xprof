@@ -95,6 +95,29 @@
             </button>
           }
         </mat-menu>
+        <button
+          mat-button
+          class="comments-sort-btn"
+          type="button"
+          [matMenuTriggerFor]="sortMenu"
+          [attr.aria-label]="'Sort annotations: ' + sortLabel()">
+          <span>{{sortLabel()}}</span>
+          <mat-icon iconPositionEnd aria-hidden="true">sort</mat-icon>
+        </button>
+        <mat-menu #sortMenu="matMenu">
+          @for (option of sortOptions; track option.sort) {
+            <button
+              mat-menu-item
+              xprofButtonKeyboardActivation
+              type="button"
+              role="menuitemradio"
+              [attr.aria-checked]="sort() === option.sort"
+              (click)="sort.set(option.sort)">
+              <mat-icon aria-hidden="true">{{sort() === option.sort ? 'check' : ''}}</mat-icon>
+              <span>{{option.label}}</span>
+            </button>
+          }
+        </mat-menu>
       </div>
 
       @for (item of visibleCommentItems(); track item.thread.id) {

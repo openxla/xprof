@@ -57,6 +57,18 @@ const FILTER_OPTIONS: ReadonlyArray<{
   {filter: 'resolved', label: 'Resolved'},
 ];
 
+/** How the Comments panel orders its threads. */
+export type CommentSort = 'newest' | 'timeline';
+
+/** The orders of the sort menu, in the order they are listed. */
+const SORT_OPTIONS: ReadonlyArray<{
+  readonly sort: CommentSort;
+  readonly label: string;
+}> = [
+  {sort: 'newest', label: 'Newest'},
+  {sort: 'timeline', label: 'Timeline'},
+];
+
 /**
  * Reply entry inside a timeline comment thread.
  *
@@ -1018,6 +1030,43 @@ export function updateCanvasAnnotationNoteWithResult(
 }
 
 /**
+ * Returns the time at which Locate shows a thread, or infinity if the thread is
+ * not anchored to a time.
+ */
+function getTimelinePositionUs(thread: CommentThread): number {
+  const anchor = getThreadAnchor(thread);
+  switch (anchor?.kind) {
+    case 'event':
+    case 'detail_field':
+      return anchor.event.startUs;
+    case 'flow':
+      return anchor.direction === 'incoming'
+        ? anchor.fromEvent.startUs
+        : anchor.toEvent.startUs;
+    case 'time_range':
+    case 'view':
+    case 'region':
+      return Math.min(anchor.startUs, anchor.endUs);
+    case 'bookmark':
+    case 'counter':
+      return anchor.timeUs;
+    case undefined:
+      return Infinity;
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+}
+
+/** Orders threads from the start of the timeline to its end. */
+function compareTimelinePosition(a: CommentThread, b: CommentThread): number {
+  const aUs = getTimelinePositionUs(a);
+  const bUs = getTimelinePositionUs(b);
+  return aUs === bUs ? 0 : aUs - bUs;
+}
+
+/**
  * Returns the text by which a thread can be found: its notes and replies, and
  * the names shown on its anchor and used by its events.
  */
@@ -1184,6 +1233,15 @@ export class CommentsPanel {
     () => this.anchor()?.label || 'Current trace view',
   );
 
+  protected readonly sortOptions = SORT_OPTIONS;
+  protected readonly sort = linkedSignal<string, CommentSort>({
+    source: this.sessionId,
+    computation: () => 'newest',
+  });
+  protected readonly sortLabel = computed(
+    () => SORT_OPTIONS.find(({sort}) => sort === this.sort())?.label ?? '',
+  );
+
   /** Text that the listed threads must contain. */
   protected readonly searchText = linkedSignal<string, string>({
     source: this.sessionId,
@@ -1209,6 +1267,7 @@ export class CommentsPanel {
     () => {
       const showResolved = this.filter() === 'resolved';
       const query = this.searchText().trim().toLowerCase();
+      const byTime = this.sort() === 'timeline';
       return this.comments()
         .filter(
           (c) =>
@@ -1217,7 +1276,11 @@ export class CommentsPanel {
               getSearchableText(c).toLowerCase().includes(query) ||
               this.hasOpenBox(c.id)),
         )
-        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+        .sort(
+          (a, b) =>
+            (byTime ? compareTimelinePosition(a, b) : 0) ||
+            b.createdAtMs - a.createdAtMs,
+        );
     },
   );
 

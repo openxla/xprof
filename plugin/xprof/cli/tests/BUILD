@@ -213,6 +213,18 @@ py_test(
 )
 
 py_test(
+    name = "get_llo_analysis_tool_test",
+    srcs = ["get_llo_analysis_tool_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/tools:get_llo_analysis_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+        "@org_xprof//xprof/pywrap:_pywrap_profiler_plugin",
+    ],
+)
+
+py_test(
     name = "get_hlo_stats_tool_test",
     srcs = ["get_hlo_stats_tool_test.py"],
     # type_checking = True,

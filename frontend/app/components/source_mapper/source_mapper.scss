@@ -86,3 +86,102 @@ mat-progress-bar {
   width: 80px; // Example fixed width
   flex-shrink: 0; // Prevent it from shrinking too much
 }
+
+@mixin _dark-select-panel-tokens {
+  // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without an @angular/material Sass import
+  --mat-select-panel-background-color: var(--mat-sys-surface-container);
+  --mat-option-label-text-color: var(--mat-sys-on-surface);
+  --mat-option-selected-state-label-text-color: var(
+    --mat-sys-on-secondary-container
+  );
+  --mat-option-selected-state-layer-color: var(--mat-sys-secondary-container);
+  --mat-option-hover-state-layer-color: var(--mat-sys-surface-container-high);
+  --mat-option-focus-state-layer-color: var(
+    --mat-sys-surface-container-highest
+  );
+  // stylelint-enable ng-components/use-material-overrides
+}
+
+// Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
+// card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .ir-type-select {
+    // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without an @angular/material Sass import
+    --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+    --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+    --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+    --mat-form-field-outlined-disabled-outline-color: var(
+      --mat-sys-outline-variant
+    );
+    --mat-form-field-outlined-label-text-color: var(
+      --mat-sys-on-surface-variant
+    );
+    --mat-form-field-outlined-hover-label-text-color: var(--mat-sys-on-surface);
+    --mat-form-field-outlined-focus-label-text-color: var(--mat-sys-primary);
+    --mat-form-field-outlined-disabled-label-text-color: var(--mat-sys-outline);
+    --mat-form-field-outlined-input-text-color: var(--mat-sys-on-surface);
+    --mat-form-field-outlined-input-text-placeholder-color: var(
+      --mat-sys-on-surface-variant
+    );
+    --mat-form-field-outlined-disabled-input-text-color: var(--mat-sys-outline);
+    --mat-form-field-outlined-caret-color: var(--mat-sys-primary);
+    --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+    --mat-select-disabled-trigger-text-color: var(--mat-sys-outline);
+    --mat-select-placeholder-text-color: var(--mat-sys-on-surface-variant);
+    --mat-select-enabled-arrow-color: var(--mat-sys-on-surface-variant);
+    --mat-select-disabled-arrow-color: var(--mat-sys-outline);
+    --mat-select-focused-arrow-color: var(--mat-sys-primary);
+    --mat-select-invalid-arrow-color: var(--mat-sys-error);
+    // stylelint-enable ng-components/use-material-overrides
+
+    @include _dark-select-panel-tokens;
+  }
+
+  .ir-text-panel {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .source-mapper .text-ir-header,
+  .ir-text-header,
+  .ir-text-header:not(.mat-expanded):hover {
+    background-color: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
+
+    mat-panel-title {
+      color: var(--mat-sys-on-surface);
+    }
+
+    ::ng-deep [class*='mat-expansion-indicator']::after {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    ::ng-deep [class*='mat-expansion-indicator'] svg {
+      fill: var(--mat-sys-on-surface-variant);
+    }
+  }
+
+  .ir-text-header .external-link-icon {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .ir-text-content .line-number {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .ir-text-content .line-selected {
+    background-color: var(--mat-sys-secondary-container);
+    color: var(--mat-sys-on-secondary-container);
+  }
+}
+
+// Style the dropdown panel when Angular CDK falls back to rendering it inside
+// `.cdk-overlay-container` outside `<source-mapper>`.
+::ng-deep
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+  .ir-type-select-panel {
+  @include _dark-select-panel-tokens;
+}

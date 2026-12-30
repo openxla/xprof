@@ -11,7 +11,10 @@
   <div class="ir-text-container">
     <mat-form-field class="ir-type-select" (click)="$event.stopPropagation()" appearance="outline">
       <mat-label>Compiler Pass</mat-label>
-      <mat-select [ngModel]="selectedCompilerPass" (ngModelChange)="onCompilerPassChange($event)">
+      <mat-select
+        panelClass="ir-type-select-panel"
+        [ngModel]="selectedCompilerPass"
+        (ngModelChange)="onCompilerPassChange($event)">
         <mat-option *ngFor="let pass of compilerPasses" [value]="pass">
           {{pass}}
         </mat-option>

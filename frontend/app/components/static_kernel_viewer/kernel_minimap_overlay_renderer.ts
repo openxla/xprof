@@ -10,10 +10,12 @@ import {
   clusterHitTargetId,
   MARKER_HALO_LINE_WIDTH_PX,
   MARKER_HOVER_HALO_LINE_WIDTH_PX,
+  MIN_SELECTED_SPAN_WIDTH_PX,
   NARROW_RANGE_HOVER_HALF_WIDTH_PX,
   type ProjectedClusterKind,
   type ProjectedMarkerCluster,
   type ProjectedMinimapMarkers,
+  type ProjectedTimeSpan,
   rangeBandHitTargetId,
 } from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_minimap_markers';
 
@@ -41,6 +43,8 @@ export interface MinimapOverlayColors {
   readonly rangeFill: string;
   readonly mixed: string;
   readonly mixedText: string;
+  readonly selected: string;
+  readonly selectedFill: string;
   readonly halo: string;
 }
 
@@ -262,6 +266,63 @@ export function drawMinimapOverlayMarkers(
     if (hoveredCluster) {
       drawCluster(ctx, hoveredCluster, widthPx, heightPx, colors, true);
     }
+  } finally {
+    ctx.restore();
+  }
+}
+
+/** Draws a bottom-anchored indicator for a projected selected timeline event. */
+export function drawMinimapSelectedIndicator(
+  ctx: CanvasRenderingContext2D,
+  projected: ProjectedTimeSpan | undefined,
+  widthPx: number,
+  heightPx: number,
+  colors: MinimapOverlayColors,
+): void {
+  if (!projected || !(widthPx > 0) || !(heightPx > 0)) {
+    return;
+  }
+  const {startPx, endPx, widthPx: spanPx} = projected;
+  const centerX = Math.min(
+    Math.max((startPx + endPx) * 0.5, 4),
+    Math.max(4, widthPx - 4),
+  );
+
+  ctx.save();
+  try {
+    ctx.globalAlpha = 1;
+    ctx.setLineDash([]);
+    if (spanPx >= MIN_SELECTED_SPAN_WIDTH_PX) {
+      const rx = Math.round(startPx);
+      const rw = Math.max(MIN_SELECTED_SPAN_WIDTH_PX, Math.round(endPx) - rx);
+      ctx.fillStyle = colors.selectedFill;
+      ctx.fillRect(rx, 0, rw, heightPx);
+      ctx.fillStyle = colors.selected;
+      ctx.fillRect(rx, heightPx - 3, rw, 3);
+    } else {
+      const lineX = Math.round(centerX) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = colors.selected;
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(lineX, 0);
+      ctx.lineTo(lineX, heightPx - 6);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const baseY = heightPx - 1;
+    ctx.beginPath();
+    ctx.moveTo(centerX, heightPx - 7.5);
+    ctx.lineTo(centerX + 4.5, baseY);
+    ctx.lineTo(centerX - 4.5, baseY);
+    ctx.closePath();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = colors.halo;
+    ctx.stroke();
+    ctx.fillStyle = colors.selected;
+    ctx.fill();
   } finally {
     ctx.restore();
   }

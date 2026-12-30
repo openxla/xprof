@@ -160,6 +160,8 @@ export function combineMinimapAnnotationMarkers(
 
 /** Minimum projected pixel width to render a range marker as a span band. */
 export const MIN_RANGE_BAND_WIDTH_PX = 4;
+/** Minimum projected pixel width to render a selected event as a span bar. */
+export const MIN_SELECTED_SPAN_WIDTH_PX = 3;
 /** Horizontal pixel proximity within which point/narrow markers cluster. */
 export const MARKER_CLUSTER_RADIUS_PX = 6;
 /** Hit-test tolerance in CSS pixels for hovering or clicking a pin/cluster. */
@@ -408,6 +410,49 @@ function mergeEdgeClampedClusters(
   return merged;
 }
 
+/** Pixel span projected onto `[0, trackWidthPx]` from a time interval. */
+export interface ProjectedTimeSpan {
+  readonly startPx: number;
+  readonly endPx: number;
+  readonly widthPx: number;
+}
+
+/**
+ * Projects `[startUs, endUs]` onto `[0, trackWidthPx]` within
+ * `[dataStartUs, dataEndUs]`, clamping partially overlapping spans and
+ * returning `undefined` when out of bounds or invalid.
+ */
+export function projectTimeSpanToPx(
+  startUs: number,
+  endUs: number,
+  dataStartUs: number,
+  dataEndUs: number,
+  trackWidthPx: number,
+): ProjectedTimeSpan | undefined {
+  const totalSpan = dataEndUs - dataStartUs;
+  if (
+    !(totalSpan > 0) ||
+    !Number.isFinite(totalSpan) ||
+    !(trackWidthPx > 0) ||
+    !Number.isFinite(trackWidthPx)
+  ) {
+    return undefined;
+  }
+  const span = normalizeSpan(startUs, endUs);
+  if (!span) return undefined;
+  if (
+    span.endUs < dataStartUs - MINIMAP_MARKER_MATCH_TOLERANCE_US ||
+    span.startUs > dataEndUs + MINIMAP_MARKER_MATCH_TOLERANCE_US
+  ) {
+    return undefined;
+  }
+  const clampedStartUs = Math.min(Math.max(span.startUs, dataStartUs), dataEndUs);
+  const clampedEndUs = Math.min(Math.max(span.endUs, dataStartUs), dataEndUs);
+  const startPx = ((clampedStartUs - dataStartUs) / totalSpan) * trackWidthPx;
+  const endPx = ((clampedEndUs - dataStartUs) / totalSpan) * trackWidthPx;
+  return {startPx, endPx, widthPx: endPx - startPx};
+}
+
 /** Projects markers onto `[dataStartUs, dataEndUs]` with bounded pixel clustering. */
 export function projectMinimapMarkers(
   markers: readonly MinimapAnnotationMarker[],
@@ -429,19 +474,15 @@ export function projectMinimapMarkers(
   const rangeBands: ProjectedRangeBand[] = [];
   const points: ProjectedPoint[] = [];
   for (const marker of markers) {
-    const span = normalizeSpan(marker.startUs, marker.endUs);
-    if (!span) continue;
-    if (
-      span.endUs < dataStartUs - MINIMAP_MARKER_MATCH_TOLERANCE_US ||
-      span.startUs > dataEndUs + MINIMAP_MARKER_MATCH_TOLERANCE_US
-    ) {
-      continue;
-    }
-    const clampedStartUs = Math.min(Math.max(span.startUs, dataStartUs), dataEndUs);
-    const clampedEndUs = Math.min(Math.max(span.endUs, dataStartUs), dataEndUs);
-    const startPx = ((clampedStartUs - dataStartUs) / totalSpan) * trackWidthPx;
-    const endPx = ((clampedEndUs - dataStartUs) / totalSpan) * trackWidthPx;
-    const widthPx = endPx - startPx;
+    const projected = projectTimeSpanToPx(
+      marker.startUs,
+      marker.endUs,
+      dataStartUs,
+      dataEndUs,
+      trackWidthPx,
+    );
+    if (!projected) continue;
+    const {startPx, endPx, widthPx} = projected;
     if (marker.isRange && widthPx >= MIN_RANGE_BAND_WIDTH_PX) {
       rangeBands.push({
         id: marker.id,
@@ -453,7 +494,11 @@ export function projectMinimapMarkers(
         marker,
       });
     } else {
-      points.push({xPx: (startPx + endPx) * 0.5, startUs: span.startUs, marker});
+      points.push({
+        xPx: (startPx + endPx) * 0.5,
+        startUs: Math.min(marker.startUs, marker.endUs),
+        marker,
+      });
     }
   }
   if (rangeBands.length === 0 && points.length === 0) {

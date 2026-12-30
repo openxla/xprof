@@ -27,12 +27,15 @@ import {
   minimapMarkerClusterKind,
   minimapMarkerKindLabel,
   type MinimapOverlayHitTarget,
+  type MinimapSelectedIndicator,
   type ProjectedMarkerCluster,
   type ProjectedMinimapMarkers,
   projectMinimapMarkers,
+  projectTimeSpanToPx,
 } from './kernel_minimap_markers';
 import {
   drawMinimapOverlayMarkers,
+  drawMinimapSelectedIndicator,
   type MinimapOverlayColors,
   resolveClusterColors,
 } from './kernel_minimap_overlay_renderer';
@@ -853,6 +856,7 @@ const MINIMAP_OVERLAY_PALETTE = {
   annotation: {light: '#1d4ed8', dark: '#60a5fa'},
   range: {light: '#0f766e', dark: '#34d399'},
   mixed: {light: '#7c3aed', dark: '#c084fc'},
+  selected: {light: '#e11d48', dark: '#ff5555'},
 } as const;
 
 /** Derives contrast-safe minimap chrome colors from the canvas theme. */
@@ -911,9 +915,14 @@ export function buildMinimapOverlayColors(
   const annotation = overlayColor(MINIMAP_OVERLAY_PALETTE.annotation);
   const range = overlayColor(MINIMAP_OVERLAY_PALETTE.range);
   const mixed = overlayColor(MINIMAP_OVERLAY_PALETTE.mixed);
+  const selected = overlayColor(MINIMAP_OVERLAY_PALETTE.selected);
   const rangeRgb =
     parseHexColor(range) ??
     parseHexColor(MINIMAP_OVERLAY_PALETTE.range.light) ??
+    BLACK;
+  const selRgb =
+    parseHexColor(selected) ??
+    parseHexColor(MINIMAP_OVERLAY_PALETTE.selected.light) ??
     BLACK;
   return {
     bookmark,
@@ -925,6 +934,8 @@ export function buildMinimapOverlayColors(
     rangeFill: `rgba(${rangeRgb.r}, ${rangeRgb.g}, ${rangeRgb.b}, ${isDark ? 0.22 : 0.16})`,
     mixed,
     mixedText: pickReadableTextColor(mixed, theme),
+    selected,
+    selectedFill: `rgba(${selRgb.r}, ${selRgb.g}, ${selRgb.b}, ${isDark ? 0.2 : 0.14})`,
     halo: toHexColor(bgRgb),
   };
 }
@@ -1475,6 +1486,9 @@ export class KernelMinimap
   /** Optional annotation and bookmark markers projected onto the minimap. */
   @Input() annotationMarkers: readonly MinimapAnnotationMarker[] = [];
 
+  /** Optional selected event indicator drawn at the bottom edge of the minimap. */
+  @Input() selectedIndicator?: MinimapSelectedIndicator;
+
   /** Emits when the user pans, resizes, or zooms the visible bundle range. */
   @Output()
   readonly visibleRangeChange = new EventEmitter<{
@@ -1525,7 +1539,9 @@ export class KernelMinimap
 
   /** Whether any overlay markers require mounting the overlay canvas. */
   get hasOverlayCanvas(): boolean {
-    return this.annotationMarkers.length > 0;
+    return (
+      this.annotationMarkers.length > 0 || this.selectedIndicator !== undefined
+    );
   }
 
   state?: KernelMinimapState;
@@ -1678,11 +1694,15 @@ export class KernelMinimap
   };
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['annotationMarkers']) {
+    const markersChanged = Boolean(changes['annotationMarkers']);
+    const selectionChanged = Boolean(changes['selectedIndicator']);
+    if (markersChanged) {
       this.clearOverlayHoverState();
       this.mouseDownOverlayTarget = undefined;
       this.closeClusterPopover();
-      this.syncOverlayProjectionAndRedraw(/* forceProject= */ true);
+    }
+    if (markersChanged || selectionChanged) {
+      this.syncOverlayProjectionAndRedraw(/* forceProject= */ markersChanged);
     }
   }
 
@@ -3043,7 +3063,8 @@ export class KernelMinimap
     if (
       forceProject ||
       widthChanged ||
-      this.projectedMarkers === EMPTY_PROJECTED_MARKERS
+      (this.annotationMarkers.length > 0 &&
+        this.projectedMarkers === EMPTY_PROJECTED_MARKERS)
     ) {
       this.projectedMarkers = projectMinimapMarkers(
         this.annotationMarkers,
@@ -3051,6 +3072,8 @@ export class KernelMinimap
         this.dataEndUs,
         this.overlayTrackWidthPx,
       );
+    } else if (this.annotationMarkers.length === 0) {
+      this.projectedMarkers = EMPTY_PROJECTED_MARKERS;
     }
     this.drawOverlayCanvas(this.overlayTrackWidthPx, this.overlayTrackHeightPx);
     return clearedHover;
@@ -3083,6 +3106,22 @@ export class KernelMinimap
       heightPx,
       this.cachedOverlayColors,
       this.hoveredOverlayTargetId,
+    );
+    const projectedSelected = this.selectedIndicator
+      ? projectTimeSpanToPx(
+          this.selectedIndicator.startUs,
+          this.selectedIndicator.endUs,
+          this.dataStartUs,
+          this.dataEndUs,
+          widthPx,
+        )
+      : undefined;
+    drawMinimapSelectedIndicator(
+      ctx,
+      projectedSelected,
+      widthPx,
+      heightPx,
+      this.cachedOverlayColors,
     );
   }
 }

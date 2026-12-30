@@ -1,0 +1,230 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// ==========================================================================
+// Chip Primitives (Filter, Input, Assist, Suggestion, ChipSet)
+// Adheres to Material 3 tokens, 4dp spatial grid, and canonical 16px icon scale.
+// ==========================================================================
+
+:host {
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+:host(.disabled) {
+  pointer-events: none;
+}
+
+:host:has(> .rack-chip-set) {
+  display: block;
+}
+
+.rack-chip-set {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-1, 4px) var(--spacing-2, 8px);
+  align-items: center;
+}
+
+.slotted-icon-wrapper {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.slotted-icon-wrapper:empty {
+  display: none;
+}
+
+// Hide slotted icon if dynamic checkmark or first-class icon input is active
+:host(.has-checkmark) .slotted-icon-wrapper,
+:host(.has-icon) .slotted-icon-wrapper {
+  display: none;
+}
+
+// ==========================================================================
+// Core Chip Container & Optical Horizontal Balance
+// ==========================================================================
+.rack-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-1, 4px);
+  height: 28px;
+  // 10px base horizontal padding prevents leading text from feeling jammed against the left border
+  padding: 0 10px;
+  border-radius: 6px;
+  font: var(--mat-sys-label-medium, 500 12px / 16px var(--mat-sys-plain-font));
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--mat-sys-outline-variant);
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  position: relative;
+  overflow: hidden;
+  transition: background-color 0.15s cubic-bezier(0.2, 0, 0, 1),
+              color 0.15s cubic-bezier(0.2, 0, 0, 1),
+              border-color 0.15s cubic-bezier(0.2, 0, 0, 1),
+              transform 0.1s cubic-bezier(0.2, 0, 0, 1);
+  box-sizing: border-box;
+}
+
+// Leading 16px icon has ~2px internal glyph margin -> 8px + 2px = 10px visual left margin
+.rack-chip.has-leading {
+  padding-left: var(--spacing-2, 8px);
+}
+
+// arrow_drop_down has ~5px internal side bearing -> absorb left & right optically
+.rack-chip.has-dropdown {
+  padding-right: var(--spacing-2, 8px);
+}
+
+.rack-chip .trailing-icon {
+  font-variation-settings: var(--rack-icon-settings-md);
+  font-size: var(--rack-icon-size-md, 18px);
+  width: var(--rack-icon-size-md, 18px);
+  height: var(--rack-icon-size-md, 18px);
+  line-height: var(--rack-icon-size-md, 18px);
+  margin-inline: -3px -2px;
+}
+
+// close glyph has ~3px internal right margin -> 7px + 3px = 10px visual right margin
+.rack-chip.has-remove {
+  padding-right: 7px;
+}
+
+// Micro Density Chip (22px height for inline property switchers & micro toolbars)
+:host([size='micro']) .rack-chip {
+  height: 22px;
+  padding: 0 var(--spacing-2, 8px);
+  border-radius: var(--radius-xs, 4px);
+  font: var(--mat-sys-label-small);
+  letter-spacing: var(--mat-sys-label-small-tracking);
+}
+
+:host([size='micro']) .rack-chip.has-leading {
+  padding-left: 6px;
+}
+
+:host([size='micro']) .rack-chip.has-dropdown {
+  padding-right: var(--spacing-1, 4px);
+}
+
+:host([size='micro']) .rack-chip .trailing-icon {
+  font-variation-settings: var(--rack-icon-settings-sm);
+  font-size: var(--rack-icon-size-sm, 16px);
+  width: var(--rack-icon-size-sm, 16px);
+  height: var(--rack-icon-size-sm, 16px);
+  line-height: var(--rack-icon-size-sm, 16px);
+  margin-inline: -3px -1px;
+}
+
+.rack-chip:hover:not(.disabled) {
+  background-color: var(--mat-sys-surface-container-high);
+}
+
+.rack-chip:active:not(.disabled) {
+  transform: scale(0.97);
+  background-color: color-mix(in srgb, var(--mat-sys-on-surface) 12%, var(--mat-sys-surface));
+}
+
+.rack-chip.selected {
+  background-color: var(--mat-sys-secondary-container);
+  color: var(--mat-sys-on-secondary-container);
+  border-color: var(--mat-sys-secondary-container);
+}
+
+.rack-chip.selected:hover:not(.disabled) {
+  background-color: color-mix(in srgb, var(--mat-sys-on-secondary-container) 8%, var(--mat-sys-secondary-container));
+}
+
+.rack-chip.selected:active:not(.disabled) {
+  transform: scale(0.97);
+  background-color: color-mix(in srgb, var(--mat-sys-on-secondary-container) 12%, var(--mat-sys-secondary-container));
+}
+
+:host(:focus-visible) .rack-chip,
+.rack-chip:focus-visible {
+  outline: 2px solid var(--mat-sys-primary);
+  outline-offset: 1px;
+}
+
+// ==========================================================================
+// Disabled State
+// ==========================================================================
+:host(.disabled),
+:host([disabled]),
+:host(.disabled) *,
+:host([disabled]) * {
+  cursor: default;
+}
+
+.rack-chip.disabled {
+  opacity: 0.38;
+  cursor: default;
+  pointer-events: none;
+}
+
+// ==========================================================================
+// Trailing Remove Button
+// ==========================================================================
+.remove-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0 0 0 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: inherit;
+  border-radius: 50%;
+  transition: background-color 0.15s ease;
+}
+
+.remove-btn:hover {
+  background-color: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+// ==========================================================================
+// Iconography Shield & 16px Scale Enforcement
+// ==========================================================================
+mat-icon,
+.slotted-icon-wrapper ::ng-deep [slot='icon'],
+.slotted-icon-wrapper ::ng-deep [icon] {
+  font-family: 'Google Symbols', 'Material Symbols Outlined', sans-serif;
+  font-variation-settings: var(--rack-icon-settings-sm);
+  font-size: var(--rack-icon-size-sm, 16px);
+  width: var(--rack-icon-size-sm, 16px);
+  height: var(--rack-icon-size-sm, 16px);
+  line-height: var(--rack-icon-size-sm, 16px);
+  font-weight: normal;
+  font-synthesis: none;
+  font-style: normal;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: inherit;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: 'liga';
+}

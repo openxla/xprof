@@ -12,6 +12,7 @@ sass_library(
         "_colors_dark.scss",
         "_colors_light.scss",
         "_elevation.scss",
+        "_gm3_bridge.scss",
         "_icons.scss",
         "_index.scss",
         "_motion.scss",

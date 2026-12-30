@@ -38437,6 +38437,23 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_EQ(emitted_count, 0);
   EXPECT_THAT(timeline_.bookmarks(), ElementsAre(50.01));
 }
+
+TEST(TimelineTest, ResetForNewDatasetReleasesSearchResultsCapacity) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  std::vector<Timeline::SearchResult> results;
+  results.reserve(1000);
+  for (int i = 0; i < 1000; ++i) {
+    results.push_back(Timeline::SearchResult{.name = "op"});
+  }
+  timeline.set_search_results_for_test(std::move(results));
+  ASSERT_GE(timeline.get_search_results_for_test().capacity(), 1000u);
+
+  timeline.ResetForNewDataset();
+
+  EXPECT_EQ(timeline.get_search_results_for_test().size(), 0u);
+  EXPECT_EQ(timeline.get_search_results_for_test().capacity(), 0u);
+}
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

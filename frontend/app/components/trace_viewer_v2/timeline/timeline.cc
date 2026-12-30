@@ -4833,7 +4833,7 @@ void Timeline::ResetForNewDataset() {
 
   // Search.
   search_query_lower_.clear();
-  search_results_.clear();
+  ReleaseContainer(search_results_);
   matching_event_indices_.clear();
   current_search_result_index_ = -1;
   pending_navigation_event_id_.reset();

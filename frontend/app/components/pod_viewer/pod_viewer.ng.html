@@ -23,7 +23,11 @@
 </div>
 
 <div *ngIf="channelDb && channelDb.length">
-  <mat-divider></mat-divider>
+  @if (gm3Enabled) {
+    <rack-divider></rack-divider>
+  } @else {
+    <mat-divider></mat-divider>
+  }
 
   <div class="section-container">
     <div class="chart-title">Latency of Send and Recv channels</div>
@@ -34,7 +38,11 @@
 </div>
 
 <div *ngIf="allReduceOpDb && allReduceOpDb.length">
-  <mat-divider></mat-divider>
+  @if (gm3Enabled) {
+    <rack-divider></rack-divider>
+  } @else {
+    <mat-divider></mat-divider>
+  }
 
   <div class="section-container">
     <div class="chart-title">Duration of all-reduce or all-to-all ops</div>
@@ -47,7 +55,11 @@
   </div>
 </div>
 
-<mat-divider></mat-divider>
+@if (gm3Enabled) {
+  <rack-divider></rack-divider>
+} @else {
+  <mat-divider></mat-divider>
+}
 
 <div class="section-container">
   <div class="chart-title">Step breakdown</div>

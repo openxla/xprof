@@ -2,6 +2,7 @@ import {Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output
 import {Store} from '@ngrx/store';
 import {KELLY_COLORS} from 'org_xprof/frontend/app/common/constants/constants';
 import {AllReduceOpInfo, ChannelInfo, PodStatsRecord, type PodViewerTopology, StepBreakdownEvent} from 'org_xprof/frontend/app/common/interfaces/data_table';
+import {GM3_ROOT_CLASS} from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import * as utils from 'org_xprof/frontend/app/common/utils/utils';
 import {getActivePodViewerInfoState} from 'org_xprof/frontend/app/store/selectors';
 import {ReplaySubject} from 'rxjs';
@@ -76,6 +77,14 @@ export class TopologyGraph implements OnChanges, OnDestroy {
 
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
+
+  /** Follows the application shell's active Material 3 root class. */
+  get isGm3Enabled(): boolean {
+    return (
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains(GM3_ROOT_CLASS)
+    );
+  }
 
   hosts: ElementInfo[] = [];
   labels: ElementInfo[] = [];

@@ -3,6 +3,7 @@ import {ActivatedRoute} from '@angular/router';
 import {Store} from '@ngrx/store';
 import {PodViewerDatabase} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
+import {GM3_ROOT_CLASS} from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import {setLoadingState} from 'org_xprof/frontend/app/common/utils/utils';
 import {DATA_SERVICE_INTERFACE_TOKEN, DataServiceV2Interface} from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
 import {combineLatest, ReplaySubject, Subscription} from 'rxjs';
@@ -24,6 +25,14 @@ export class PodViewer extends PodViewerCommon implements OnDestroy {
   private readonly dataService: DataServiceV2Interface = inject(
       DATA_SERVICE_INTERFACE_TOKEN,
   );
+
+  /** Follows the application shell's active Material 3 root class. */
+  get gm3Enabled(): boolean {
+    return (
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains(GM3_ROOT_CLASS)
+    );
+  }
 
   constructor(
       route: ActivatedRoute,

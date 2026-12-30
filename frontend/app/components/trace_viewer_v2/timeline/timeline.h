@@ -1951,11 +1951,15 @@ class Timeline {
   static constexpr size_t kMaxTemporaryHighlightTargets = 16;
 
   // Highlights `targets` until they are replaced or cleared, for example while
-  // the user hovers an annotation or an HLO mini graph node. The event of an
-  // event target is the loaded event that matches it, if exactly one does.
-  // Highlighting does not change the selection, the visible time range, the
-  // scroll position, the view history or the search. Targets beyond
-  // `kMaxTemporaryHighlightTargets` are dropped.
+  // the user hovers an annotation or an HLO mini graph node. For an event
+  // target that uniquely matches a loaded event on a visible track within the
+  // vertical viewport, draws only an amber ring around that event. Otherwise
+  // (for time ranges, counter samples, unmatched/ambiguous events, or events on
+  // hidden or off-screen tracks), falls back to a translucent vertical column
+  // marking the target's time span. Highlighting only draws: it does not change
+  // the selection, the visible time range, the scroll position, the view
+  // history or the search, and a target that is out of view stays out of view.
+  // Targets beyond `kMaxTemporaryHighlightTargets` are dropped.
   void SetTemporaryHighlight(std::vector<TemporaryHighlightTarget> targets);
 
   void ClearTemporaryHighlight();
@@ -3248,6 +3252,8 @@ class Timeline {
   // the event up again if the timeline data changed since it was last looked
   // up, and only then.
   int FindTemporaryHighlightEvent(TemporaryHighlight& highlight);
+  // Draws the temporary highlight over the tracks.
+  void DrawTemporaryHighlight(Pixel timeline_width, Pixel timeline_y_start);
 
   // Draws a close (x) button visual without side effects.
   void DrawCloseButtonVisual(ImDrawList* draw_list, const ImVec2& button_pos,

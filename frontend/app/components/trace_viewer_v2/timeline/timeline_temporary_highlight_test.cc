@@ -1,6 +1,8 @@
 // Tests for the temporary highlight in timeline_temporary_highlight.cc.
 
 #include <cstddef>
+#include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -8,7 +10,10 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
+#include "imgui.h"
+#include "imgui_internal.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_test_fixture.h"
@@ -314,6 +319,308 @@ TEST_F(TemporaryHighlightTest, FindsEventInRestoredOverview) {
 
   EXPECT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
               ElementsAre(0));
+}
+
+class TemporaryHighlightDrawTest : public TemporaryHighlightTest {
+ protected:
+  // Draws a frame and keeps what it drew over the tracks.
+  void DrawFrame() {
+    // The first frame only lays out the window.
+    SimulateFrame();
+    ImGui::NewFrame();
+    timeline_.Draw();
+    overlay_vertices_.clear();
+    if (const ImDrawList* const draw_list = GetSelectionOverlayDrawList()) {
+      overlay_vertices_.assign(draw_list->VtxBuffer.begin(),
+                               draw_list->VtxBuffer.end());
+    } else {
+      ADD_FAILURE() << "The timeline has no overlay to draw the highlight on.";
+    }
+    ImGui::EndFrame();
+  }
+
+  // Returns the bounding box of what the last frame drew in `color` over the
+  // tracks, if anything.
+  std::optional<ImRect> BoundsOf(ImU32 color) const {
+    std::optional<ImRect> bounds;
+    for (const ImDrawVert& vertex : overlay_vertices_) {
+      if (vertex.col != color) continue;
+      if (bounds.has_value()) {
+        bounds->Add(vertex.pos);
+      } else {
+        bounds = ImRect(vertex.pos, vertex.pos);
+      }
+    }
+    return bounds;
+  }
+
+  bool DrewColumn() const {
+    return BoundsOf(kTemporaryHighlightColumnColor).has_value();
+  }
+  bool DrewRing() const {
+    return BoundsOf(kTemporaryHighlightColor).has_value();
+  }
+
+  std::vector<ImDrawVert> overlay_vertices_;
+};
+
+TEST_F(TemporaryHighlightDrawTest, DrawsOnlyRingForVisibleEvent) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+
+  DrawFrame();
+
+  EXPECT_FALSE(DrewColumn());
+  EXPECT_TRUE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsNothingWithoutHighlight) {
+  DrawFrame();
+
+  EXPECT_FALSE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsFallbackColumnForHiddenEventTrack) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+  DrawFrame();
+  ASSERT_TRUE(DrewRing());
+  ASSERT_FALSE(DrewColumn());
+
+  // When the event's group is not drawn (collapsed/hidden), fall back to the
+  // vertical column indicator so the user still sees its time span.
+  timeline_.set_group_visible_for_test(0, false);
+  DrawFrame();
+
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest,
+       DrawsFallbackColumnForVerticallyScrolledOffScreenEvent) {
+  // Put enough tracks above the target event so scrolling down moves it above
+  // the vertical viewport. Store event names in an owning vector so
+  // `EventDef::name` (`absl::string_view`) stays valid through
+  // `CreateTimelineData`.
+  std::vector<std::string> names;
+  names.reserve(60);
+  std::vector<EventDef> events;
+  events.reserve(60);
+  std::vector<Group> groups;
+  groups.reserve(60);
+  for (int i = 0; i < 60; ++i) {
+    names.push_back("op_" + std::to_string(i));
+    groups.push_back(MakeThreadGroup(
+        "Track " + std::to_string(i), /*parent_index=*/-1, /*start_level=*/i,
+        /*level_count=*/1, /*expanded=*/true, /*pid=*/1));
+    events.push_back({names.back(), 10.0, 5.0, /*level=*/i, /*pid=*/1});
+  }
+  timeline_.SetTimelineData(CreateTimelineData(events, groups));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.SetTemporaryHighlight({EventTarget("op_0", 10.0, 5.0)});
+
+  // Confirm `op_0` resolves and renders as a ring while in view.
+  DrawFrame();
+  ASSERT_THAT(timeline_.temporary_highlight_event_indices_for_test(),
+              ElementsAre(0));
+  ASSERT_TRUE(DrewRing());
+  ASSERT_FALSE(DrewColumn());
+
+  // Scroll well past the first track so `op_0`'s ring lies above the ruler.
+  timeline_.set_scroll_offset_for_test(500.0f);
+  DrawFrame();
+
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsRingWhileRowOfEventSlidesOut) {
+  timeline_.SetTimelineData(CreateTimelineData(
+      {{"fusion.1", 10.0, 5.0, /*level=*/0}},
+      {MakeProcessGroup("Process 1"),
+       MakeThreadGroup("XLA Ops", /*parent_index=*/0, /*start_level=*/0,
+                       /*level_count=*/1)}));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+  timeline_.set_animations_enabled(true);
+  ImGui::GetIO().DeltaTime = 0.001f;
+  DrawFrame();
+  ASSERT_TRUE(DrewRing());
+
+  // Collapse the process of the event by clicking its name.
+  ImGui::GetIO().MousePos = ImVec2(150.0f, 34.0f);
+  SimulateFrame();
+  ImGui::GetIO().AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ImGui::GetIO().AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.is_layout_transition_active());
+  DrawFrame();
+  ASSERT_TRUE(timeline_.is_layout_transition_active());
+
+  EXPECT_TRUE(DrewRing());
+  EXPECT_FALSE(DrewColumn());
+
+  // Once the row is gone, only the column tells the time of the event.
+  timeline_.set_animations_enabled(false);
+  DrawFrame();
+  EXPECT_FALSE(DrewRing());
+  EXPECT_TRUE(DrewColumn());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsRingAtTimeAndOnRowOfEvent) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+  DrawFrame();
+  const std::optional<ImRect> fusion_1 = BoundsOf(kTemporaryHighlightColor);
+
+  // Later, and on the level below.
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.4", 60.0, 5.0)});
+  DrawFrame();
+  const std::optional<ImRect> fusion_4 = BoundsOf(kTemporaryHighlightColor);
+
+  ASSERT_TRUE(fusion_1.has_value());
+  ASSERT_TRUE(fusion_4.has_value());
+  EXPECT_GT(fusion_4->Min.x, fusion_1->Max.x);
+  EXPECT_GT(fusion_4->Min.y, fusion_1->Min.y);
+  EXPECT_NEAR(fusion_4->GetWidth(), fusion_1->GetWidth(), 0.01f);
+  EXPECT_NEAR(fusion_4->GetHeight(), fusion_1->GetHeight(), 0.01f);
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsRingOfEachEventTarget) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+  DrawFrame();
+  const std::optional<ImRect> one_ring = BoundsOf(kTemporaryHighlightColor);
+
+  timeline_.SetTemporaryHighlight(
+      {EventTarget("fusion.1", 10.0, 5.0), EventTarget("fusion.3", 60.0, 5.0)});
+  DrawFrame();
+  const std::optional<ImRect> both_rings = BoundsOf(kTemporaryHighlightColor);
+
+  ASSERT_TRUE(one_ring.has_value());
+  ASSERT_TRUE(both_rings.has_value());
+  // From the start of the first event to the end of the second one, which is
+  // eleven times as long as either of them.
+  EXPECT_NEAR(both_rings->Min.x, one_ring->Min.x, 0.01f);
+  EXPECT_GT(both_rings->GetWidth(), 5.0f * one_ring->GetWidth());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsOnlyColumnForTimeRange) {
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 30.0)});
+
+  DrawFrame();
+
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsWiderColumnForLongerTimeRange) {
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 10.0)});
+  DrawFrame();
+  const std::optional<ImRect> shorter =
+      BoundsOf(kTemporaryHighlightColumnColor);
+
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 30.0)});
+  DrawFrame();
+  const std::optional<ImRect> longer = BoundsOf(kTemporaryHighlightColumnColor);
+
+  ASSERT_TRUE(shorter.has_value());
+  ASSERT_TRUE(longer.has_value());
+  EXPECT_NEAR(longer->Min.x, shorter->Min.x, 0.01f);
+  EXPECT_NEAR(longer->GetWidth(), 3.0f * shorter->GetWidth(), 0.01f);
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsVisibleColumnForTimestamp) {
+  timeline_.SetTemporaryHighlight({TimeRangeTarget(20.0, 0.0)});
+
+  DrawFrame();
+
+  const std::optional<ImRect> column = BoundsOf(kTemporaryHighlightColumnColor);
+  ASSERT_TRUE(column.has_value());
+  EXPECT_NEAR(column->GetWidth(), 2.0f, 0.01f);
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsColumnAtStartOfUnboundedTimeRange) {
+  timeline_.SetTemporaryHighlight(
+      {TimeRangeTarget(20.0, std::numeric_limits<Microseconds>::infinity())});
+
+  DrawFrame();
+
+  const std::optional<ImRect> column = BoundsOf(kTemporaryHighlightColumnColor);
+  ASSERT_TRUE(column.has_value());
+  EXPECT_NEAR(column->GetWidth(), 2.0f, 0.01f);
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsOnlyColumnForCounterSample) {
+  timeline_.SetTemporaryHighlight(
+      {{.kind = Kind::kCounter, .start_us = 20.0, .name = "Memory"}});
+
+  DrawFrame();
+
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsOnlyColumnIfNoLoadedEventMatches) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.9", 10.0, 5.0)});
+
+  DrawFrame();
+
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsOnlyColumnIfSeveralLoadedEventsMatch) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.2", 30.0, 5.0)});
+
+  DrawFrame();
+
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsOnlyColumnIfEventIsNotLoadedAgain) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+  DrawFrame();
+  ASSERT_TRUE(DrewRing());
+
+  // The event at the index of `fusion.1` is now another one.
+  timeline_.SetTimelineData(CreateTimelineData({{"fusion.3", 60.0, 5.0, 0}}));
+  DrawFrame();
+
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsNothingForTargetOutOfView) {
+  timeline_.SetVisibleRange({50.0, 100.0});
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+
+  DrawFrame();
+
+  EXPECT_FALSE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsNothingAfterClear) {
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+
+  timeline_.ClearTemporaryHighlight();
+  DrawFrame();
+
+  EXPECT_FALSE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+TEST_F(TemporaryHighlightDrawTest, KeepsSelectionAndViewWhenDrawn) {
+  timeline_.set_selected_event_index_for_test(kFusion3);
+  timeline_.SetVisibleRange({50.0, 100.0});
+  timeline_.SetTemporaryHighlight({EventTarget("fusion.1", 10.0, 5.0)});
+
+  DrawFrame();
+
+  EXPECT_EQ(timeline_.selected_event_index(), kFusion3);
+  EXPECT_EQ(timeline_.visible_range(), TimeRange(50.0, 100.0));
 }
 
 }  // namespace

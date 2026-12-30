@@ -317,11 +317,13 @@ cc_test(
     name = "timeline_temporary_highlight_test",
     srcs = ["timeline_temporary_highlight_test.cc"],
     deps = [
+        ":constants",
         ":time_range",
         ":timeline",
         ":timeline_test_fixture",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
+        "@imgui",
         "@org_xprof//frontend/app/components/trace_viewer_v2:event_data",
         "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
     ],

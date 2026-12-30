@@ -5250,6 +5250,7 @@ void Timeline::Draw() {
   overlay_pill_hit_targets_.clear();
   DrawSelectedTimeRanges(current_timeline_width_, px_per_time_unit_val);
   DrawBookmarks(current_timeline_width_, px_per_time_unit_val);
+  DrawTemporaryHighlight(current_timeline_width_, tracks_start_screen_pos.y);
   ProcessOverlayPillInteractions();
   // A press on a close button or editable overlay pill does not start a pan,
   // a selection or a resize as well.

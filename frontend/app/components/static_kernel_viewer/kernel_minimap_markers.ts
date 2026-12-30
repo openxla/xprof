@@ -288,6 +288,14 @@ interface ProjectedPoint {
   readonly marker: MinimapAnnotationMarker;
 }
 
+/** Classifies a single marker into its non-mixed cluster kind. */
+export function minimapMarkerClusterKind(
+  marker: MinimapAnnotationMarker,
+): Exclude<ProjectedClusterKind, 'mixed'> {
+  if (marker.kind === 'bookmark') return 'bookmark';
+  return marker.isRange ? 'range' : 'annotation';
+}
+
 function classifyClusterKind(
   markers: readonly MinimapAnnotationMarker[],
 ): ProjectedClusterKind {
@@ -295,8 +303,9 @@ function classifyClusterKind(
   let hasRange = false;
   let hasAnnotation = false;
   for (const m of markers) {
-    if (m.kind === 'bookmark') hasBookmark = true;
-    else if (m.isRange) hasRange = true;
+    const kind = minimapMarkerClusterKind(m);
+    if (kind === 'bookmark') hasBookmark = true;
+    else if (kind === 'range') hasRange = true;
     else hasAnnotation = true;
   }
   const distinct =

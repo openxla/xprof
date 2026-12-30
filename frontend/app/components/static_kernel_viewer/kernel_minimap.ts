@@ -21,25 +21,35 @@ import {MatIconModule} from '@angular/material/icon';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {
   EMPTY_PROJECTED_MARKERS,
+  getOverlayHitTargetId,
+  hitTestMinimapMarkers,
   type MinimapAnnotationMarker,
+  minimapMarkerClusterKind,
+  minimapMarkerKindLabel,
+  type MinimapOverlayHitTarget,
   type ProjectedMinimapMarkers,
   projectMinimapMarkers,
 } from './kernel_minimap_markers';
 import {
   drawMinimapOverlayMarkers,
   type MinimapOverlayColors,
+  resolveClusterColors,
 } from './kernel_minimap_overlay_renderer';
 
 export {
   EMPTY_PROJECTED_MARKERS,
   combineMinimapAnnotationMarkers,
+  getOverlayHitTargetId,
+  hitTestMinimapMarkers,
   MINIMAP_MARKER_MATCH_TOLERANCE_US,
   minimapMarkerKindLabel,
   projectMinimapMarkers,
 } from './kernel_minimap_markers';
 export type {
+  HitTestMinimapMarkersOptions,
   MinimapAnnotationMarker,
   MinimapMarkerKind,
+  MinimapOverlayHitTarget,
   MinimapSelectedIndicator,
   ProjectedClusterKind,
   ProjectedMarkerCluster,
@@ -250,6 +260,57 @@ const MARKER_HOVER_TOLERANCE_PERCENT = 0.3;
 
 const DEFAULT_REGIONS_TRACK_NAME = 'Regions';
 const DEFAULT_PALLAS_TRACK_NAME = 'Pallas Primitives';
+/** Top header strip (px) where wide range bands respond to hover. */
+const OVERLAY_RANGE_STRIP_HEIGHT_PX = 14;
+const HOVER_PILL_LEFT_EDGE_PERCENT = 14;
+const HOVER_PILL_RIGHT_EDGE_PERCENT = 86;
+/** Maximum width of an overlay preview pill and its margins in the track. */
+const OVERLAY_HOVER_PILL_MAX_WIDTH_PX = 420;
+const OVERLAY_HOVER_PILL_MARGIN_PX = 6;
+
+function edgeAlignment(
+  leftPercent: number,
+  leftEdgePercent: number,
+  rightEdgePercent: number,
+): MinimapHoverInfo['align'] {
+  if (leftPercent < leftEdgePercent) return 'left';
+  if (leftPercent > rightEdgePercent) return 'right';
+  return 'center';
+}
+
+/**
+ * Places the preview pill of a marker near the pointer such that it stays inside
+ * the track even at its maximum width.
+ */
+function placeOverlayHoverPill(
+  pointerX: number,
+  trackWidthPx: number,
+): Pick<MinimapHoverInfo, 'align' | 'pillLeftPercent'> {
+  const widthPx = Math.max(
+    0,
+    Math.min(
+      OVERLAY_HOVER_PILL_MAX_WIDTH_PX,
+      trackWidthPx - 2 * OVERLAY_HOVER_PILL_MARGIN_PX,
+    ),
+  );
+  const minCenterX = OVERLAY_HOVER_PILL_MARGIN_PX + widthPx / 2;
+  const toPercent = (x: number) => (x / trackWidthPx) * 100;
+  if (pointerX < minCenterX) {
+    const maxLeftX = trackWidthPx - OVERLAY_HOVER_PILL_MARGIN_PX - widthPx;
+    return {
+      align: 'left',
+      pillLeftPercent: toPercent(Math.min(pointerX, maxLeftX)),
+    };
+  }
+  if (pointerX > trackWidthPx - minCenterX) {
+    const minRightX = OVERLAY_HOVER_PILL_MARGIN_PX + widthPx;
+    return {
+      align: 'right',
+      pillLeftPercent: toPercent(Math.max(pointerX, minRightX)),
+    };
+  }
+  return {align: 'center', pillLeftPercent: toPercent(pointerX)};
+}
 
 /** WCAG 2.x AA minimum contrast for small text. */
 const TEXT_CONTRAST_RATIO = 4.5;
@@ -395,9 +456,20 @@ export interface MinimapHoverChip {
   readonly textColor: string;
 }
 
+/** Preview of a hovered annotation, bookmark, or cluster in the hover pill. */
+export interface MinimapOverlayHoverPreview {
+  readonly badgeLabel: string;
+  readonly badgeColor: string;
+  readonly badgeTextColor: string;
+  readonly title: string;
+  readonly snippet?: string;
+}
+
 /** Floating hover pill state when inspecting the minimap ribbon. */
 export interface MinimapHoverInfo {
   readonly leftPercent: number;
+  /** Position of the pill if it is not at `leftPercent`. */
+  readonly pillLeftPercent?: number;
   readonly align: 'left' | 'center' | 'right';
   readonly bundleLabel: string;
   /** Track name of the scope row or lane under the pointer. */
@@ -408,6 +480,8 @@ export interface MinimapHoverInfo {
   readonly targetDetail?: string;
   /** Key of the hovered scope marker, used to highlight it. */
   readonly markerKey?: string;
+  /** Preview of a hovered annotation, bookmark, or cluster overlay marker. */
+  readonly overlayPreview?: MinimapOverlayHoverPreview;
   readonly unit?: MinimapHoverChip;
   readonly secondaryUnit?: MinimapHoverChip;
   readonly pallas?: MinimapHoverChip;
@@ -1378,7 +1452,18 @@ export class KernelMinimap
   /** Emits when the user starts or finishes dragging the minimap lens/handles. */
   @Output() readonly draggingChange = new EventEmitter<boolean>();
 
-  @ViewChild('trackElement') trackElement?: ElementRef<HTMLElement>;
+  private trackElementRef?: ElementRef<HTMLElement>;
+
+  @ViewChild('trackElement')
+  set trackElement(ref: ElementRef<HTMLElement> | undefined) {
+    if (ref?.nativeElement === this.trackElementRef?.nativeElement) return;
+    this.detachTrackPointerListeners();
+    this.trackElementRef = ref;
+    this.attachTrackPointerListeners();
+  }
+  get trackElement(): ElementRef<HTMLElement> | undefined {
+    return this.trackElementRef;
+  }
 
   @ViewChild('overlayCanvas')
   set overlayCanvas(ref: ElementRef<HTMLCanvasElement> | undefined) {
@@ -1440,6 +1525,11 @@ export class KernelMinimap
   private overlayCanvasPixelWidth = 0;
   private overlayCanvasPixelHeight = 0;
   private projectedMarkers: ProjectedMinimapMarkers = EMPTY_PROJECTED_MARKERS;
+  private hoveredOverlayTargetId?: string;
+
+  get isOverlayHovered(): boolean {
+    return this.hoveredOverlayTargetId !== undefined;
+  }
 
   private dragStartClientX = 0;
   private dragTrackLeftPx = 0;
@@ -1453,6 +1543,12 @@ export class KernelMinimap
 
   private readonly minimapUpdatedListener = (event: Event) => {
     this.onMinimapUpdated(event);
+  };
+  private readonly trackMouseMoveListener = (event: MouseEvent) => {
+    this.onTrackMouseMove(event);
+  };
+  private readonly trackMouseLeaveListener = () => {
+    this.onTrackMouseLeave();
   };
   private readonly windowMouseMoveListener = (event: MouseEvent) => {
     this.onWindowMouseMove(event);
@@ -1470,8 +1566,19 @@ export class KernelMinimap
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['annotationMarkers']) {
+      this.clearOverlayHoverState();
       this.syncOverlayProjectionAndRedraw(/* forceProject= */ true);
     }
+  }
+
+  private clearOverlayHoverState(): boolean {
+    const hadHover =
+      this.isOverlayHovered || this.hoverInfo?.overlayPreview !== undefined;
+    this.hoveredOverlayTargetId = undefined;
+    if (this.hoverInfo?.overlayPreview) {
+      this.hoverInfo = undefined;
+    }
+    return hadHover;
   }
 
   ngAfterViewChecked(): void {
@@ -1492,6 +1599,7 @@ export class KernelMinimap
       MINIMAP_UPDATED_EVENT_NAME,
       this.minimapUpdatedListener,
     );
+    this.detachTrackPointerListeners();
     this.disconnectOverlayResizeObserver();
     this.stopDragging();
   }
@@ -1644,17 +1752,21 @@ export class KernelMinimap
     this.applyAndEmitVisibleRange(newStart, newEnd);
   }
 
-  onTrackMouseMove(event: MouseEvent): void {
+  private onTrackMouseMove(event: MouseEvent): void {
     if (this.isDragging || !this.state) {
       return;
     }
-    this.updateHoverInfo(event.clientX, event.clientY);
+    this.updateHoverInfo(event.clientX, event.clientY, event.target);
   }
 
-  onTrackMouseLeave(): void {
-    if (this.hoverInfo !== undefined) {
+  private onTrackMouseLeave(): void {
+    const hadOverlayHover = this.clearOverlayHoverState();
+    if (hadOverlayHover) {
+      this.redrawOverlayIfReady();
+    }
+    if (this.hoverInfo !== undefined || hadOverlayHover) {
       this.hoverInfo = undefined;
-      this.changeDetectorRef.markForCheck();
+      this.changeDetectorRef.detectChanges();
     }
   }
 
@@ -1742,6 +1854,7 @@ export class KernelMinimap
           this.cachedPallasTrackName = DEFAULT_PALLAS_TRACK_NAME;
           this.cachedTicks = [];
           this.projectedMarkers = EMPTY_PROJECTED_MARKERS;
+          this.hoveredOverlayTargetId = undefined;
           this.state = undefined;
           this.hoverInfo = undefined;
           this.lastRenderedZoomed = false;
@@ -1864,6 +1977,9 @@ export class KernelMinimap
       !Array.isArray(detail['pallasPrimitives']);
     const prevTrackHeightPx = this.state?.layout.trackHeightPx ?? 0;
     this.rebuildViewModel();
+    if (boundsChanged || themeChanged) {
+      this.clearOverlayHoverState();
+    }
     const trackHeightChanged =
       (this.state?.layout.trackHeightPx ?? 0) !== prevTrackHeightPx;
     const isZoomed = this.state?.isZoomed ?? false;
@@ -1875,8 +1991,11 @@ export class KernelMinimap
         this.changeDetectorRef.markForCheck();
       });
     }
-    if (boundsChanged || themeChanged || trackHeightChanged) {
-      this.syncOverlayProjectionAndRedraw(/* forceProject= */ boundsChanged);
+    if (
+      (boundsChanged || themeChanged || trackHeightChanged) &&
+      this.syncOverlayProjectionAndRedraw(/* forceProject= */ boundsChanged)
+    ) {
+      this.changeDetectorRef.detectChanges();
     }
   }
 
@@ -1891,6 +2010,9 @@ export class KernelMinimap
     this.isDragging = true;
     this.dragMode = mode;
     this.hoverInfo = undefined;
+    if (this.clearOverlayHoverState()) {
+      this.redrawOverlayIfReady();
+    }
     if (!wasDragging) {
       this.draggingChange.emit(true);
     }
@@ -2025,7 +2147,11 @@ export class KernelMinimap
     return this.dataStartUs + ratio * (this.dataEndUs - this.dataStartUs);
   }
 
-  private updateHoverInfo(clientX: number, clientY: number): void {
+  private updateHoverInfo(
+    clientX: number,
+    clientY: number,
+    eventTarget?: EventTarget | null,
+  ): void {
     const rect = this.trackElement?.nativeElement.getBoundingClientRect();
     const totalDuration = this.dataEndUs - this.dataStartUs;
     if (!rect || !(rect.width > 0) || !(totalDuration > 0)) {
@@ -2035,6 +2161,26 @@ export class KernelMinimap
     const leftPercent = ratio * 100;
     const hoveredUs = this.dataStartUs + ratio * totalDuration;
     const bundle = Math.round(hoveredUs);
+    const bundleLabel = this.isTimeAxis
+      ? formatMinimapTimeUs(hoveredUs - this.dataStartUs)
+      : BUNDLE_FORMAT.format(bundle);
+
+    const overlayTarget = this.hitTestOverlayAtPoint(
+      clientX,
+      clientY,
+      eventTarget,
+    );
+    if (
+      this.updateOverlayHoverInfo(
+        overlayTarget,
+        leftPercent,
+        rect.width,
+        bundleLabel,
+      )
+    ) {
+      return;
+    }
+
     const binIndex =
       this.cachedBins.length > 0
         ? clamp(
@@ -2044,8 +2190,11 @@ export class KernelMinimap
           )
         : -1;
     const bin = binIndex >= 0 ? this.cachedBins[binIndex] : undefined;
-    const align: MinimapHoverInfo['align'] =
-      leftPercent < 14 ? 'left' : leftPercent > 86 ? 'right' : 'center';
+    const align = edgeAlignment(
+      leftPercent,
+      HOVER_PILL_LEFT_EDGE_PERCENT,
+      HOVER_PILL_RIGHT_EDGE_PERCENT,
+    );
     const theme = this.cachedTheme;
     const chip = (label: string, color: string): MinimapHoverChip => ({
       label,
@@ -2069,9 +2218,7 @@ export class KernelMinimap
     this.hoverInfo = {
       leftPercent,
       align,
-      bundleLabel: this.isTimeAxis
-        ? formatMinimapTimeUs(hoveredUs - this.dataStartUs)
-        : BUNDLE_FORMAT.format(bundle),
+      bundleLabel,
       ...this.findHoverTarget(leftPercent, clientY - rect.top),
       unit: bin?.unit ? chip(bin.unit.label, bin.unit.color) : undefined,
       secondaryUnit: bin?.secondaryUnit
@@ -2083,7 +2230,7 @@ export class KernelMinimap
           : undefined,
       region: bin?.region || undefined,
     };
-    this.changeDetectorRef.markForCheck();
+    this.changeDetectorRef.detectChanges();
   }
 
   /**
@@ -2333,6 +2480,152 @@ export class KernelMinimap
     this.overlayResizeObserver = undefined;
   }
 
+  /**
+   * Attaches native pointer listeners outside NgZone so mousemove does not
+   * trigger app-wide change detection. Handlers called from these listeners
+   * must call `changeDetectorRef.detectChanges()` rather than `markForCheck()`.
+   */
+  private attachTrackPointerListeners(): void {
+    const el = this.trackElementRef?.nativeElement;
+    if (!el) return;
+    this.ngZone.runOutsideAngular(() => {
+      el.addEventListener('mousemove', this.trackMouseMoveListener);
+      el.addEventListener('mouseleave', this.trackMouseLeaveListener);
+    });
+  }
+
+  private detachTrackPointerListeners(): void {
+    const el = this.trackElementRef?.nativeElement;
+    if (!el) return;
+    el.removeEventListener('mousemove', this.trackMouseMoveListener);
+    el.removeEventListener('mouseleave', this.trackMouseLeaveListener);
+  }
+
+  /**
+   * Returns the overlay marker under the pointer. The resize handles of a lens
+   * that touches the edge of the track cover the markers there, so the marker
+   * strip of a handle still reaches them. The grip and the rest of the handle
+   * only resize.
+   */
+  private hitTestOverlayAtPoint(
+    clientX: number,
+    clientY: number,
+    eventTarget?: EventTarget | null,
+  ): MinimapOverlayHitTarget | undefined {
+    if (!this.hasOverlayCanvas) return undefined;
+    const rect = this.trackElement?.nativeElement.getBoundingClientRect();
+    if (!rect || !(rect.width > 0)) return undefined;
+    const isInMarkerStrip = clientY - rect.top <= OVERLAY_RANGE_STRIP_HEIGHT_PX;
+    if (
+      eventTarget instanceof Element &&
+      eventTarget.closest(
+        isInMarkerStrip
+          ? '.handle-grip, .region-marker'
+          : '.lens-handle, .region-marker',
+      )
+    ) {
+      return undefined;
+    }
+    return hitTestMinimapMarkers(this.projectedMarkers, clientX - rect.left, {
+      includeRangeBands: isInMarkerStrip,
+    });
+  }
+
+  private updateOverlayHoverInfo(
+    overlayTarget: MinimapOverlayHitTarget | undefined,
+    leftPercent: number,
+    trackWidthPx: number,
+    bundleLabel: string,
+  ): boolean {
+    const nextOverlayTargetId = getOverlayHitTargetId(overlayTarget);
+    const overlayTargetChanged =
+      nextOverlayTargetId !== this.hoveredOverlayTargetId;
+    if (overlayTargetChanged) {
+      this.hoveredOverlayTargetId = nextOverlayTargetId;
+      this.redrawOverlayIfReady();
+    }
+    if (!overlayTarget) {
+      return false;
+    }
+    const existingPreview = this.hoverInfo?.overlayPreview;
+    if (
+      !overlayTargetChanged &&
+      existingPreview &&
+      this.hoverInfo?.leftPercent === leftPercent
+    ) {
+      return true;
+    }
+    const overlayPreview =
+      !overlayTargetChanged && existingPreview
+        ? existingPreview
+        : this.buildOverlayHoverPreview(overlayTarget);
+    this.hoverInfo = {
+      leftPercent,
+      ...placeOverlayHoverPill(
+        (leftPercent / 100) * trackWidthPx,
+        trackWidthPx,
+      ),
+      bundleLabel,
+      overlayPreview,
+    };
+    this.changeDetectorRef.detectChanges();
+    return true;
+  }
+
+  private buildOverlayHoverPreview(
+    target: MinimapOverlayHitTarget,
+  ): MinimapOverlayHoverPreview {
+    if (target.type === 'cluster' && target.cluster.markers.length > 1) {
+      const {cluster} = target;
+      const {fill, text} = resolveClusterColors(
+        cluster.kind,
+        this.cachedOverlayColors,
+      );
+      const first = cluster.markers[0];
+      const noun =
+        cluster.kind === 'bookmark'
+          ? 'bookmarks'
+          : cluster.kind === 'annotation'
+            ? 'annotations'
+            : 'markers';
+      return {
+        badgeLabel: `${cluster.markers.length} ${noun}`,
+        badgeColor: fill,
+        badgeTextColor: text,
+        title: first.previewText || first.label,
+        snippet: `+${cluster.markers.length - 1} more`,
+      };
+    }
+    const marker =
+      target.type === 'range' ? target.band.marker : target.cluster.markers[0];
+    const {fill, text} = resolveClusterColors(
+      minimapMarkerClusterKind(marker),
+      this.cachedOverlayColors,
+    );
+    const replySuffix =
+      marker.replyCount > 0
+        ? `${marker.replyCount} ${marker.replyCount === 1 ? 'reply' : 'replies'}`
+        : undefined;
+    return {
+      badgeLabel: minimapMarkerKindLabel(marker.kind),
+      badgeColor: fill,
+      badgeTextColor: text,
+      title: marker.label,
+      snippet: marker.previewText || replySuffix,
+    };
+  }
+
+  private redrawOverlayIfReady(): void {
+    if (
+      !this.hasOverlayCanvas ||
+      !(this.overlayTrackWidthPx > 0) ||
+      !(this.overlayTrackHeightPx > 0)
+    ) {
+      return;
+    }
+    this.drawOverlayCanvas(this.overlayTrackWidthPx, this.overlayTrackHeightPx);
+  }
+
   private observeOverlayTrackResize(): void {
     const trackEl = this.trackElement?.nativeElement;
     if (!trackEl || typeof ResizeObserver === 'undefined') return;
@@ -2350,21 +2643,29 @@ export class KernelMinimap
         ) {
           return;
         }
-        this.syncOverlayProjectionAndRedraw(
+        const clearedHover = this.syncOverlayProjectionAndRedraw(
           /* forceProject= */ false,
           widthPx,
           heightPx,
         );
+        if (clearedHover) {
+          this.changeDetectorRef.detectChanges();
+        }
       });
       this.overlayResizeObserver.observe(trackEl);
     });
   }
 
+  /**
+   * Redraws the overlay for the current track size, projecting the markers again
+   * when the width changed. Returns whether that cleared the hovered marker, in
+   * which case the caller must run change detection.
+   */
   private syncOverlayProjectionAndRedraw(
     forceProject: boolean,
     observedWidthPx?: number,
     observedHeightPx?: number,
-  ): void {
+  ): boolean {
     if (!this.hasOverlayCanvas || !(this.dataEndUs > this.dataStartUs)) {
       this.projectedMarkers = EMPTY_PROJECTED_MARKERS;
       if (this.overlayCtx && this.overlayTrackWidthPx > 0) {
@@ -2375,10 +2676,10 @@ export class KernelMinimap
           this.overlayTrackHeightPx,
         );
       }
-      return;
+      return false;
     }
     // Mounting the canvas projects and draws the markers.
-    if (!this.overlayCanvasEl) return;
+    if (!this.overlayCanvasEl) return false;
     let widthPx: number;
     let heightPx: number;
     if (observedWidthPx !== undefined && observedHeightPx !== undefined) {
@@ -2397,8 +2698,9 @@ export class KernelMinimap
     const widthChanged = widthPx > 0 && widthPx !== this.overlayTrackWidthPx;
     if (widthPx > 0) this.overlayTrackWidthPx = widthPx;
     if (heightPx > 0) this.overlayTrackHeightPx = heightPx;
+    const clearedHover = widthChanged && this.clearOverlayHoverState();
     if (!(this.overlayTrackWidthPx > 0) || !(this.overlayTrackHeightPx > 0)) {
-      return;
+      return clearedHover;
     }
     if (
       forceProject ||
@@ -2413,6 +2715,7 @@ export class KernelMinimap
       );
     }
     this.drawOverlayCanvas(this.overlayTrackWidthPx, this.overlayTrackHeightPx);
+    return clearedHover;
   }
 
   private drawOverlayCanvas(widthPx: number, heightPx: number): void {
@@ -2441,6 +2744,7 @@ export class KernelMinimap
       widthPx,
       heightPx,
       this.cachedOverlayColors,
+      this.hoveredOverlayTargetId,
     );
   }
 }

@@ -513,9 +513,18 @@
   &.align-right {
     transform: translateX(-100%);
   }
+
+  // The maximum width and the margins match `placeOverlayHoverPill()`.
+  &.has-overlay-preview {
+    box-sizing: border-box;
+    height: 26px;
+    max-width: min(420px, calc(100% - 12px));
+    overflow: hidden;
+  }
 }
 
 .hover-bundle {
+  flex-shrink: 0;
   font-family: 'Roboto Mono', 'Google Sans Mono', monospace;
   font-weight: 600;
   color: var(--minimap-pill-ink, #222);
@@ -630,4 +639,22 @@
       --minimap-bg: var(--mat-sys-surface-container-high);
     }
   }
+}
+
+.hover-overlay-chip {
+  flex-shrink: 0;
+}
+
+.hover-overlay-title {
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--minimap-pill-ink, #222);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hover-overlay-snippet {
+  min-width: 0;
 }

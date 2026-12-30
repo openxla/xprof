@@ -82,11 +82,10 @@
       [class.dragging-pan]="isDragging && dragMode === 'pan'"
       [class.dragging-resize]="isDragging && (dragMode === 'resize-left' || dragMode === 'resize-right')"
       [class.dragging-scrub]="isDragging && dragMode === 'scrub'"
+      [class.overlay-hovered]="isOverlayHovered && !isDragging"
       (mousedown)="onTrackMouseDown($event)"
       (dblclick)="onTrackDoubleClick($event)"
       (wheel)="onTrackWheel($event)"
-      (mousemove)="onTrackMouseMove($event)"
-      (mouseleave)="onTrackMouseLeave()"
     >
       <div class="minimap-grid" aria-hidden="true">
         <div
@@ -230,12 +229,25 @@
       <div
         *ngIf="hoverInfo as h"
         class="minimap-hover-pill"
+        [class.has-overlay-preview]="!!h.overlayPreview"
         [class.align-left]="h.align === 'left'"
         [class.align-right]="h.align === 'right'"
-        [style.left.%]="h.leftPercent"
+        [style.left.%]="h.pillLeftPercent ?? h.leftPercent"
         aria-hidden="true"
       >
-        <span class="hover-bundle">{{ s.isTimeAxis ? h.bundleLabel : 'Bundle ' + h.bundleLabel }}</span>
+        <span *ngIf="!s.isTimeAxis || !h.overlayPreview" class="hover-bundle">{{ s.isTimeAxis ? h.bundleLabel : 'Bundle ' + h.bundleLabel }}</span>
+        <ng-container *ngIf="h.overlayPreview as op">
+          <span
+            class="hover-chip hover-overlay-chip"
+            [style.--chip-bg]="op.badgeColor"
+            [style.--chip-fg]="op.badgeTextColor"
+          >
+            {{ op.badgeLabel }}
+          </span>
+          <span class="hover-overlay-title">{{ op.title }}</span>
+          <span *ngIf="op.snippet" class="hover-detail hover-overlay-snippet">{{ op.snippet }}</span>
+        </ng-container>
+        <ng-container *ngIf="!h.overlayPreview">
         <ng-container *ngIf="h.target || h.trackName; else binSummary">
           <span *ngIf="h.trackName" class="hover-track">{{ h.trackName }}</span>
           <span
@@ -277,6 +289,7 @@
           </span>
           <span *ngIf="h.region" class="hover-region">{{ h.region }}</span>
         </ng-template>
+        </ng-container>
       </div>
     </div>
   </div>

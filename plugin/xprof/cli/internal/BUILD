@@ -19,6 +19,30 @@ py_library(
 )
 
 py_library(
+    name = "hlo_op_loader",
+    srcs = ["hlo_op_loader.py"],
+    data = [
+        "//plugin/xprof/cli/internal/oss:hlo_descriptor_set",
+    ],
+    # type_checking = True,
+    deps = [
+        ":time_breakdown",
+        ":trace_selection",
+        "//plugin/xprof/cli/internal/oss:descriptor_sets",
+        "//plugin/xprof/cli/internal/oss:xplane_proto",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "@pypi//protobuf",
+    ],
+)
+
+py_library(
+    name = "op_category",
+    srcs = ["op_category.py"],
+    # type_checking = True,
+    deps = [":hlo_op_loader"],
+)
+
+py_library(
     name = "xprof_data",
     srcs = ["xprof_data.py"],
     # type_checking = True,

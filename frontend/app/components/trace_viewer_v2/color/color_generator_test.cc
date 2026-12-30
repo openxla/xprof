@@ -16,6 +16,7 @@
 namespace traceviewer {
 namespace {
 
+using ::testing::ElementsAreArray;
 using ::testing::status::StatusIs;
 
 TEST(ColorGeneratorTest, ReturnsSameColorForSameId) {
@@ -169,6 +170,44 @@ TEST(ColorPaletteTest, FromPreset_NotFoundForUnknownPreset) {
   ColorPalette palette = ColorPalette::Default();
   EXPECT_THAT(palette.FromPreset("NonExistentPreset"),
               StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(ColorPaletteTest, PresetHasNoCustomTraceColors) {
+  ColorPalette palette = ColorPalette::Default();
+
+  ASSERT_OK(palette.FromPreset(kDefaultPalette));
+
+  EXPECT_FALSE(palette.HasCustomTraceColors());
+}
+
+TEST(ColorPaletteTest, ChangingTraceColorsMarksThemAsCustom) {
+  ColorPalette replaced = ColorPalette::Default();
+  ColorPalette edited = ColorPalette::Default();
+  ColorPalette pushed = ColorPalette::Default();
+  ColorPalette popped = ColorPalette::Default();
+
+  ASSERT_OK(replaced.SetTraceColors({0xFF030201}));
+  ASSERT_OK(edited.SetTraceColor(0, 0xFF030201));
+  ASSERT_OK(pushed.PushTraceColor(0xFF030201));
+  ASSERT_OK(popped.PopTraceColor());
+
+  EXPECT_TRUE(replaced.HasCustomTraceColors());
+  EXPECT_TRUE(edited.HasCustomTraceColors());
+  EXPECT_TRUE(pushed.HasCustomTraceColors());
+  EXPECT_TRUE(popped.HasCustomTraceColors());
+}
+
+TEST(ColorPaletteTest, ReapplyingPresetRestoresItsTraceColors) {
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_OK(palette.FromPreset(kDefaultPalette));
+  const std::vector<ImU32> preset_trace_colors(palette.GetTraceColors().begin(),
+                                               palette.GetTraceColors().end());
+  ASSERT_OK(palette.SetTraceColors({0xFF030201}));
+
+  ASSERT_OK(palette.FromPreset(kDefaultPalette));
+
+  EXPECT_FALSE(palette.HasCustomTraceColors());
+  EXPECT_THAT(palette.GetTraceColors(), ElementsAreArray(preset_trace_colors));
 }
 
 float ReferenceSrgbToLinear(float c) {

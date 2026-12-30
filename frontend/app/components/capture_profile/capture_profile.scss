@@ -12,3 +12,33 @@ mat-spinner {
   @include common.box-shadow-none;
   @include common.border-black;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  button[mat-raised-button]:not(:disabled) {
+    // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode button tokens without @angular/material sass import
+    --mat-button-protected-state-layer-color: var(--mat-sys-on-surface);
+    --mat-button-protected-ripple-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 12%,
+      transparent
+    );
+    // stylelint-enable ng-components/use-material-overrides
+
+    background-color: var(--mat-sys-surface-container-high);
+    border-color: var(--mat-sys-outline);
+    color: var(--mat-sys-on-surface);
+  }
+
+  button[mat-raised-button]:disabled {
+    background-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 12%,
+      transparent
+    );
+    border-color: var(--mat-sys-outline-variant);
+    color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  }
+}

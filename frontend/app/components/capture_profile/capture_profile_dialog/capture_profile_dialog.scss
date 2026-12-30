@@ -26,3 +26,163 @@ mat-dialog-actions {
   @include common.box-shadow-none;
   @include common.border-black;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
+  --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+  --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+  --mat-form-field-outlined-label-text-color: var(--mat-sys-on-surface-variant);
+  --mat-form-field-outlined-hover-label-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-focus-label-text-color: var(--mat-sys-primary);
+  --mat-form-field-outlined-input-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-outlined-input-text-placeholder-color: var(
+    --mat-sys-on-surface-variant
+  );
+  --mat-form-field-outlined-caret-color: var(--mat-sys-primary);
+  --mat-form-field-enabled-select-arrow-color: var(
+    --mat-sys-on-surface-variant
+  );
+  --mat-form-field-focus-select-arrow-color: var(--mat-sys-primary);
+  --mat-form-field-filled-container-color: var(
+    --mat-sys-surface-container-highest
+  );
+  --mat-form-field-filled-label-text-color: var(--mat-sys-on-surface-variant);
+  --mat-form-field-filled-hover-label-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-filled-focus-label-text-color: var(--mat-sys-primary);
+  --mat-form-field-filled-error-label-text-color: var(--mat-sys-error);
+  --mat-form-field-filled-error-hover-label-text-color: var(
+    --mat-sys-on-error-container
+  );
+  --mat-form-field-filled-error-focus-label-text-color: var(--mat-sys-error);
+  --mat-form-field-filled-input-text-color: var(--mat-sys-on-surface);
+  --mat-form-field-filled-input-text-placeholder-color: var(
+    --mat-sys-on-surface-variant
+  );
+  --mat-form-field-filled-caret-color: var(--mat-sys-primary);
+  --mat-form-field-filled-error-caret-color: var(--mat-sys-error);
+  --mat-form-field-filled-active-indicator-color: var(
+    --mat-sys-on-surface-variant
+  );
+  --mat-form-field-filled-hover-active-indicator-color: var(
+    --mat-sys-on-surface
+  );
+  --mat-form-field-filled-focus-active-indicator-color: var(--mat-sys-primary);
+  --mat-form-field-filled-error-active-indicator-color: var(--mat-sys-error);
+  --mat-form-field-filled-error-hover-active-indicator-color: var(
+    --mat-sys-on-error-container
+  );
+  --mat-form-field-filled-error-focus-active-indicator-color: var(
+    --mat-sys-error
+  );
+  --mat-form-field-state-layer-color: var(--mat-sys-on-surface);
+  --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
+  --mat-select-placeholder-text-color: var(--mat-sys-on-surface-variant);
+  --mat-select-enabled-arrow-color: var(--mat-sys-on-surface-variant);
+  --mat-select-focused-arrow-color: var(--mat-sys-primary);
+  --mat-select-panel-background-color: var(--mat-sys-surface-container);
+  --mat-option-label-text-color: var(--mat-sys-on-surface);
+  --mat-option-selected-state-label-text-color: var(
+    --mat-sys-on-secondary-container
+  );
+  --mat-option-selected-state-layer-color: var(--mat-sys-secondary-container);
+  --mat-option-hover-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 8%,
+    transparent
+  );
+  --mat-option-focus-state-layer-color: color-mix(
+    in srgb,
+    var(--mat-sys-on-surface) 12%,
+    transparent
+  );
+  --mat-expansion-header-text-color: var(--mat-sys-on-surface);
+  --mat-expansion-header-indicator-color: var(--mat-sys-on-surface-variant);
+  --mat-expansion-header-hover-state-layer-color: var(
+    --mat-sys-surface-container-highest
+  );
+  --mat-expansion-header-focus-state-layer-color: var(
+    --mat-sys-surface-container-highest
+  );
+  // stylelint-enable ng-components/use-material-overrides
+
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+  min-height: 0;
+  border-radius: inherit;
+  background-color: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface);
+
+  mat-dialog-content,
+  mat-expansion-panel,
+  mat-panel-title {
+    background-color: transparent;
+    color: var(--mat-sys-on-surface);
+  }
+
+  // Override element-level M2 .mat-accent radio tokens emitted by
+  // mat.radio-theme($theme).
+  mat-radio-button {
+    // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode radio tokens without @angular/material sass import
+    --mat-radio-label-text-color: var(--mat-sys-on-surface);
+    --mat-radio-unselected-icon-color: var(--mat-sys-on-surface-variant);
+    --mat-radio-unselected-hover-icon-color: var(--mat-sys-on-surface);
+    --mat-radio-unselected-focus-icon-color: var(--mat-sys-on-surface);
+    --mat-radio-unselected-pressed-icon-color: var(--mat-sys-on-surface);
+    --mat-radio-selected-icon-color: var(--mat-sys-primary);
+    --mat-radio-selected-hover-icon-color: var(--mat-sys-primary);
+    --mat-radio-selected-focus-icon-color: var(--mat-sys-primary);
+    --mat-radio-selected-pressed-icon-color: var(--mat-sys-primary);
+    --mat-radio-checked-ripple-color: var(--mat-sys-primary);
+    --mat-radio-ripple-color: var(--mat-sys-on-surface);
+    // stylelint-enable ng-components/use-material-overrides
+  }
+
+  button[mat-raised-button]:not(:disabled) {
+    // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode raised button tokens without @angular/material sass import
+    --mat-button-protected-state-layer-color: var(--mat-sys-on-surface);
+    --mat-button-protected-ripple-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 12%,
+      transparent
+    );
+    // stylelint-enable ng-components/use-material-overrides
+
+    background-color: var(--mat-sys-surface-container-highest);
+    border-color: var(--mat-sys-outline);
+    color: var(--mat-sys-on-surface);
+  }
+
+  button[mat-raised-button]:disabled {
+    background-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 12%,
+      transparent
+    );
+    border-color: var(--mat-sys-outline-variant);
+    color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  }
+
+  button[mat-button]:not(:disabled) {
+    // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode text button tokens without @angular/material sass import
+    --mat-button-text-state-layer-color: var(--mat-sys-primary);
+    --mat-button-text-ripple-color: color-mix(
+      in srgb,
+      var(--mat-sys-primary) 12%,
+      transparent
+    );
+    // stylelint-enable ng-components/use-material-overrides
+
+    background-color: transparent;
+    color: var(--mat-sys-primary);
+  }
+
+  button[mat-button]:disabled {
+    background-color: transparent;
+    color: color-mix(in srgb, var(--mat-sys-on-surface) 38%, transparent);
+  }
+}

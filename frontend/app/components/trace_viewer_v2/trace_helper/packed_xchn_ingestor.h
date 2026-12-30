@@ -103,9 +103,14 @@ class PackedXchnIngestor {
   // Drains all remaining frames without time budgets, seals all staged tracks,
   // commits them destructively into `data_provider` / `timeline`, updates
   // compaction/overview flags, and returns summary metadata for session cache
-  // retention before releasing staging state.
-  FinishResult Finish(ClockCallback now_fn, DetailsCallback on_frame_details,
-                      DataProvider& data_provider, Timeline& timeline);
+  // retention before releasing staging state. When `scope` is
+  // `IncrementalLoadScope::kPartial` (e.g. downsampled or windowed loads),
+  // `timeline.full_trace_loaded()` stays false so zoom/pan refetches remain
+  // enabled.
+  FinishResult Finish(
+      ClockCallback now_fn, DetailsCallback on_frame_details,
+      DataProvider& data_provider, Timeline& timeline,
+      IncrementalLoadScope scope = IncrementalLoadScope::kFullTrace);
 
   // Releases all staged tracks, page pools, decompression buffers, and the
   // lazy fallback `google::protobuf::Arena`, marking the ingestor inactive.

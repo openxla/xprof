@@ -38,10 +38,14 @@ void ParseAndProcessCompressedTraceEvents(
     BufferOwnership ownership = BufferOwnership::kBorrowed);
 
 // Begins an incremental trace loading session with an optional parsed URL
-// visible range.
+// visible range. When `scope` is `IncrementalLoadScope::kPartial` (e.g.
+// downsampled or windowed loads), the session does not mark the timeline as
+// full-trace loaded or build a persistent full-trace cache so zoom/pan
+// refetches remain enabled.
 void BeginIncrementalTraceEvents(
     std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
-    DataProvider& data_provider, Timeline& timeline);
+    DataProvider& data_provider, Timeline& timeline,
+    IncrementalLoadScope scope = IncrementalLoadScope::kFullTrace);
 
 #ifdef __EMSCRIPTEN__
 // Parses compressed trace data and updates the timeline in the Application
@@ -63,10 +67,13 @@ void ParseAndProcessCompressedTraceEvents(
     Timeline& timeline, BufferOwnership ownership = BufferOwnership::kBorrowed);
 
 // Begins an incremental trace loading session.
-void BeginIncrementalTraceEvents(const emscripten::val& visible_range_from_url,
-                                 DataProvider& data_provider,
-                                 Timeline& timeline);
+void BeginIncrementalTraceEvents(
+    const emscripten::val& visible_range_from_url, DataProvider& data_provider,
+    Timeline& timeline,
+    IncrementalLoadScope scope = IncrementalLoadScope::kFullTrace);
 void BeginIncrementalTraceEvents(const emscripten::val& visible_range_from_url);
+void BeginPartialIncrementalTraceEvents(
+    const emscripten::val& visible_range_from_url);
 #endif
 
 // Queues a compressed TraceDataResponse frame (or an "XCHN"-prefixed sequence

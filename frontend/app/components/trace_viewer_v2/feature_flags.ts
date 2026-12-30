@@ -67,6 +67,13 @@ const FEATURE_FLAG_CONFIGS = [
       'Enable the collapsible right side panel and companion rail in Trace Viewer.',
     default: true,
   },
+  {
+    id: 'enable_hierarchical_trace_viewer',
+    name: 'Enable Hierarchical Trace Viewer',
+    description:
+      'For multi-host RL traces with hierarchical track hints, group processes under role headers, pin overview tracks, and load other tracks on click.',
+    default: false,
+  },
 ] as const;
 
 /**

@@ -266,6 +266,10 @@ EMSCRIPTEN_KEEPALIVE void ResetDataset() {
   Application::Instance().ResetDataset();
 }
 
+EMSCRIPTEN_KEEPALIVE void ResetDatasetPreservingTrackState() {
+  Application::Instance().ResetDataset(Timeline::TrackStateReset::kPreserve);
+}
+
 EMSCRIPTEN_KEEPALIVE void SetCustomTraceColors(
     const emscripten::val& colors_val) {
   if (!colors_val.isArray()) {
@@ -549,6 +553,8 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetDefaultCollapsedTrackMaxExpandedLevels",
                        &SetDefaultCollapsedTrackMaxExpandedLevels);
   emscripten::function("ResetDataset", &ResetDataset);
+  emscripten::function("ResetDatasetPreservingTrackState",
+                       &ResetDatasetPreservingTrackState);
   emscripten::function("SetCustomTraceColors", &SetCustomTraceColors);
   emscripten::function("RequestRedraw", &RequestRedraw);
   emscripten::function("SetPlaybackState", &SetPlaybackState);
@@ -916,10 +922,10 @@ void Application::SetVisibleFlowCategories(
       emscripten::vecFromJSArray<int>(category_ids));
 }
 
-void Application::ResetDataset() {
+void Application::ResetDataset(Timeline::TrackStateReset track_state) {
   if (!timeline_) return;
   data_provider_.Reset();
-  timeline_->ResetForNewDataset();
+  timeline_->ResetForNewDataset(track_state);
   EventManager::Instance().DispatchEvent(kDatasetReset, EventData{});
   RequestRedraw();
 }

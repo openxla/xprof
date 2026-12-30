@@ -1297,6 +1297,8 @@ class Timeline {
   // trigger an immediate fetch. For a compacted load, the full-resolution
   // window (normally 3x the visible range) must fit within 85% of the trace.
   void SetLoadedRequestRange(const TimeRange& request);
+  // Convenience overload converting `[start_ms, end_ms]` to microseconds.
+  void SetLoadedRequestRangeMillis(double start_ms, double end_ms);
 
   void set_data_time_range(const TimeRange& range) {
     if (data_time_range_ != range) {
@@ -1853,11 +1855,22 @@ class Timeline {
   // budget, so avoid calling unconditionally inside per-frame loops.
   bool HasFullFidelityStoreWithinBudget() const;
 
+  // Controls whether `ResetForNewDataset()` clears or preserves transient
+  // track pin/unpin/hide and role-section expanded state.
+  enum class TrackStateReset : uint8_t {
+    kClear,
+    kPreserve,
+  };
+
   // Returns the timeline to its pre-first-load state (data, ranges, selection,
-  // search, bookmarks, scroll) so a different dataset can be loaded. Host
-  // toggles and persisted track order and expanded states are kept, while
-  // transient pin/hide and section-header expansion states are cleared.
-  void ResetForNewDataset();
+  // search, time ranges, bookmarks, view history, and scroll) so a different
+  // dataset can be loaded. Host toggles and persisted track order and expanded
+  // states are kept. With `TrackStateReset::kPreserve` (used for in-session
+  // HTV track-load reloads), transient track pin/unpin/hide and section-header
+  // expansion states are also preserved while selection, search, time ranges,
+  // bookmarks, view history, and scroll are still reset.
+  void ResetForNewDataset(
+      TrackStateReset track_state = TrackStateReset::kClear);
 
   // Returns the cross-slice high-water marks of maximum observed level counts
   // for named leaf non-process flame tracks.

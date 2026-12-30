@@ -289,6 +289,7 @@ struct IncrementalParserSession {
   std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan;
   bool has_pending_full_timespan_update = false;
   bool is_initial_load = true;
+  IncrementalLoadScope load_scope = IncrementalLoadScope::kFullTrace;
   bool is_active = false;
   bool mpmd_pipeline_view = false;
   bool appended_any_batch = false;
@@ -349,6 +350,7 @@ struct IncrementalParserSession {
     full_timespan = std::nullopt;
     has_pending_full_timespan_update = false;
     is_initial_load = true;
+    load_scope = IncrementalLoadScope::kFullTrace;
     is_active = false;
     mpmd_pipeline_view = false;
     appended_any_batch = false;
@@ -1585,7 +1587,8 @@ bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
 
 void BeginIncrementalTraceEvents(
     std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
-    DataProvider& data_provider, Timeline& timeline) {
+    DataProvider& data_provider, Timeline& timeline,
+    IncrementalLoadScope scope) {
   IncrementalParserSession& session = GetIncrementalSession();
   session.Reset();
   if (visible_range_from_url.has_value() &&
@@ -1594,7 +1597,9 @@ void BeginIncrementalTraceEvents(
     timeline.set_is_incremental_loading(false);
     return;
   }
+  const bool allow_full_trace = (scope == IncrementalLoadScope::kFullTrace);
   session.is_active = true;
+  session.load_scope = scope;
   session.is_initial_load = !data_provider.HasKnownTracks() ||
                             (timeline.visible_range() == TimeRange::Zero());
   session.visible_range_from_url = visible_range_from_url;
@@ -1618,8 +1623,8 @@ void BeginIncrementalTraceEvents(
   }
   if (session.is_initial_load) {
     session.ClearPersistentCache();
-    session.recording_frame_summaries = true;
-    session.can_build_trace_store = true;
+    session.recording_frame_summaries = allow_full_trace;
+    session.can_build_trace_store = allow_full_trace;
   } else {
     session.can_build_trace_store = false;
     session.using_cached_trace_store = session.has_cached_trace_store;
@@ -1676,16 +1681,26 @@ void BeginIncrementalTraceEvents(
 #ifdef __EMSCRIPTEN__
 void BeginIncrementalTraceEvents(const emscripten::val& visible_range_from_url,
                                  DataProvider& data_provider,
-                                 Timeline& timeline) {
+                                 Timeline& timeline,
+                                 IncrementalLoadScope scope) {
   BeginIncrementalTraceEvents(ParseVisibleRangeFromUrl(visible_range_from_url),
-                              data_provider, timeline);
+                              data_provider, timeline, scope);
 }
 
 void BeginIncrementalTraceEvents(
     const emscripten::val& visible_range_from_url) {
   BeginIncrementalTraceEvents(visible_range_from_url,
                               Application::Instance().data_provider(),
-                              Application::Instance().timeline());
+                              Application::Instance().timeline(),
+                              IncrementalLoadScope::kFullTrace);
+}
+
+void BeginPartialIncrementalTraceEvents(
+    const emscripten::val& visible_range_from_url) {
+  BeginIncrementalTraceEvents(visible_range_from_url,
+                              Application::Instance().data_provider(),
+                              Application::Instance().timeline(),
+                              IncrementalLoadScope::kPartial);
 }
 #endif
 
@@ -2111,7 +2126,7 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
         [&](const xprof::TraceDataResponse& hdr) {
           DispatchResponseDetails(hdr, session.mpmd_pipeline_view);
         },
-        data_provider, timeline);
+        data_provider, timeline, session.load_scope);
     const std::vector<std::string>& committed_pool =
         timeline.timeline_data().interned_string_pool;
     const size_t copy_count =
@@ -2161,9 +2176,17 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
                                                TimelineFlushMode::kAutoFlush);
   }
 
-  const bool is_unfiltered_full_load = !session.filter_range_ps.has_value();
-  if (is_unfiltered_full_load) {
+  const bool allow_full_trace =
+      (session.load_scope == IncrementalLoadScope::kFullTrace);
+  const bool is_unfiltered_full_load =
+      allow_full_trace && !session.filter_range_ps.has_value();
+  if (!session.filter_range_ps.has_value()) {
     timeline.InitializeLastFetchRequestRange(timeline.data_time_range());
+    if (!allow_full_trace && session.visible_range_from_url.has_value()) {
+      timeline.SetLoadedRequestRangeMillis(
+          session.visible_range_from_url->first,
+          session.visible_range_from_url->second);
+    }
   } else {
     timeline.set_last_fetch_request_range(
         {static_cast<Microseconds>(session.filter_range_ps->first) / 1e6,
@@ -2174,8 +2197,9 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
   timeline.set_full_trace_loaded(is_unfiltered_full_load &&
                                  !upstream_compacted);
   timeline.set_is_compacted(upstream_compacted);
-  timeline.set_window_at_full_resolution(!upstream_compacted ||
-                                         data_provider.last_load_was_refetch());
+  timeline.set_window_at_full_resolution(
+      (allow_full_trace && !upstream_compacted) ||
+      data_provider.last_load_was_refetch());
   if (is_unfiltered_full_load) {
     timeline.MarkCurrentDataAsFullOverview(
         Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
@@ -2445,6 +2469,8 @@ EMSCRIPTEN_BINDINGS(trace_pb_event_parser) {
   emscripten::function("beginIncrementalTraceEvents",
                        static_cast<void (*)(const emscripten::val&)>(
                            &traceviewer::BeginIncrementalTraceEvents));
+  emscripten::function("beginPartialIncrementalTraceEvents",
+                       &traceviewer::BeginPartialIncrementalTraceEvents);
   emscripten::function("hasCachedTraceEventsIncremental",
                        &traceviewer::HasCachedTraceEventsIncremental);
   emscripten::function("hasFlushedIncrementalTraceEvents",

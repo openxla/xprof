@@ -4814,7 +4814,7 @@ void Timeline::DrawUtilizationAreaChartForTest(
                            px_per_time_unit_val, pos, group_height, draw_list);
 }
 
-void Timeline::ResetForNewDataset() {
+void Timeline::ResetForNewDataset(TrackStateReset track_state) {
   // Keep MaybeRequestData() silent until the next parse clears this flag.
   is_incremental_loading_ = true;
   is_refetch_in_flight_ = false;
@@ -4865,13 +4865,15 @@ void Timeline::ResetForNewDataset() {
   current_play_time_ = -1.0;
 
   // Data and layout caches.
-  hidden_track_names_.clear();
-  pinned_track_names_.clear();
-  user_unpinned_track_names_.clear();
-  role_section_expanded_.clear();
-  header_hidden_expanded_ = false;
-  header_all_expanded_ = true;
-  header_pinned_expanded_ = true;
+  if (track_state == TrackStateReset::kClear) {
+    hidden_track_names_.clear();
+    pinned_track_names_.clear();
+    user_unpinned_track_names_.clear();
+    role_section_expanded_.clear();
+    header_hidden_expanded_ = false;
+    header_all_expanded_ = true;
+    header_pinned_expanded_ = true;
+  }
   ReleaseContainer(mip_local_color_lut_);
   mip_local_color_lut_group_ = nullptr;
   ClearSavedFullOverview();
@@ -11382,6 +11384,10 @@ void Timeline::InitializeLastFetchRequestRange(const TimeRange& visible_range) {
   RecordFetchRequestRange(ComputeFetchRange(visible_range));
   ClearRefetchTrackingState();
   MaybeResolvePendingCounterReveal();
+}
+
+void Timeline::SetLoadedRequestRangeMillis(double start_ms, double end_ms) {
+  SetLoadedRequestRange({MillisToMicros(start_ms), MillisToMicros(end_ms)});
 }
 
 void Timeline::SetLoadedRequestRange(const TimeRange& request) {

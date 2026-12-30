@@ -23529,6 +23529,63 @@ TEST_F(RealTimelineImGuiFixture, HtvLayoutRebuildDoesNotReapplyAutoPins) {
   EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process 0"));
 }
 
+TEST_F(RealTimelineImGuiFixture,
+       HtvResetPreservingTrackStateKeepsUnpinsAndCollapsedSections) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 600.0f);
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(MakeHtvRoleTimelineData());
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process 0"));
+  SimulateFrame();
+
+  // Collapse the Trainer role section and unpin Process 0 via its pin button
+  // before clicking a deferred track to reload the same session.
+  const Group& proc0 = timeline_.timeline_data().groups[0];
+  const float proc0_y =
+      kRulerHeight +
+      (timeline_.GetGroupTop(&proc0) + timeline_.GetGroupBottom(&proc0)) * 0.5f;
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), proc0_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  timeline_.set_role_section_expanded_for_test("Trainer", false);
+  timeline_.UpdateLevelPositions(timeline_.timeline_data());
+  ASSERT_FALSE(timeline_.group_visible()[2]);
+  ASSERT_FALSE(timeline_.pinned_track_names_.contains("Process 0"));
+
+  // Seed transient view state (time ranges, bookmarks, scroll) to verify
+  // kPreserve clears view/dataset state while preserving pin/unpin and
+  // collapsed role sections.
+  timeline_.AddSelectedTimeRange({10.0, 30.0});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(42.0);
+  timeline_.set_last_scroll_y_for_test(120.0f);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  ASSERT_EQ(timeline_.bookmarks().size(), 1);
+
+  // An in-session reload clears dataset and view state (time ranges,
+  // bookmarks, scroll) while preserving collapsed role sections and
+  // user-unpinned processes.
+  timeline_.ResetForNewDataset(Timeline::TrackStateReset::kPreserve);
+  EXPECT_TRUE(timeline_.timeline_data().groups.empty());
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+  EXPECT_FLOAT_EQ(timeline_.last_scroll_y_for_test(), 0.0f);
+  timeline_.SetTimelineData(MakeHtvRoleTimelineData());
+  EXPECT_FALSE(timeline_.group_visible()[2]);
+  EXPECT_FALSE(timeline_.group_visible()[3]);
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process 0"));
+  EXPECT_TRUE(timeline_.group_visible()[6]);
+
+  // Switching to a new dataset clears both states.
+  timeline_.ResetForNewDataset(Timeline::TrackStateReset::kClear);
+  timeline_.SetTimelineData(MakeHtvRoleTimelineData());
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process 0"));
+}
+
 TEST_F(RealTimelineImGuiFixture, HtvNoRolesKeepsAllSection) {
   timeline_.set_track_management_enabled(true);
   timeline_.SetTimelineData(

@@ -152,9 +152,13 @@ class Application {
     }
   }
 
-  // Clears all per-dataset state so a different dataset can be loaded into
-  // this instance. Call before loadTraceData() when switching datasets.
-  void ResetDataset();
+  // Clears per-dataset state (selection, search, bookmarks, view history, and
+  // scroll) so another dataset—or an in-session HTV reload when `track_state`
+  // is `Timeline::TrackStateReset::kPreserve` (keeping track pin/unpin/hide
+  // and role-section expanded state)—can be loaded into this instance.
+  // Call before loadTraceData() when switching datasets.
+  void ResetDataset(Timeline::TrackStateReset track_state =
+                        Timeline::TrackStateReset::kClear);
 
   // Default `localStorage` key of the saved track order (used by the Trace
   // Viewer). Hosts such as the Kernel Viewer override it with

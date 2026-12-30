@@ -201,6 +201,7 @@ ts_library(
     srcs = [
         "feature_flags.ts",
         "help_dialog.ts",
+        "htv_load_state.ts",
         "main.ts",
         "shortcuts.ts",
         "trace_stream_worker.ts",

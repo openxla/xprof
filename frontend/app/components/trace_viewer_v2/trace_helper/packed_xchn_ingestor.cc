@@ -1186,7 +1186,8 @@ bool PackedXchnIngestor::Step(size_t max_events_per_step,
 
 PackedXchnIngestor::FinishResult PackedXchnIngestor::Finish(
     ClockCallback now_fn, DetailsCallback on_frame_details,
-    DataProvider& data_provider, Timeline& timeline) {
+    DataProvider& data_provider, Timeline& timeline,
+    IncrementalLoadScope scope) {
   in_finish_drain_ = true;
   (void)Step(std::numeric_limits<size_t>::max(), absl::InfiniteDuration(),
              /*enforce_time_budget=*/false, now_fn, on_frame_details,
@@ -1251,13 +1252,21 @@ PackedXchnIngestor::FinishResult PackedXchnIngestor::Finish(
       },
       timeline, visible_range_from_url_);
 
+  const bool allow_full_trace = (scope == IncrementalLoadScope::kFullTrace);
   timeline.InitializeLastFetchRequestRange(timeline.data_time_range());
-  timeline.set_full_trace_loaded(true);
+  if (!allow_full_trace && visible_range_from_url_.has_value()) {
+    timeline.SetLoadedRequestRangeMillis(visible_range_from_url_->first,
+                                         visible_range_from_url_->second);
+  }
+  timeline.set_full_trace_loaded(allow_full_trace);
   timeline.set_is_compacted(false);
-  timeline.set_window_at_full_resolution(true);
-  timeline.MarkCurrentDataAsFullOverview(
-      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
-  const bool full_trace_loaded = timeline.full_trace_loaded();
+  timeline.set_window_at_full_resolution(allow_full_trace);
+  if (allow_full_trace) {
+    timeline.MarkCurrentDataAsFullOverview(
+        Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  }
+  const bool full_trace_loaded =
+      allow_full_trace && timeline.full_trace_loaded();
   std::vector<XchnFrameSummary> frame_summaries;
   std::vector<CounterEvent> last_counter_samples;
   if (recording_frame_summaries_) {

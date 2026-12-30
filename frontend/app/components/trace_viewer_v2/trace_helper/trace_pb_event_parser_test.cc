@@ -6854,4 +6854,71 @@ TEST(TracePbEventParserIncrementalTest,
   }
   EXPECT_TRUE(found_parent);
 }
+
+TEST(TracePbEventParserIncrementalTest,
+     PartialIncrementalLoadKeepsFullTraceLoadedFalseAndDisablesCache) {
+  IncrementalCacheCleanup cleanup_guard;
+  auto make_frame = []() {
+    xprof::TraceDataResponse frame;
+    frame.add_interned_strings("");
+    frame.add_interned_strings("op");
+    frame.set_full_timespan_start_ps(0);
+    frame.set_full_timespan_end_ps(1'000'000'000'000ULL);  // 1000 ms
+    xprof::Process* proc = frame.mutable_metadata()->add_processes();
+    proc->set_id(1);
+    proc->set_name("Host");
+    xprof::Thread* thread = proc->add_threads();
+    thread->set_id(1);
+    thread->set_name("Thread 1");
+    xprof::TraceEventSeries* series = frame.add_complete_events();
+    series->mutable_metadata()->set_process_id(1);
+    series->mutable_metadata()->set_thread_id(1);
+    series->add_deltas(100'000'000'000ULL);  // 100 ms
+    series->add_durations(50'000'000'000ULL);
+    series->add_name_refs(1);
+    series->add_event_metadata();
+    return CompressTraceDataResponse(frame);
+  };
+  const absl::StatusOr<std::string> compressed = make_frame();
+  ASSERT_TRUE(compressed.ok()) << compressed.status();
+
+  // 1. Packed XCHN path (default overview budget > 200k) with a window range.
+  {
+    ColorPalette palette = ColorPalette::Default();
+    DataProvider data_provider;
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    BeginIncrementalTraceEvents(std::make_pair(100.0, 200.0), data_provider,
+                                timeline, IncrementalLoadScope::kPartial);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+    while (StepIncrementalTraceEvents(65536, data_provider, timeline)) {
+    }
+    EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+    EXPECT_FALSE(timeline.full_trace_loaded());
+    EXPECT_FALSE(timeline.window_at_full_resolution());
+    EXPECT_FALSE(HasCachedTraceEventsIncremental());
+    EXPECT_DOUBLE_EQ(timeline.last_fetch_request_range().start(), 100'000.0);
+    EXPECT_DOUBLE_EQ(timeline.last_fetch_request_range().end(), 200'000.0);
+  }
+
+  // 2. Non-packed path (small overview budget) without a window range.
+  {
+    ColorPalette palette = ColorPalette::Default();
+    DataProvider data_provider;
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_max_uncompacted_overview_entries_for_test(512);
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline,
+                                IncrementalLoadScope::kPartial);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+    while (StepIncrementalTraceEvents(65536, data_provider, timeline)) {
+    }
+    EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+    EXPECT_FALSE(timeline.full_trace_loaded());
+    EXPECT_FALSE(timeline.window_at_full_resolution());
+    EXPECT_FALSE(HasCachedTraceEventsIncremental());
+  }
+}
 }  // namespace traceviewer

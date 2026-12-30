@@ -1,6 +1,17 @@
 
 import {getDefaultFeatureFlag} from './feature_flags';
 import {
+  HIERARCHICAL_TRACE_VIEWER_FLAG,
+  HTV_LOAD_PARAM,
+  HTV_LOAD_TRACK_EVENT_NAME,
+  HTV_WINDOW_MS_PARAM,
+  HtvLoadState,
+  KeepOldViewReload,
+  isHtvLoadTrackEvent,
+  parseHtvWindowMs,
+  setHtvWindowMsParam,
+} from './htv_load_state';
+import {
   getFetchErrorMessage,
   isAbortError,
   isClientOpfsBypassRequested,
@@ -361,6 +372,12 @@ declare global {
    * `resetDataset()` instead.
    */
   ResetDataset?(): void;
+  /**
+   * Like `ResetDataset`, but preserves transient track pin/unpin/hide and role
+   * section expanded states for in-session HTV click-to-load reloads (still
+   * resetting selection, search, bookmarks, view history, and scroll).
+   */
+  ResetDatasetPreservingTrackState?(): void;
   SetCustomTraceColors?(colors: number[]): void;
   RequestRedraw?(): void;
   SetPlaybackState?(
@@ -482,6 +499,9 @@ declare global {
     timeRangeFromUrl?: [number, number],
   ): void;
   beginIncrementalTraceEvents?(timeRangeFromUrl?: [number, number]): void;
+  beginPartialIncrementalTraceEvents?(
+    timeRangeFromUrl?: [number, number],
+  ): void;
   hasCachedTraceEventsIncremental?(): boolean;
   hasFlushedIncrementalTraceEvents?(): boolean;
   shouldEnqueueCompressedFrameIncremental?(): boolean;
@@ -792,6 +812,56 @@ function clearCachedFullTrace(): void {
   cachedFullTraceFrames = null;
 }
 
+const htvState = new HtvLoadState<LoadTraceDataOptions>();
+
+function isHtvEnabled(traceviewerModule: TraceViewerV2Module): boolean {
+  return (
+    traceviewerModule.getFeatureFlag?.(HIERARCHICAL_TRACE_VIEWER_FLAG) === true
+  );
+}
+
+/**
+ * Sets the hierarchical trace viewer parameters of `urlObj`, or removes them
+ * if HTV is disabled.
+ */
+function maybeApplyHtvParams(
+  urlObj: URL,
+  traceviewerModule: TraceViewerV2Module,
+): void {
+  htvState.applyTo(urlObj, isHtvEnabled(traceviewerModule));
+}
+
+/**
+ * Prepares `htvState` before parsing a trace load request.
+ *
+ * Non-`keepOldView` loads start a fresh HTV session (cancelling any pending
+ * click-to-load timer and clearing prior tracks) so `parseTraceLoadRequest`
+ * writes HTV query parameters once. Returns the prior `loadOptions` so a
+ * cached-full-session time-filter reuse can preserve them when the caller
+ * omitted `loadOptions`.
+ */
+function prepareHtvStateForLoad(
+  url: string,
+  loadOptions: LoadTraceDataOptions | undefined,
+  keepOldView: boolean,
+): LoadTraceDataOptions | undefined {
+  const previousLoadOptions = htvState.loadOptions;
+  if (!keepOldView) {
+    htvState.reset(url);
+    htvState.setLoadOptions(loadOptions);
+  }
+  return previousLoadOptions;
+}
+
+function isUnfilteredFullResolutionUrl(urlObj: URL): boolean {
+  return (
+    urlObj.searchParams.get(TRACE_VIEW_OPTION.RESOLUTION) === '0' &&
+    !urlObj.searchParams.has(TRACE_VIEW_OPTION.START_TIME_MS) &&
+    !urlObj.searchParams.has(TRACE_VIEW_OPTION.END_TIME_MS) &&
+    !urlObj.searchParams.has(TRACE_OPTIONS.SELECTED_GROUP_IDS)
+  );
+}
+
 function getCanonicalTraceCacheKey(urlObj: URL, fastMode = false): string {
   const copy = new URL(urlObj.toString());
   copy.searchParams.delete(TRACE_VIEW_OPTION.RESOLUTION);
@@ -803,6 +873,9 @@ function getCanonicalTraceCacheKey(urlObj: URL, fastMode = false): string {
   copy.searchParams.delete(STREAM_PARAM);
   copy.searchParams.delete('use_saved_result');
   copy.searchParams.delete('nocache');
+  // The hierarchical trace viewer parameters
+  // (`enable_hierarchical_trace_viewer`, `htv_load`, and `htv_window_ms`) are
+  // kept, because they change the returned tracks.
   // Key OPFS entries on `fastMode` rather than server-side `use_xchunk`, which
   // is never forwarded from browser URLs by TraceViewer.
   if (fastMode) {
@@ -843,6 +916,7 @@ function registerWindowListener(type: string, listener: EventListener) {
  */
 export function shutdownTraceViewerV2() {
   ++activeWasmIncrementalSessionId;
+  htvState.reset();
   const moduleToShutdown = activeWasmModule;
   activeWasmModule = null;
   const loadController = activeLoadAbortController;
@@ -1399,6 +1473,7 @@ function parseTraceLoadRequest(
     return {error};
   }
   propagateBrowserTraceOptions(urlObj);
+  maybeApplyHtvParams(urlObj, traceviewerModule);
   const explicitResolution = sanitizeResolutionParam(urlObj);
   const fastMode = sanitizeFastModeParam(urlObj);
   const timeFilter = parseExplicitTimeFilter(urlObj);
@@ -1719,6 +1794,9 @@ const MIN_EVENT_FRAME_BYTES = 256;
 
 declare interface IncrementalTraceViewerModule extends TraceViewerV2Module {
   beginIncrementalTraceEvents(timeRangeFromUrl?: [number, number]): void;
+  beginPartialIncrementalTraceEvents?(
+    timeRangeFromUrl?: [number, number],
+  ): void;
   appendCompressedTraceEventsIncremental(
     dataPtr: number,
     dataSize: number,
@@ -1765,6 +1843,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
   fastMode = false,
   fetchData,
   createStreamWorker,
+  beforeIngest,
 }: {
   urlObj: URL;
   traceviewerModule: IncrementalTraceViewerModule;
@@ -1776,6 +1855,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
   fastMode?: boolean;
   fetchData?: TraceDataFetcher;
   createStreamWorker?: TraceStreamWorkerFactory;
+  beforeIngest?: () => void;
 }): Promise<boolean> {
   let sessionId = activeWasmIncrementalSessionId;
   let startedIncrementalSession = false;
@@ -1808,6 +1888,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
   };
 
   let streamPromise: Promise<void> = Promise.resolve();
+  let didInvokeBeforeIngest = false;
 
   try {
     const cacheKey = getCanonicalTraceCacheKey(urlObj, fastMode);
@@ -1824,6 +1905,9 @@ async function fetchAndProcessCompressedTraceDataIncremental({
       timeRange[1] > timeRange[0]
         ? timeRange
         : undefined;
+    if (!isRefetch && effectiveTimeRange === undefined) {
+      effectiveTimeRange = parseHtvWindowMs(urlObj);
+    }
     if (
       isRefetch &&
       hasInMemoryBlockCache &&
@@ -1885,9 +1969,9 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     let wakeConsumer: (() => void) | null = null;
     const isFullSessionStream =
       !isRefetch &&
-      urlObj.searchParams.get(TRACE_VIEW_OPTION.RESOLUTION) === '0' &&
-      !urlObj.searchParams.has(TRACE_VIEW_OPTION.START_TIME_MS) &&
-      !urlObj.searchParams.has(TRACE_VIEW_OPTION.END_TIME_MS);
+      isUnfilteredFullResolutionUrl(urlObj) &&
+      !urlObj.searchParams.has(HTV_LOAD_PARAM) &&
+      !urlObj.searchParams.has(HTV_WINDOW_MS_PARAM);
     const bypassOpfsCache =
       !isFullSessionStream || shouldBypassOpfsCache(urlObj);
     const persistOpfsCache =
@@ -1977,7 +2061,12 @@ async function fetchAndProcessCompressedTraceDataIncremental({
           notifyConsumer();
         });
 
-      while (pendingFrames.length === 0 && !streamFinished && !isAborted()) {
+      // With `beforeIngest`, buffers the whole response before ingesting it.
+      while (
+        (pendingFrames.length === 0 || beforeIngest) &&
+        !streamFinished &&
+        !isAborted()
+      ) {
         await new Promise<void>((resolve) => {
           wakeConsumer = resolve;
         });
@@ -2006,9 +2095,21 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     }
 
     performance.mark('traceProcessStart');
+    if (beforeIngest) {
+      didInvokeBeforeIngest = true;
+      beforeIngest();
+    }
     sessionId = ++activeWasmIncrementalSessionId;
     startedIncrementalSession = true;
-    traceviewerModule.beginIncrementalTraceEvents(effectiveTimeRange);
+    if (
+      !isRefetch &&
+      !isFullSessionStream &&
+      typeof traceviewerModule.beginPartialIncrementalTraceEvents === 'function'
+    ) {
+      traceviewerModule.beginPartialIncrementalTraceEvents(effectiveTimeRange);
+    } else {
+      traceviewerModule.beginIncrementalTraceEvents(effectiveTimeRange);
+    }
 
     let hasMoreInWasm = false;
     let firstSliceYielded = false;
@@ -2134,9 +2235,10 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     const fullLoaded = traceviewerModule.finishIncrementalTraceEvents();
     settledIncrementalSession = true;
     const resolvedFullLoaded =
-      typeof fullLoaded === 'boolean' ? fullLoaded : !isRefetch;
+      isFullSessionStream &&
+      (typeof fullLoaded === 'boolean' ? fullLoaded : !isRefetch);
     if (
-      !isRefetch &&
+      isFullSessionStream &&
       (resolvedFullLoaded ||
         traceviewerModule.hasCachedTraceEventsIncremental?.() === true)
     ) {
@@ -2148,7 +2250,11 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     const mode: RefetchSettlementMode =
       !isRefetch || isAborted() || isAbortError(e) ? 'cancel' : 'fail';
     localAbortController.abort();
-    if (!isRefetch && !isAbortRequested()) {
+    if (
+      !isRefetch &&
+      !isAbortRequested() &&
+      (!beforeIngest || didInvokeBeforeIngest)
+    ) {
       clearCachedFullTrace();
     }
     settleIncrementalIfCurrent(mode);
@@ -2193,6 +2299,7 @@ async function fetchAndProcessTraceData({
   createStreamWorker,
   onFullTraceLoaded,
   onBeforeTerminalStatus,
+  beforeIngest,
 }: {
   urlObj: URL;
   traceviewerModule: TraceViewerV2Module;
@@ -2212,7 +2319,24 @@ async function fetchAndProcessTraceData({
       | TraceViewerV2LoadingStatus.IDLE
       | TraceViewerV2LoadingStatus.ERROR;
   }) => void;
+  /**
+   * If set, keeps the current dataset shown (with a non-blocking status)
+   * until the whole response has downloaded, and calls this to reset it right
+   * before ingesting the response.
+   */
+  beforeIngest?: () => void;
 }): Promise<boolean> {
+  const invokeBeforeIngest = beforeIngest
+    ? () => {
+        beforeIngest();
+        if (!isRefetch) {
+          // `beforeIngest` emits `dataset_reset`; re-emit `PROCESSING_DATA`
+          // so listeners (such as annotation restoration) clear post-reset
+          // gating before `IDLE` even on JSON or single-step protobuf reloads.
+          dispatchLoadingStatus(TraceViewerV2LoadingStatus.PROCESSING_DATA);
+        }
+      }
+    : undefined;
   const dispatchTerminalStatus = (
     status: TraceViewerV2LoadingStatus.IDLE | TraceViewerV2LoadingStatus.ERROR,
     {
@@ -2229,7 +2353,9 @@ async function fetchAndProcessTraceData({
   if (
     !isRefetch &&
     !dispatchStatusAndCheckActive(
-      TraceViewerV2LoadingStatus.LOADING_DATA,
+      beforeIngest
+        ? TraceViewerV2LoadingStatus.STREAMING_DATA
+        : TraceViewerV2LoadingStatus.LOADING_DATA,
       isAbortRequested,
     )
   ) {
@@ -2260,14 +2386,13 @@ async function fetchAndProcessTraceData({
       urlObj.searchParams.get('format') === 'pb'
     ) {
       const isUnfilteredFullResolutionLoad =
-        urlObj.searchParams.get(TRACE_VIEW_OPTION.RESOLUTION) === '0' &&
-        !urlObj.searchParams.has(TRACE_VIEW_OPTION.START_TIME_MS) &&
-        !urlObj.searchParams.has(TRACE_VIEW_OPTION.END_TIME_MS) &&
-        !urlObj.searchParams.has(TRACE_OPTIONS.SELECTED_GROUP_IDS);
+        isUnfilteredFullResolutionUrl(urlObj);
+      const isHtvRequest =
+        urlObj.searchParams.get(HIERARCHICAL_TRACE_VIEWER_FLAG) === '1';
       const useIncrementalPipeline =
         supportsIncrementalTraceEvents(traceviewerModule) &&
-        (isRefetch || isUnfilteredFullResolutionLoad);
-      if (fastMode) {
+        (isRefetch || isUnfilteredFullResolutionLoad || isHtvRequest);
+      if (fastMode || (isHtvRequest && useIncrementalPipeline)) {
         if (!urlObj.searchParams.has(USE_XCHUNK_PARAM)) {
           urlObj.searchParams.set(USE_XCHUNK_PARAM, 'true');
         }
@@ -2291,6 +2416,7 @@ async function fetchAndProcessTraceData({
           fastMode,
           fetchData,
           createStreamWorker,
+          beforeIngest: invokeBeforeIngest,
         });
         if (isAbortRequested()) return false;
         if (fullLoaded) {
@@ -2323,6 +2449,7 @@ async function fetchAndProcessTraceData({
         await yieldToEventLoop();
 
         if (isAbortRequested()) return false;
+        invokeBeforeIngest?.();
 
         performance.mark('traceProcessStart');
 
@@ -2385,6 +2512,7 @@ async function fetchAndProcessTraceData({
       await yieldToEventLoop();
 
       if (isAbortRequested()) return false;
+      invokeBeforeIngest?.();
 
       performance.mark('traceProcessStart');
 
@@ -2395,10 +2523,11 @@ async function fetchAndProcessTraceData({
     // Never report the old request's range to the replacement timeline.
     if (isAbortRequested()) return false;
 
-    if (!isRefetch && !incrementalPipelineUsed) {
-      // A trace that is loaded in one step does not tell the timeline which
-      // time range its request asked for. A refetch does: the timeline asked
-      // for its time range.
+    if (!isRefetch) {
+      // Tell the timeline which explicit `start_time_ms`/`end_time_ms` range
+      // an initial load asked for (no-op for unfiltered, full-session fast
+      // mode, and `htv_window_ms` loads). A refetch does not need this because
+      // the timeline asked for its time range.
       reportRequestedTimeRange(traceviewerModule, urlObj);
     }
 
@@ -2476,6 +2605,7 @@ async function handleFetchDataEvent({
   const urlObj = new URL(initialDataUrl, window.location.href);
   urlObj.searchParams.delete('use_saved_result');
   propagateBrowserTraceOptions(urlObj);
+  maybeApplyHtvParams(urlObj, traceviewerModule);
   const fastMode = sanitizeFastModeParam(urlObj);
 
   urlObj.searchParams.set(
@@ -2486,6 +2616,13 @@ async function handleFetchDataEvent({
     TRACE_VIEW_OPTION.END_TIME_MS,
     String(detail.end_time_ms),
   );
+  if (urlObj.searchParams.has(HTV_WINDOW_MS_PARAM)) {
+    setHtvWindowMsParam(
+      urlObj.searchParams,
+      detail.start_time_ms,
+      detail.end_time_ms,
+    );
+  }
 
   const isSuperseded = () =>
     initialDataUrl !== getCurrentDataUrl() || isRefetchSuperseded();
@@ -2566,6 +2703,7 @@ export async function traceViewerV2Main(
   let currentDataUrl: string | null = null;
   let currentDataUrlHadExplicitTimeFilter = false;
   let currentLoadingPromise: Promise<void> | null = null;
+  let currentLoadingIsKeepOldView = false;
   let currentStreamWorkerFactory: TraceStreamWorkerFactory | undefined =
     options?.createStreamWorker;
   let fullTraceLoaded = false;
@@ -2624,6 +2762,7 @@ export async function traceViewerV2Main(
       ? preserveCachedTrace.hasTimeFilter
       : false;
     currentLoadingPromise = null;
+    currentLoadingIsKeepOldView = false;
     if (!preserveCachedTrace) {
       // NOMUTANTS(SBR): Releases any per-load worker factory on upload/reset;
       // loadTraceData overwrites it immediately on new loads.
@@ -2674,6 +2813,7 @@ export async function traceViewerV2Main(
       if (!isActive) {
         return {isCancelled: () => true};
       }
+      htvState.reset();
       const uploadLoadId = ++activeLoadId;
       if (hasLoadedDataset) {
         traceviewerModule.resetIncrementalTraceEvents?.();
@@ -2714,21 +2854,42 @@ export async function traceViewerV2Main(
   // Track the resize observer to disconnect it on shutdown if needed. For now
   // it's tied to the canvas element.
 
-  // Add a method to the module to load data from a URL
-  traceviewerModule.loadTraceData = (
+  // Loads a trace from a URL. With `keepOldView`, the current dataset stays
+  // shown until the new trace has downloaded (see `beforeIngest`).
+  const loadTrace = (
     url: string,
     loadOptions?: LoadTraceDataOptions,
+    {
+      keepOldView = false,
+      onSuccess,
+      onFailure,
+    }: {
+      readonly keepOldView?: boolean;
+      readonly onSuccess?: () => void;
+      readonly onFailure?: () => void;
+    } = {},
   ): Promise<void> => {
     if (traceviewerModule !== activeWasmModule) {
       return Promise.resolve();
     }
-    if (url === currentDataUrl && currentLoadingPromise) {
+    if (
+      !keepOldView &&
+      !currentLoadingIsKeepOldView &&
+      url === currentDataUrl &&
+      currentLoadingPromise
+    ) {
       return currentLoadingPromise;
     }
+    const previousLoadOptions = prepareHtvStateForLoad(
+      url,
+      loadOptions,
+      keepOldView,
+    );
 
     const {request: parsedRequest, error: urlParseError} =
       parseTraceLoadRequest(url, traceviewerModule);
     if (
+      !keepOldView &&
       parsedRequest !== undefined &&
       canReuseCachedFullSession(parsedRequest)
     ) {
@@ -2737,15 +2898,28 @@ export async function traceViewerV2Main(
         preserveCachedTrace: {url, hasTimeFilter: hasTimeParam},
       });
       if (!isActive) return Promise.resolve();
+      htvState.setLoadOptions(loadOptions ?? previousLoadOptions);
       if (hadActiveRequest && activeTimeFilter !== undefined) {
         traceviewerModule.restoreFullTraceOverviewIfAvailable?.();
       }
       applyExplicitTimeFilterToViewport(traceviewerModule, activeTimeFilter);
+      onSuccess?.();
       dispatchLoadingStatus(TraceViewerV2LoadingStatus.IDLE);
       return Promise.resolve();
     }
 
-    if (!cancelAndClearLoaderState().isActive) {
+    const preservedForKeepOldView =
+      keepOldView && currentDataUrl !== null
+        ? {
+            url: currentDataUrl,
+            hasTimeFilter: currentDataUrlHadExplicitTimeFilter,
+          }
+        : undefined;
+    if (
+      !cancelAndClearLoaderState({
+        preserveCachedTrace: preservedForKeepOldView,
+      }).isActive
+    ) {
       return Promise.resolve();
     }
     const loadId = ++activeLoadId;
@@ -2755,9 +2929,27 @@ export async function traceViewerV2Main(
     const streamWorkerFactory =
       loadOptions?.createStreamWorker ?? options?.createStreamWorker;
     currentStreamWorkerFactory = streamWorkerFactory;
-    if (hasLoadedDataset) {
+    const resetDataset = () => {
+      if (keepOldView) {
+        fullTraceLoaded = false;
+        clearCachedFullTrace();
+        currentDataUrlHadExplicitTimeFilter = false;
+      }
       traceviewerModule.resetIncrementalTraceEvents?.();
-      traceviewerModule.ResetDataset?.();
+      if (keepOldView && traceviewerModule.ResetDatasetPreservingTrackState) {
+        traceviewerModule.ResetDatasetPreservingTrackState();
+      } else {
+        traceviewerModule.ResetDataset?.();
+      }
+    };
+    const reload = new KeepOldViewReload(
+      keepOldView,
+      resetDataset,
+      onSuccess,
+      onFailure,
+    );
+    if (hasLoadedDataset && !keepOldView) {
+      resetDataset();
     }
     hasLoadedDataset = true;
 
@@ -2779,7 +2971,8 @@ export async function traceViewerV2Main(
       }
       if (loadId === activeLoadId) {
         currentLoadingPromise = null;
-        if (!preserveDataUrl) {
+        currentLoadingIsKeepOldView = false;
+        if (!preserveDataUrl && !reload.isOldViewStillShown()) {
           currentDataUrl = null;
         }
       }
@@ -2791,6 +2984,7 @@ export async function traceViewerV2Main(
       rejectLoading = reject;
     });
     currentLoadingPromise = loadingPromise;
+    currentLoadingIsKeepOldView = keepOldView;
 
     void (async () => {
       try {
@@ -2798,6 +2992,7 @@ export async function traceViewerV2Main(
           console.error('Invalid URL:', url, urlParseError);
           const errorMessage = (urlParseError as Error).message;
           settleActiveLoad({preserveDataUrl: false});
+          reload.failIfIncomplete();
           dispatchLoadingStatus(TraceViewerV2LoadingStatus.ERROR, {
             message: errorMessage,
           });
@@ -2812,10 +3007,23 @@ export async function traceViewerV2Main(
           canUseFastFullSession,
         } = parsedRequest;
         let {explicitResolution} = parsedRequest;
-        currentDataUrlHadExplicitTimeFilter = hasTimeParam;
-        const clientTimeFilter = canUseFastFullSession
-          ? activeTimeFilter
-          : undefined;
+        if (!keepOldView) {
+          currentDataUrlHadExplicitTimeFilter = hasTimeParam;
+        }
+        const clientTimeFilter =
+          canUseFastFullSession && !keepOldView ? activeTimeFilter : undefined;
+        if (
+          keepOldView &&
+          (urlObj.searchParams.has(HTV_LOAD_PARAM) ||
+            urlObj.searchParams.has(HTV_WINDOW_MS_PARAM))
+        ) {
+          // HTV click-to-load uses `htv_window_ms` rather than stale deep-link
+          // view_start/view_end or start_time_ms/end_time_ms from the initial URL.
+          urlObj.searchParams.delete(VIEW_START);
+          urlObj.searchParams.delete(VIEW_END);
+          urlObj.searchParams.delete(TRACE_VIEW_OPTION.START_TIME_MS);
+          urlObj.searchParams.delete(TRACE_VIEW_OPTION.END_TIME_MS);
+        }
         if (canUseFastFullSession) {
           urlObj.searchParams.delete(TRACE_VIEW_OPTION.START_TIME_MS);
           urlObj.searchParams.delete(TRACE_VIEW_OPTION.END_TIME_MS);
@@ -2851,30 +3059,54 @@ export async function traceViewerV2Main(
           onFullTraceLoaded: () => {
             fullTraceLoaded = true;
           },
+          beforeIngest: keepOldView
+            ? () => {
+                reload.beforeIngest();
+              }
+            : undefined,
           onBeforeTerminalStatus: ({preserveDataUrl, status}) => {
             settleActiveLoad({preserveDataUrl});
             if (
+              loadId !== activeLoadId ||
+              traceviewerModule !== activeWasmModule
+            ) {
+              return;
+            }
+            if (
               status === TraceViewerV2LoadingStatus.IDLE &&
               preserveDataUrl &&
-              clientTimeFilter !== undefined &&
-              timeRangeFromUrl === undefined &&
-              loadId === activeLoadId &&
-              traceviewerModule === activeWasmModule
+              !reload.isOldViewStillShown()
             ) {
-              applyExplicitTimeFilterToViewport(
-                traceviewerModule,
-                clientTimeFilter,
-              );
+              if (
+                clientTimeFilter !== undefined &&
+                timeRangeFromUrl === undefined
+              ) {
+                applyExplicitTimeFilterToViewport(
+                  traceviewerModule,
+                  clientTimeFilter,
+                );
+              }
+              reload.succeed();
+            } else {
+              reload.failIfIncomplete();
             }
           },
         });
       } finally {
         settleActiveLoad({preserveDataUrl: completed});
+        if (
+          loadId === activeLoadId &&
+          traceviewerModule === activeWasmModule
+        ) {
+          reload.failIfIncomplete();
+        }
       }
     })().then(resolveLoading, rejectLoading);
 
     return loadingPromise;
   };
+  traceviewerModule.loadTraceData = (url, loadOptions) =>
+    loadTrace(url, loadOptions);
 
   traceviewerModule.loadSearchResults = async (url: string) => {
     if (traceviewerModule !== activeWasmModule) {
@@ -2962,6 +3194,7 @@ export async function traceViewerV2Main(
     if (!cancelAndClearLoaderState({forceCancelIncremental: true}).isActive) {
       return;
     }
+    htvState.reset();
     hasLoadedDataset = false;
     traceviewerModule.resetIncrementalTraceEvents?.();
     traceviewerModule.ResetDataset?.();
@@ -3030,6 +3263,44 @@ export async function traceViewerV2Main(
       createStreamWorker: currentStreamWorkerFactory,
       clearActiveRefetch,
     }).finally(clearActiveRefetch);
+  });
+
+  registerWindowListener(HTV_LOAD_TRACK_EVENT_NAME, (event: Event) => {
+    if (
+      !isHtvLoadTrackEvent(event) ||
+      htvState.sourceUrl === undefined ||
+      !isHtvEnabled(traceviewerModule)
+    ) {
+      return;
+    }
+    htvState.addTrack(event.detail);
+    // WASM dispatches this event while it draws the timeline, so the reload,
+    // which resets the timeline, waits until that frame returns.
+    htvState.scheduleReload((url, snapshot) => {
+      if (traceviewerModule !== activeWasmModule) {
+        return;
+      }
+      // Reloads the trace with the new tracks while the current ones stay
+      // shown (`loadTrace` cancels any superseded in-flight load while keeping
+      // cached full-session state), then restores the visible range on success.
+      void loadTrace(url, htvState.loadOptions, {
+        keepOldView: true,
+        onSuccess: () => {
+          const committedWindow = htvState.commit(snapshot);
+          if (committedWindow !== undefined) {
+            traceviewerModule.application
+              .instance()
+              .setVisibleRange?.(
+                committedWindow[0] * 1000,
+                committedWindow[1] * 1000,
+              );
+          }
+        },
+        onFailure: () => {
+          htvState.rollback(snapshot);
+        },
+      });
+    });
   });
 
   return traceviewerModule;

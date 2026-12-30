@@ -198,6 +198,14 @@ inline constexpr absl::string_view kDataMotionLayersUtilization =
 inline constexpr absl::string_view kAsyncXlaOps = "Async XLA Ops";
 inline constexpr absl::string_view kDma = "DMA";
 
+// Controls whether an incremental trace load represents a full-resolution
+// unfiltered session (`kFullTrace`) or a partial/downsampled/windowed load
+// (`kPartial`) that must leave zoom/pan refetches enabled.
+enum class IncrementalLoadScope : uint8_t {
+  kFullTrace,
+  kPartial,
+};
+
 // Other constants.
 inline constexpr absl::string_view kHloModuleDefault = "default";
 inline constexpr absl::string_view kModuleRegex = "module:.*_(\\d+)";

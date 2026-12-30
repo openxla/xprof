@@ -1,6 +1,7 @@
 # Description:
 #   Component Rack Material 3 design tokens for XProf.
-load("//defs:defs.bzl", "sass_library")
+
+load("//defs:defs.bzl", "sass_library", "xprof_ng_module")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -11,6 +12,7 @@ sass_library(
     srcs = [
         "_colors_dark.scss",
         "_colors_light.scss",
+        "_dark_theme_surfaces.scss",
         "_elevation.scss",
         "_gm3_bridge.scss",
         "_icons.scss",

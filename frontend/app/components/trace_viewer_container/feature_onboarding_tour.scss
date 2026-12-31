@@ -879,6 +879,133 @@ $card-radius: 18px;
   }
 }
 
+// Focused flow selection-isolation illustration.
+.mini-flow-frame {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 100%;
+  padding: 5px 8px 6px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: var(--mat-sys-surface-container-lowest);
+  box-shadow:
+    0 2px 6px color-mix(in srgb, var(--mat-sys-shadow) 10%, transparent),
+    inset 0 0 0 1px
+      color-mix(in srgb, var(--mat-sys-outline-variant) 55%, transparent);
+}
+
+.mini-flow-svg {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+
+  .flow-node {
+    &.muted {
+      fill: color-mix(in srgb, var(--mat-sys-on-surface) 10%, transparent);
+      stroke: color-mix(in srgb, var(--mat-sys-outline-variant) 60%, transparent);
+      stroke-width: 1;
+    }
+
+    &.connected {
+      fill: color-mix(
+        in srgb,
+        var(--mat-sys-primary) 22%,
+        var(--mat-sys-surface-container-lowest)
+      );
+      stroke: var(--mat-sys-primary);
+      stroke-width: 1;
+    }
+
+    &.selected {
+      fill: var(--mat-sys-primary);
+      stroke: var(--mat-sys-primary);
+      stroke-width: 1.5;
+    }
+  }
+
+  .flow-lbl {
+    font-family: 'Google Sans Mono', 'Roboto Mono', monospace;
+    font-size: 8px;
+    font-weight: 600;
+    fill: var(--mat-sys-on-surface);
+
+    &.selected {
+      fill: var(--mat-sys-on-primary);
+    }
+  }
+
+  .flow-edge {
+    fill: none;
+    stroke-linecap: round;
+
+    &.muted {
+      stroke: color-mix(in srgb, var(--mat-sys-outline) 35%, transparent);
+      stroke-width: 1.2;
+      stroke-dasharray: 3 3;
+    }
+
+    &.active {
+      stroke: var(--mat-sys-primary);
+      stroke-width: 2;
+      stroke-dasharray: 80;
+      stroke-dashoffset: 0;
+
+      @include motion {
+        animation: flowEdgePulse 3.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+    }
+  }
+
+  .flow-arrowhead {
+    fill: var(--mat-sys-primary);
+  }
+}
+
+@keyframes flowEdgePulse {
+  0%,
+  12% {
+    stroke-dashoffset: 80;
+  }
+
+  48%,
+  88% {
+    stroke-dashoffset: 0;
+  }
+
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.mini-flow-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.mini-flow-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--mat-sys-outline-variant);
+  background: var(--mat-sys-surface-container);
+  color: var(--mat-sys-on-surface-variant);
+  font-size: 8.5px;
+  font-weight: 500;
+  white-space: nowrap;
+
+  &.active {
+    border-color: color-mix(in srgb, var(--mat-sys-primary) 45%, transparent);
+    background: color-mix(in srgb, var(--mat-sys-primary) 14%, transparent);
+    color: var(--mat-sys-primary);
+    font-weight: 600;
+  }
+}
+
 // Trace Colors split light/dark timeline preview illustration.
 .mini-palette-split {
   position: relative;

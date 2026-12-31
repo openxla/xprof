@@ -287,6 +287,7 @@ export const COMMENTS_TAB_ID = 'comments';
 export const COLOR_PALETTE_ONBOARDING_STEP_ID = 'color_palette';
 
 const HLO_DEPENDENCY_ARROWS_STEP_ID = 'hlo_dependency_arrows';
+const FLOW_ISOLATION_STEP_ID = 'flow_isolation';
 const VIEW_HISTORY_STEP_ID = 'view_history';
 const SETTINGS_BUTTON_SELECTOR = 'button[aria-label="Settings"]';
 
@@ -5767,6 +5768,15 @@ export class TraceViewerContainer
         illustration: 'hlo_arrows',
       });
     }
+    steps.push({
+      id: FLOW_ISOLATION_STEP_ID,
+      eyebrow: 'Flow Events',
+      isNew: true,
+      title: 'Focused Flow Lines',
+      body: 'Selecting an event automatically focuses only its connected flow lines. Deselect it to restore the global Flow Events checkboxes.',
+      placement: 'bottom',
+      illustration: 'flow_isolation',
+    });
     if (this.readFeatureFlag('enable_track_management')) {
       steps.push({
         id: 'track_management',

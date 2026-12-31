@@ -194,6 +194,35 @@
               </svg>
             </div>
           </div>
+        } @else if (visual === 'flow_isolation') {
+          <div class="tour-visual visual-flow-isolation" aria-hidden="true">
+            <div class="mini-flow-frame">
+              <svg class="mini-flow-svg" viewBox="0 0 280 76" fill="none">
+                <!-- Unrelated background events and muted global flow lines -->
+                <rect x="8" y="8" width="54" height="14" rx="3" class="flow-node muted" />
+                <rect x="196" y="8" width="60" height="14" rx="3" class="flow-node muted" />
+                <path d="M 62 15 C 105 4, 150 4, 196 15" class="flow-edge muted" />
+                <rect x="14" y="54" width="58" height="14" rx="3" class="flow-node muted" />
+                <rect x="116" y="54" width="56" height="14" rx="3" class="flow-node muted" />
+                <path d="M 72 61 C 88 68, 100 68, 116 61" class="flow-edge muted" />
+                <!-- Connected flow chain centered on the selected event -->
+                <rect x="20" y="30" width="56" height="16" rx="3" class="flow-node connected" />
+                <text x="48" y="41" text-anchor="middle" class="flow-lbl">source</text>
+                <rect x="110" y="29" width="66" height="18" rx="4" class="flow-node selected" />
+                <text x="143" y="41" text-anchor="middle" class="flow-lbl selected">selected</text>
+                <rect x="208" y="50" width="62" height="16" rx="3" class="flow-node connected" />
+                <text x="239" y="61" text-anchor="middle" class="flow-lbl">target</text>
+                <path d="M 76 38 C 90 38, 96 38, 107 38" class="flow-edge active" />
+                <polygon points="110,38 104.5,34.8 104.5,41.2" class="flow-arrowhead" />
+                <path d="M 176 38 C 194 38, 194 58, 205 58" class="flow-edge active" />
+                <polygon points="208,58 202.5,54.8 202.5,61.2" class="flow-arrowhead" />
+              </svg>
+              <div class="mini-flow-footer">
+                <span class="mini-flow-pill active">Selected: connected flows</span>
+                <span class="mini-flow-pill">Deselect: all checked flows</span>
+              </div>
+            </div>
+          </div>
         } @else if (visual === 'color_palette') {
           <div class="tour-visual visual-color-palette" aria-hidden="true">
             <div class="mini-palette-split">

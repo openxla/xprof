@@ -74,6 +74,7 @@ export type OnboardingIllustration =
   | 'time_range'
   | 'bookmarks'
   | 'hlo_arrows'
+  | 'flow_isolation'
   | 'color_palette'
   | 'annotations'
   | 'nav_speed';

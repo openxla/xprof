@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "absl/container/flat_hash_map.h"
@@ -12,6 +13,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "imgui.h"
+#include "frontend/app/components/trace_viewer_v2/color/op_category_colors.h"
 
 namespace traceviewer {
 
@@ -117,6 +119,10 @@ class ColorPalette {
     // The arrows from the operands of the selected HLO op and to its consumers.
     ImU32 hlo_producer_arrow = kHloProducerArrowColor;
     ImU32 hlo_consumer_arrow = kHloConsumerArrowColor;
+    // Theme-aware 4+1 semantic op category tonal triplets. When unset,
+    // `ColorPalette` selects `kLightOpCategoryColors` or
+    // `kDarkOpCategoryColors` based on `background` luminance.
+    std::optional<OpCategoryColorTable> op_category_colors;
     static Preset Default() {
       return Preset{
           .background = 0xFFFFFFFF,
@@ -172,6 +178,17 @@ class ColorPalette {
   }
   absl::StatusOr<ImU32> GetFlowColor(int index) const;
   absl::Span<const ImU32> GetFlowColors() const { return flow_colors_; }
+  const OpCategoryColorTable& GetOpCategoryColors() const {
+    return op_category_colors_;
+  }
+  ImU32 GetOpCategoryBaseColor(OpCategory category) const {
+    return traceviewer::GetOpCategoryBaseColor(category, op_category_colors_);
+  }
+  ImU32 GetOpCategoryColor(OpCategory category,
+                           absl::string_view op_name) const {
+    return GetOpCategoryTonalColor(category, op_name, op_category_colors_);
+  }
+  bool IsDarkBackground() const { return is_dark_background_; }
 
   absl::Status SetColor(Key key, ImU32 color);
 
@@ -187,6 +204,7 @@ class ColorPalette {
   uint64_t GetVersion() const { return version_; }
   uint64_t GetTraceVersion() const { return trace_version_; }
   uint64_t GetFlowVersion() const { return flow_version_; }
+  uint64_t GetOpCategoryVersion() const { return op_category_version_; }
   const std::string& GetCurrentPresetName() const {
     return current_preset_name_;
   }
@@ -198,6 +216,7 @@ class ColorPalette {
   uint64_t version_ = 0;
   uint64_t trace_version_ = 0;
   uint64_t flow_version_ = 0;
+  uint64_t op_category_version_ = 0;
   std::string current_preset_name_ = "Default";
   bool has_custom_trace_colors_ = false;
   absl::flat_hash_map<Key, ImU32> colors_;
@@ -205,6 +224,9 @@ class ColorPalette {
   absl::InlinedVector<ImU32, kMaxColors> flow_colors_;
   ImU32 precomputed_on_surface_ = kOnSurfaceColor;
   ImU32 precomputed_inverse_on_surface_ = kInverseOnSurfaceColor;
+  OpCategoryColorTable op_category_colors_ = kLightOpCategoryColors;
+  bool has_explicit_op_category_colors_ = false;
+  bool is_dark_background_ = false;
 };
 
 }  // namespace traceviewer

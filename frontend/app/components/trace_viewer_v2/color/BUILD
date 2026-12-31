@@ -10,10 +10,12 @@ wasm_cc_library(
     srcs = [
         "color_generator.cc",
         "colors.cc",
+        "op_category_colors.cc",
     ],
     hdrs = [
         "color_generator.h",
         "colors.h",
+        "op_category_colors.h",
         "palettes.h",
     ],
     deps = [
@@ -61,6 +63,18 @@ cc_test(
     deps = [
         ":colors",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@imgui",
+    ],
+)
+
+cc_test(
+    name = "op_category_colors_test",
+    srcs = ["op_category_colors_test.cc"],
+    deps = [
+        ":colors",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@imgui",

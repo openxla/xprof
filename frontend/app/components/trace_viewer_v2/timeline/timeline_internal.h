@@ -10,12 +10,15 @@
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "frontend/app/components/trace_viewer_v2/color/color_generator.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/color/op_category_colors.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer::internal {
 
@@ -25,38 +28,106 @@ void ReleaseContainer(Container& container) {
   Container().swap(container);
 }
 
+// Returns true if `group` is an `XLA Ops` track.
+inline bool IsXlaOpsGroup(const Group* absl_nullable group) {
+  return group != nullptr && group->name == kXlaOps;
+}
+
+// Resolves a 3-tone semantic op-category color for `name`, falling back to
+// `OpCategory::kOther` when `name` is absent from `op_name_to_category`.
+inline ImU32 ResolveOpCategoryColor(
+    absl::string_view name,
+    const absl::flat_hash_map<std::string, OpCategory>& op_name_to_category,
+    const ColorPalette& palette) {
+  const auto it = op_name_to_category.find(name);
+  const OpCategory category =
+      it != op_name_to_category.end() ? it->second : OpCategory::kOther;
+  return palette.GetOpCategoryColor(category, name);
+}
+
+// Optional op-category color cache and lookup table for `XLA Ops` tracks.
+// Referenced containers must outlive any `EventColorLookup` built from this.
+struct OpCategoryColorContext {
+  const std::vector<ImU32>* absl_nullable xla_ops_entry_colors = nullptr;
+  const absl::flat_hash_map<std::string, OpCategory>* absl_nullable
+      op_name_to_category = nullptr;
+  bool active = false;
+  bool version_matches = true;
+};
+
 // Short-lived helper that resolves event colors from the version-checked cache
-// with fallback to name hashing. Referenced `data`, `entry_colors`, and
+// with fallback to name hashing (or semantic op-category lookup on `XLA Ops`
+// tracks when active). Referenced `data`, `entry_colors`, `op_category`, and
 // `palette` storage must outlive this helper.
 struct EventColorLookup {
   const FlameChartTimelineData& data;
+  const ColorPalette& palette;
   const ImU32* absl_nullable colors_data = nullptr;
   size_t colors_size = 0;
+  const ImU32* absl_nullable xla_ops_colors_data = nullptr;
+  size_t xla_ops_colors_size = 0;
+  const absl::flat_hash_map<std::string, OpCategory>* absl_nullable
+      op_name_to_category = nullptr;
   absl::Span<const ImU32> trace_colors;
   bool use_cached_interned_colors = false;
   bool use_cached_direct_colors = false;
+  bool op_category_active = false;
+  bool op_category_colors_match = true;
 
   EventColorLookup(
       const FlameChartTimelineData& data ABSL_ATTRIBUTE_LIFETIME_BOUND,
       const std::vector<ImU32>& entry_colors ABSL_ATTRIBUTE_LIFETIME_BOUND,
       uint64_t cached_trace_colors_version,
-      const ColorPalette& palette ABSL_ATTRIBUTE_LIFETIME_BOUND)
+      const ColorPalette& palette ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      OpCategoryColorContext op_category = {})
       : data(data),
+        palette(palette),
         colors_data(entry_colors.data()),
         colors_size(entry_colors.size()),
+        xla_ops_colors_data(op_category.xla_ops_entry_colors != nullptr
+                                ? op_category.xla_ops_entry_colors->data()
+                                : nullptr),
+        xla_ops_colors_size(op_category.xla_ops_entry_colors != nullptr
+                                ? op_category.xla_ops_entry_colors->size()
+                                : 0),
+        op_name_to_category(op_category.op_name_to_category),
         trace_colors(palette.GetTraceColors()),
         use_cached_interned_colors(cached_trace_colors_version ==
                                        palette.GetTraceVersion() &&
                                    !data.interned_string_pool.empty()),
         use_cached_direct_colors(cached_trace_colors_version ==
                                      palette.GetTraceVersion() &&
-                                 data.interned_string_pool.empty()) {}
+                                 data.interned_string_pool.empty()),
+        op_category_active(op_category.active &&
+                           op_category.op_name_to_category != nullptr),
+        op_category_colors_match(op_category.version_matches) {}
 
   ImU32 operator()(const Group* absl_nullable group, int event_index) const {
     if (ABSL_PREDICT_FALSE(event_index < 0)) {
-      return GetColorForId("", trace_colors);
+      return (op_category_active && IsXlaOpsGroup(group))
+                 ? palette.GetOpCategoryColor(OpCategory::kOther, "")
+                 : GetColorForId("", trace_colors);
     }
     const size_t idx = static_cast<size_t>(event_index);
+    if (op_category_active && group == nullptr) {
+      group = data.FindGroupForLevel(data.GetEntryLevelSafe(idx));
+    }
+    const bool use_op_category =
+        op_category_active && IsXlaOpsGroup(group);
+    if (use_op_category) {
+      if (ABSL_PREDICT_TRUE(use_cached_interned_colors &&
+                            op_category_colors_match)) {
+        const uint32_t name_idx = data.EntryNameId(*group, idx);
+        if (ABSL_PREDICT_TRUE(name_idx < xla_ops_colors_size)) {
+          return xla_ops_colors_data[name_idx];
+        }
+      } else if (use_cached_direct_colors && op_category_colors_match &&
+                 idx < xla_ops_colors_size) {
+        return xla_ops_colors_data[idx];
+      }
+      const absl::string_view name = data.GetEntryName(*group, idx);
+      return ResolveOpCategoryColor(name, *op_name_to_category, palette);
+    }
     if (ABSL_PREDICT_TRUE(use_cached_interned_colors)) {
       const uint32_t name_idx = (group != nullptr)
                                     ? data.EntryNameId(*group, idx)

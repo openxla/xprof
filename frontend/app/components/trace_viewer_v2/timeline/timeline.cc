@@ -3694,8 +3694,7 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   if (can_stash_overview && exceeds_stash_limits) {
     // Recolor before compaction discards non-dominant raw events so MIP tiles
     // preserve multi-event blended colors under the new palette.
-    const bool palette_changed =
-        cached_trace_colors_version_ != palette_.GetTraceVersion();
+    const bool palette_changed = IsEntryColorsCacheStale();
     if (palette_changed) {
       RecolorMipAndEntryColorsOnPaletteChange();
     }
@@ -3711,7 +3710,7 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   }
   if (can_stash_overview) {
     if (!exceeds_stash_limits) {
-      if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
+      if (IsEntryColorsCacheStale()) {
         RecolorMipAndEntryColorsOnPaletteChange();
         ReleaseContainer(gpu_flame_instances_);
       }
@@ -3729,8 +3728,12 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
     saved_full_overview_ = SavedFullOverview{
         .data = std::move(timeline_data_),
         .entry_colors = std::move(entry_colors_),
+        .xla_ops_entry_colors = std::move(xla_ops_entry_colors_),
         .group_accent_colors = std::move(group_accent_colors_),
         .cached_trace_colors_version = cached_trace_colors_version_,
+        .cached_op_category_version = cached_op_category_version_,
+        .cached_palette_op_category_version =
+            cached_palette_op_category_version_,
         .level_mip_pyramids = std::move(level_mip_pyramids_),
         .process_utilization_pyramids =
             std::move(process_utilization_pyramids_),
@@ -3759,6 +3762,7 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   } else {
     timeline_data_.ReleaseEntryMemory();
     ReleaseContainer(entry_colors_);
+    ReleaseContainer(xla_ops_entry_colors_);
     ReleaseContainer(group_accent_colors_);
     ReleaseContainer(level_mip_pyramids_);
     ReleaseContainer(process_utilization_pyramids_);
@@ -4065,9 +4069,15 @@ void Timeline::UpdateTimelineData(
 
 namespace {
 
+size_t ExpectedEntryColorsSize(const FlameChartTimelineData& data) {
+  return !data.interned_string_pool.empty() ? data.interned_string_pool.size()
+                                            : data.entry_names.size();
+}
+
 void BuildGroupAccentColorsForData(
     const FlameChartTimelineData& data, const std::vector<ImU32>& entry_colors,
     uint64_t cached_trace_colors_version, const ColorPalette& palette,
+    internal::OpCategoryColorContext op_category, bool xla_ops_only,
     std::vector<ImU32>& group_accent_colors) {
   // Bounds the work per track on huge traces: the dominant color is a visual
   // hint, so a uniform sample of a track's events is accurate enough.
@@ -4076,8 +4086,10 @@ void BuildGroupAccentColorsForData(
   const size_t group_count = data.groups.size();
   const size_t total_events = data.total_events();
   const internal::EventColorLookup color_lookup(
-      data, entry_colors, cached_trace_colors_version, palette);
-  group_accent_colors.assign(group_count, 0);
+      data, entry_colors, cached_trace_colors_version, palette, op_category);
+  if (!xla_ops_only) {
+    group_accent_colors.assign(group_count, 0);
+  }
   std::pair<ImU32, double> color_weights[kMaxColors];
   size_t color_weights_count = 0;
   auto add_color_weight = [&](ImU32 color, double weight) {
@@ -4096,6 +4108,12 @@ void BuildGroupAccentColorsForData(
     if (group.type != Group::Type::kFlame ||
         group.nesting_level == kProcessNestingLevel) {
       continue;
+    }
+    if (xla_ops_only) {
+      if (!internal::IsXlaOpsGroup(&group)) {
+        continue;
+      }
+      group_accent_colors[group_index] = 0;
     }
     color_weights_count = 0;
     const int start_level = std::max(0, group.start_level);
@@ -4137,67 +4155,207 @@ void BuildGroupAccentColorsForData(
   }
 }
 
-void BuildEntryAndGroupAccentColors(const FlameChartTimelineData& data,
-                                    const ColorPalette& palette,
-                                    std::vector<ImU32>& entry_colors,
-                                    std::vector<ImU32>& group_accent_colors,
-                                    uint64_t& cached_trace_colors_version) {
+void BuildEntryAndGroupAccentColors(
+    const FlameChartTimelineData& data, const ColorPalette& palette,
+    bool op_category_coloring_active,
+    const absl::flat_hash_map<std::string, OpCategory>& op_name_to_category,
+    uint64_t op_category_version, bool xla_ops_only,
+    std::vector<ImU32>& entry_colors, std::vector<ImU32>& xla_ops_entry_colors,
+    std::vector<ImU32>& group_accent_colors,
+    uint64_t& cached_trace_colors_version,
+    uint64_t& cached_op_category_version,
+    uint64_t& cached_palette_op_category_version) {
   const absl::Span<const ImU32> trace_colors = palette.GetTraceColors();
-  cached_trace_colors_version = palette.GetTraceVersion();
+  if (!xla_ops_only) {
+    cached_trace_colors_version = palette.GetTraceVersion();
+  }
+  cached_op_category_version = op_category_version;
+  cached_palette_op_category_version = palette.GetOpCategoryVersion();
   if (!data.interned_string_pool.empty()) {
     const size_t n = data.interned_string_pool.size();
-    entry_colors.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-      entry_colors[i] =
-          GetColorForId(data.interned_string_pool[i], trace_colors);
+    if (!xla_ops_only) {
+      entry_colors.resize(n);
+    }
+    if (op_category_coloring_active) {
+      xla_ops_entry_colors.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        const std::string& name = data.interned_string_pool[i];
+        if (!xla_ops_only) {
+          entry_colors[i] = GetColorForId(name, trace_colors);
+        }
+        xla_ops_entry_colors[i] = internal::ResolveOpCategoryColor(
+            name, op_name_to_category, palette);
+      }
+    } else {
+      internal::ReleaseContainer(xla_ops_entry_colors);
+      if (!xla_ops_only) {
+        for (size_t i = 0; i < n; ++i) {
+          entry_colors[i] =
+              GetColorForId(data.interned_string_pool[i], trace_colors);
+        }
+      }
     }
   } else {
     const size_t n = data.entry_names.size();
-    entry_colors.resize(n);
-    absl::string_view last_name;
-    ImU32 last_color = 0;
-    bool has_last = false;
-    for (size_t i = 0; i < n; ++i) {
-      const std::string& name = data.entry_names[i];
-      if (!has_last || name != last_name) {
-        last_name = name;
-        last_color = GetColorForId(name, trace_colors);
-        has_last = true;
+    if (!xla_ops_only) {
+      entry_colors.resize(n);
+    }
+    if (op_category_coloring_active) {
+      xla_ops_entry_colors.resize(n);
+    } else {
+      internal::ReleaseContainer(xla_ops_entry_colors);
+    }
+    if (!xla_ops_only || op_category_coloring_active) {
+      absl::string_view last_name;
+      ImU32 last_color = 0;
+      ImU32 last_xla_color = 0;
+      bool has_last = false;
+      for (size_t i = 0; i < n; ++i) {
+        const std::string& name = data.entry_names[i];
+        if (!has_last || name != last_name) {
+          last_name = name;
+          if (!xla_ops_only) {
+            last_color = GetColorForId(name, trace_colors);
+          }
+          if (op_category_coloring_active) {
+            last_xla_color = internal::ResolveOpCategoryColor(
+                name, op_name_to_category, palette);
+          }
+          has_last = true;
+        }
+        if (!xla_ops_only) {
+          entry_colors[i] = last_color;
+        }
+        if (op_category_coloring_active) {
+          xla_ops_entry_colors[i] = last_xla_color;
+        }
       }
-      entry_colors[i] = last_color;
     }
   }
+  const internal::OpCategoryColorContext op_category_ctx{
+      .xla_ops_entry_colors = &xla_ops_entry_colors,
+      .op_name_to_category = &op_name_to_category,
+      .active = op_category_coloring_active,
+      .version_matches = true,
+  };
   BuildGroupAccentColorsForData(data, entry_colors, cached_trace_colors_version,
-                                palette, group_accent_colors);
+                                palette, op_category_ctx, xla_ops_only,
+                                group_accent_colors);
 }
 
 }  // namespace
 
-void Timeline::RebuildEntryColors() {
-  mip_local_color_lut_group_ = nullptr;
-  BuildEntryAndGroupAccentColors(timeline_data_, palette_, entry_colors_,
-                                 group_accent_colors_,
-                                 cached_trace_colors_version_);
+void Timeline::ApplyOpCategoryColoringChange() {
+  ++op_category_version_;
+  minimap_schedule_dirty_ = true;
+  if (timeline_data_.total_events() > 0 || saved_full_overview_.has_value() ||
+      !level_mip_pyramids_.empty()) {
+    RefreshMipAndEntryColorsOnPaletteChange();
+  } else {
+    const bool live_trace_colors_stale =
+        IsTraceColorsCacheStale() ||
+        entry_colors_.size() != ExpectedEntryColorsSize(timeline_data_) ||
+        group_accent_colors_.size() != timeline_data_.groups.size();
+    RebuildEntryColors(live_trace_colors_stale
+                           ? ColorRecolorScope::kAllTracks
+                           : ColorRecolorScope::kXlaOpsOnly);
+  }
+  if (redraw_callback_) {
+    redraw_callback_();
+  }
 }
 
-void Timeline::RecolorSavedFullOverviewIfNeeded() {
-  if (!saved_full_overview_.has_value() ||
-      saved_full_overview_->cached_trace_colors_version ==
-          palette_.GetTraceVersion()) {
+internal::EventColorLookup Timeline::MakeEventColorLookup() const {
+  const internal::OpCategoryColorContext op_category_ctx{
+      .xla_ops_entry_colors = &xla_ops_entry_colors_,
+      .op_name_to_category = &op_name_to_category_,
+      .active = IsOpCategoryColoringActive(),
+      .version_matches = !IsOpCategoryColorsCacheStale(),
+  };
+  return internal::EventColorLookup(timeline_data_, entry_colors_,
+                                    cached_trace_colors_version_, palette_,
+                                    op_category_ctx);
+}
+
+void Timeline::SetOpCategoryColoringEnabled(bool enabled) {
+  if (op_category_coloring_enabled_ == enabled) {
     return;
   }
-  BuildEntryAndGroupAccentColors(
-      saved_full_overview_->data, palette_, saved_full_overview_->entry_colors,
-      saved_full_overview_->group_accent_colors,
-      saved_full_overview_->cached_trace_colors_version);
-  RecolorSavedFullOverviewPyramids();
+  op_category_coloring_enabled_ = enabled;
+  if (op_name_to_category_.empty()) {
+    return;
+  }
+  ApplyOpCategoryColoringChange();
 }
 
-void Timeline::BorrowOverviewMipPyramids() {
+void Timeline::SetOpNameCategories(
+    absl::flat_hash_map<std::string, OpCategory> op_name_to_category) {
+  if (op_name_to_category_ == op_name_to_category) {
+    return;
+  }
+  op_name_to_category_ = std::move(op_name_to_category);
+  if (op_category_coloring_enabled_) {
+    ApplyOpCategoryColoringChange();
+  }
+}
+
+void Timeline::RebuildEntryColors(ColorRecolorScope scope) {
+  if (scope == ColorRecolorScope::kAllTracks ||
+      internal::IsXlaOpsGroup(mip_local_color_lut_group_)) {
+    mip_local_color_lut_group_ = nullptr;
+  }
+  BuildEntryAndGroupAccentColors(
+      timeline_data_, palette_, IsOpCategoryColoringActive(),
+      op_name_to_category_, op_category_version_,
+      /*xla_ops_only=*/scope == ColorRecolorScope::kXlaOpsOnly, entry_colors_,
+      xla_ops_entry_colors_, group_accent_colors_, cached_trace_colors_version_,
+      cached_op_category_version_, cached_palette_op_category_version_);
+}
+
+std::optional<Timeline::ColorRecolorScope>
+Timeline::RecolorSavedFullOverviewIfNeeded() {
+  if (!saved_full_overview_.has_value()) {
+    return std::nullopt;
+  }
+  const bool saved_trace_stale =
+      saved_full_overview_->cached_trace_colors_version !=
+          palette_.GetTraceVersion() ||
+      saved_full_overview_->entry_colors.size() !=
+          ExpectedEntryColorsSize(saved_full_overview_->data) ||
+      saved_full_overview_->group_accent_colors.size() !=
+          saved_full_overview_->data.groups.size();
+  const bool saved_op_category_stale =
+      saved_full_overview_->cached_op_category_version !=
+          op_category_version_ ||
+      IsOpCategoryPaletteVersionStale(
+          saved_full_overview_->cached_palette_op_category_version);
+  if (!saved_trace_stale && !saved_op_category_stale) {
+    return std::nullopt;
+  }
+  const ColorRecolorScope scope = saved_trace_stale
+                                      ? ColorRecolorScope::kAllTracks
+                                      : ColorRecolorScope::kXlaOpsOnly;
+  BuildEntryAndGroupAccentColors(
+      saved_full_overview_->data, palette_, IsOpCategoryColoringActive(),
+      op_name_to_category_, op_category_version_,
+      /*xla_ops_only=*/scope == ColorRecolorScope::kXlaOpsOnly,
+      saved_full_overview_->entry_colors,
+      saved_full_overview_->xla_ops_entry_colors,
+      saved_full_overview_->group_accent_colors,
+      saved_full_overview_->cached_trace_colors_version,
+      saved_full_overview_->cached_op_category_version,
+      saved_full_overview_->cached_palette_op_category_version);
+  RecolorSavedFullOverviewPyramids(scope);
+  return scope;
+}
+
+void Timeline::BorrowOverviewMipPyramids(ColorRecolorScope scope) {
   if (!saved_full_overview_.has_value() || !has_active_track_filter_) {
     return;
   }
-  RecolorSavedFullOverviewIfNeeded();
+  if (RecolorSavedFullOverviewIfNeeded() == ColorRecolorScope::kAllTracks) {
+    scope = ColorRecolorScope::kAllTracks;
+  }
   const int num_levels = static_cast<int>(level_mip_pyramids_.size());
   const FlameChartTimelineData& saved_data = saved_full_overview_->data;
   const std::vector<LevelMipPyramid>& saved_pyramids =
@@ -4224,6 +4382,10 @@ void Timeline::BorrowOverviewMipPyramids() {
   for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
     const Group& group = timeline_data_.groups[i];
     if (!is_borrowable_leaf_flame_group(group)) {
+      continue;
+    }
+    if (scope == ColorRecolorScope::kXlaOpsOnly &&
+        !internal::IsXlaOpsGroup(&group)) {
       continue;
     }
     if ((group.pid != 0 || group.tid != 0) &&
@@ -4451,7 +4613,8 @@ size_t FlameChartTimelineData::ApproximateAllocatedBytes() const {
 size_t Timeline::EstimateRetainedEntryBytes() const {
   const uint64_t total =
       static_cast<uint64_t>(timeline_data_.ApproximateAllocatedBytes()) +
-      VectorAllocatedBytes(entry_colors_);
+      VectorAllocatedBytes(entry_colors_) +
+      VectorAllocatedBytes(xla_ops_entry_colors_);
   return static_cast<size_t>(
       std::min<uint64_t>(total, std::numeric_limits<size_t>::max()));
 }
@@ -4662,9 +4825,14 @@ bool Timeline::RestoreSavedFullOverview() {
   timeline_data_.RebuildLevelToGroupIndex();
   RestoreScrollAnchorForReload(scroll_anchor);
   entry_colors_ = std::move(saved_full_overview_->entry_colors);
+  xla_ops_entry_colors_ = std::move(saved_full_overview_->xla_ops_entry_colors);
   group_accent_colors_ = std::move(saved_full_overview_->group_accent_colors);
   cached_trace_colors_version_ =
       saved_full_overview_->cached_trace_colors_version;
+  cached_op_category_version_ =
+      saved_full_overview_->cached_op_category_version;
+  cached_palette_op_category_version_ =
+      saved_full_overview_->cached_palette_op_category_version;
   counter_track_colors_dirty_ = true;
   level_mip_pyramids_ = std::move(saved_full_overview_->level_mip_pyramids);
   process_utilization_pyramids_ =
@@ -4730,7 +4898,7 @@ bool Timeline::RestoreSavedFullOverview() {
     } else {
       ClearRefetchTrackingState();
     }
-    if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
+    if (IsEntryColorsCacheStale()) {
       RefreshMipAndEntryColorsOnPaletteChange();
     } else {
       UploadGpuFlameInstances();
@@ -4769,9 +4937,7 @@ void Timeline::FailPendingRefetch() {
 }
 
 ImU32 Timeline::GetEventColor(const Group* group, int event_index) const {
-  return internal::EventColorLookup(timeline_data_, entry_colors_,
-                                    cached_trace_colors_version_,
-                                    palette_)(group, event_index);
+  return MakeEventColorLookup()(group, event_index);
 }
 
 ImU32 Timeline::GetEventColor(int event_index) const {
@@ -4909,6 +5075,9 @@ void Timeline::ResetForNewDataset(TrackStateReset track_state) {
   sticky_offset_ = 0.0f;
   // Draw() only rebuilds colors when the entry count changes.
   entry_colors_.clear();
+  internal::ReleaseContainer(xla_ops_entry_colors_);
+  op_name_to_category_.clear();
+  ++op_category_version_;
   group_accent_colors_.clear();
   counter_track_colors_.clear();
   copied_track_group_index_ = -1;
@@ -4946,8 +5115,10 @@ void Timeline::Draw() {
       !timeline_data_.interned_string_pool.empty()
           ? timeline_data_.interned_string_pool.size()
           : timeline_data_.entry_names.size();
-  if (cached_trace_colors_version_ != palette_.GetTraceVersion() ||
+  if (IsEntryColorsCacheStale() ||
       entry_colors_.size() != expected_colors_size ||
+      (IsOpCategoryColoringActive() &&
+       xla_ops_entry_colors_.size() != expected_colors_size) ||
       group_accent_colors_.size() != timeline_data_.groups.size()) {
     RefreshMipAndEntryColorsOnPaletteChange();
   }
@@ -8695,8 +8866,7 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
   const Microseconds visible_start = visible_range().start();
   const Microseconds visible_end = visible_range().end();
   const size_t total_events = timeline_data_.total_events();
-  const internal::EventColorLookup color_lookup(
-      timeline_data_, entry_colors_, cached_trace_colors_version_, palette_);
+  const internal::EventColorLookup color_lookup = MakeEventColorLookup();
   for (int level = start_level; level < end_level; ++level) {
     const Group* const grp = timeline_data_.FindGroupForLevel(level);
     if (px_per_time_unit_val > 0.0 && level >= 0 &&

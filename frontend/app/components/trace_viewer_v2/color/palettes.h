@@ -6,6 +6,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/color/op_category_colors.h"
 
 namespace traceviewer {
 
@@ -96,6 +97,10 @@ inline const absl::flat_hash_map<std::string, ColorPalette::Preset>
                              0xFF164BCB, 0xFF0089B5, 0xFF009985},
              .hlo_producer_arrow = 0xFF98A12A,  // cyan #2AA198
              .hlo_consumer_arrow = 0xFF164BCB,  // orange #CB4B16
+             // Explicit override: Solarized Dark's muted `on_surface` (#839496)
+             // falls back to `inverse_on_surface` (#002b36), which reaches
+             // WCAG AA (>= 4.5:1) against the light category shades.
+             .op_category_colors = kLightOpCategoryColors,
          }},
         {"Solarized Light",
          {
@@ -117,6 +122,10 @@ inline const absl::flat_hash_map<std::string, ColorPalette::Preset>
                              0xFF164BCB, 0xFF0089B5, 0xFF009985},
              .hlo_producer_arrow = 0xFF98A12A,  // cyan #2AA198
              .hlo_consumer_arrow = 0xFF164BCB,  // orange #CB4B16
+             // Explicit override: Solarized Light's muted `on_surface`
+             // (#657b83) falls back to `inverse_on_surface` (#fdf6e3), which
+             // reaches WCAG AA (>= 4.5:1) against the dark category shades.
+             .op_category_colors = kDarkOpCategoryColors,
          }},
         {"Catapult",
          {

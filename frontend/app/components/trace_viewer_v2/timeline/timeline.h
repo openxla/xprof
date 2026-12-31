@@ -35,6 +35,7 @@
 #include "frontend/app/components/trace_viewer_v2/animation.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
 #include "frontend/app/components/trace_viewer_v2/color/counter_colors.h"
+#include "frontend/app/components/trace_viewer_v2/color/op_category_colors.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/expanded_state_key.h"  // IWYU pragma: export
@@ -1750,6 +1751,28 @@ class Timeline {
     return dependencies_.consumer_indices;
   }
 
+  // Enables or disables semantic op-category coloring on `XLA Ops` tracks.
+  // Off by default; falls back to name-hash coloring whenever no op-name
+  // categories are loaded.
+  void SetOpCategoryColoringEnabled(bool enabled);
+  bool op_category_coloring_enabled() const {
+    return op_category_coloring_enabled_;
+  }
+
+  // Replaces the HLO op-name to semantic category mapping used on `XLA Ops`
+  // tracks when op-category coloring is enabled. When a non-empty map is
+  // loaded, `XLA Ops` events whose names are absent from the map resolve to
+  // `OpCategory::kOther`. Passing an empty map falls back to name-hash
+  // coloring for all tracks.
+  void SetOpNameCategories(
+      absl::flat_hash_map<std::string, OpCategory> op_name_to_category);
+
+  // Returns true when op-category coloring is both enabled and backed by a
+  // non-empty op-name mapping.
+  bool IsOpCategoryColoringActive() const {
+    return op_category_coloring_enabled_ && !op_name_to_category_.empty();
+  }
+
   void set_panning_speed(float speed) { panning_speed_ = speed; }
   float panning_speed() const { return panning_speed_; }
 
@@ -2274,6 +2297,18 @@ class Timeline {
     }
   }
   void build_level_mip_pyramids_for_test() { BuildLevelMipPyramids(); }
+  size_t xla_ops_entry_colors_size_for_test() const {
+    return xla_ops_entry_colors_.size();
+  }
+  ImU32 event_color_for_test(const Group* group, int event_index) const {
+    return GetEventColor(group, event_index);
+  }
+  bool is_entry_colors_cache_stale_for_test() const {
+    return IsEntryColorsCacheStale();
+  }
+  void refresh_mip_and_entry_colors_on_palette_change_for_test() {
+    RefreshMipAndEntryColorsOnPaletteChange();
+  }
   size_t mip_local_color_lut_capacity_for_test() const {
     return mip_local_color_lut_.capacity();
   }
@@ -2927,6 +2962,11 @@ class Timeline {
   // unit changed since they were last computed.
   void RebuildCounterTrackColorsIfNeeded();
 
+  enum class ColorRecolorScope {
+    kAllTracks,
+    kXlaOpsOnly,
+  };
+
   // Updates entry, group accent, and MIP tile colors after a palette change
   // without uploading GPU flame instances or discarding pre-compaction MIP or
   // utilization pyramids.
@@ -2934,15 +2974,17 @@ class Timeline {
 
   // Recolors `saved_full_overview_` in place if its cached palette version is
   // stale, marking its cached GPU flame instances dirty for upload on restore.
-  void RecolorSavedFullOverviewIfNeeded();
+  // Returns the scope recolored, or `std::nullopt` if already up to date.
+  std::optional<ColorRecolorScope> RecolorSavedFullOverviewIfNeeded();
 
   // Rebuilds or recolors `saved_full_overview_->level_mip_pyramids` against
   // the refreshed `saved_full_overview_->entry_colors` and current palette.
-  void RecolorSavedFullOverviewPyramids();
+  void RecolorSavedFullOverviewPyramids(ColorRecolorScope scope);
 
   // Borrows overview MIP pyramids (and accent colors for unloaded tracks) from
   // `saved_full_overview_` when track filtering skips non-active flame groups.
-  void BorrowOverviewMipPyramids();
+  void BorrowOverviewMipPyramids(
+      ColorRecolorScope scope = ColorRecolorScope::kAllTracks);
 
   // Updates entry, group accent, MIP tile, and GPU flame colors after a palette
   // change without discarding pre-compaction MIP or utilization pyramids.
@@ -3368,7 +3410,32 @@ class Timeline {
   // Helper to calculate the timeline area.
   ImRect GetTimelineArea() const;
 
-  void RebuildEntryColors();
+  bool IsOpCategoryPaletteVersionStale(
+      uint64_t cached_palette_op_category_version) const {
+    return IsOpCategoryColoringActive() &&
+           cached_palette_op_category_version !=
+               palette_.GetOpCategoryVersion();
+  }
+
+  bool IsTraceColorsCacheStale() const {
+    return cached_trace_colors_version_ != palette_.GetTraceVersion();
+  }
+
+  bool IsOpCategoryColorsCacheStale() const {
+    return cached_op_category_version_ != op_category_version_ ||
+           IsOpCategoryPaletteVersionStale(
+               cached_palette_op_category_version_);
+  }
+
+  bool IsEntryColorsCacheStale() const {
+    return IsTraceColorsCacheStale() || IsOpCategoryColorsCacheStale();
+  }
+
+  void ApplyOpCategoryColoringChange();
+  internal::EventColorLookup MakeEventColorLookup() const;
+
+  void RebuildEntryColors(
+      ColorRecolorScope scope = ColorRecolorScope::kAllTracks);
   bool ShouldEagerlyBuildMipPyramids() const;
   void BuildLevelMipPyramids();
   // Returns the 0-based offset within `events` at or after which a rect can
@@ -3501,11 +3568,21 @@ class Timeline {
 
   FlameChartTimelineData timeline_data_;
   std::vector<ImU32> entry_colors_;
+  // Interned-name color table for `XLA Ops` tracks when op-category coloring
+  // is active; empty (0 bytes) when disabled or when no op categories are
+  // loaded. Indexed identically to `entry_colors_`.
+  std::vector<ImU32> xla_ops_entry_colors_;
   // The dominant event color of each flame track, indexed by group index, or 0
   // if the track has no events (or is not a flame track). Rebuilt together
   // with `entry_colors_`.
   std::vector<ImU32> group_accent_colors_;
   uint64_t cached_trace_colors_version_ = std::numeric_limits<uint64_t>::max();
+  bool op_category_coloring_enabled_ = false;
+  absl::flat_hash_map<std::string, OpCategory> op_name_to_category_;
+  uint64_t op_category_version_ = 0;
+  uint64_t cached_op_category_version_ = std::numeric_limits<uint64_t>::max();
+  uint64_t cached_palette_op_category_version_ =
+      std::numeric_limits<uint64_t>::max();
   // The colors of each counter track of a unitless (static kernel schedule)
   // trace, indexed by group index; `std::nullopt` for other tracks. Empty on a
   // time axis. See GetCounterTrackColors().
@@ -3633,6 +3710,10 @@ class Timeline {
   const Group* mip_local_color_lut_group_ = nullptr;
   uint64_t mip_local_color_lut_palette_version_ =
       std::numeric_limits<uint64_t>::max();
+  uint64_t mip_local_color_lut_op_category_version_ =
+      std::numeric_limits<uint64_t>::max();
+  uint64_t mip_local_color_lut_palette_op_category_version_ =
+      std::numeric_limits<uint64_t>::max();
 
   struct MipColorLookupOptions {
     bool can_use_group_names = false;
@@ -3725,6 +3806,7 @@ class Timeline {
   absl::Span<const ImU32> EnsureMipLocalColorLut(
       const MipColorLookupOptions& options);
   void ClearZoomMipCache();
+  void ClearZoomMipCacheForXlaOps();
   // Context for scanning packed level columns and resolving colors when
   // building static or zoom-chunk MIP tiles.
   struct MipLevelScanContext {
@@ -3850,8 +3932,12 @@ class Timeline {
   struct SavedFullOverview {
     FlameChartTimelineData data;
     std::vector<ImU32> entry_colors;
+    std::vector<ImU32> xla_ops_entry_colors;
     std::vector<ImU32> group_accent_colors;
     uint64_t cached_trace_colors_version = std::numeric_limits<uint64_t>::max();
+    uint64_t cached_op_category_version = std::numeric_limits<uint64_t>::max();
+    uint64_t cached_palette_op_category_version =
+        std::numeric_limits<uint64_t>::max();
     std::vector<LevelMipPyramid> level_mip_pyramids;
     std::vector<ProcessUtilizationPyramid> process_utilization_pyramids;
     bool process_utilization_all_built = false;

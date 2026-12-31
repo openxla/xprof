@@ -32,14 +32,24 @@ ColorPalette& ColorPalette::operator=(const ColorPalette::Preset& preset) {
   has_custom_trace_colors_ = false;
   precomputed_on_surface_ = preset.on_surface;
   precomputed_inverse_on_surface_ = preset.inverse_on_surface;
+  is_dark_background_ = IsDarkPaletteBackground(preset.background);
+  const OpCategoryColorTable& default_op_category_colors =
+      GetDefaultOpCategoryColors(preset.background);
+  has_explicit_op_category_colors_ = preset.op_category_colors.has_value();
+  op_category_colors_ =
+      preset.op_category_colors.value_or(default_op_category_colors);
   version_++;
   trace_version_++;
   flow_version_++;
+  op_category_version_++;
   return *this;
 }
 
 ColorPalette::ColorPalette(const ColorPalette::Preset& preset_palette)
-    : version_(0), trace_version_(0), flow_version_(0) {
+    : version_(0),
+      trace_version_(0),
+      flow_version_(0),
+      op_category_version_(0) {
   *this = preset_palette;
 }
 
@@ -91,6 +101,15 @@ absl::Status ColorPalette::SetColor(ColorPalette::Key key, ImU32 color) {
     precomputed_on_surface_ = color;
   } else if (key == Key::kInverseOnSurface) {
     precomputed_inverse_on_surface_ = color;
+  } else if (key == Key::kBackground) {
+    is_dark_background_ = IsDarkPaletteBackground(color);
+    if (!has_explicit_op_category_colors_) {
+      const OpCategoryColorTable& updated = GetDefaultOpCategoryColors(color);
+      if (op_category_colors_ != updated) {
+        op_category_colors_ = updated;
+        op_category_version_++;
+      }
+    }
   }
   version_++;
   return absl::OkStatus();

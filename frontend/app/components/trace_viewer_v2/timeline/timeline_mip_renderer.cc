@@ -1686,6 +1686,7 @@ CompactionKeptEntries CollectCompactionKeptEntries(
 
 void CompactDenseAndPackedColumns(FlameChartTimelineData& data,
                                   std::vector<ImU32>& entry_colors,
+                                  std::vector<ImU32>& xla_ops_entry_colors,
                                   const EntryBitset& kept_bits, size_t old_n,
                                   size_t new_n) {
   auto compact_vec = [&](auto& vec) {
@@ -1720,6 +1721,7 @@ void CompactDenseAndPackedColumns(FlameChartTimelineData& data,
   compact_packed_col(data.packed_total_ps_);
   if (data.interned_string_pool.empty()) {
     compact_vec(entry_colors);
+    compact_vec(xla_ops_entry_colors);
   }
 }
 
@@ -2193,7 +2195,7 @@ void AccumulateProcessUtilizationPackedFastPath(
 
 }  // namespace
 
-void Timeline::RecolorSavedFullOverviewPyramids() {
+void Timeline::RecolorSavedFullOverviewPyramids(ColorRecolorScope scope) {
   if (!saved_full_overview_.has_value()) {
     return;
   }
@@ -2206,13 +2208,27 @@ void Timeline::RecolorSavedFullOverviewPyramids() {
   DCHECK_EQ(pyramids.size(), static_cast<size_t>(num_levels));
   const bool contiguous = data.HasContiguousLevelOrder();
   const ImU32 default_trace_color = DefaultTraceColor(palette_);
+  const internal::OpCategoryColorContext saved_op_category_ctx{
+      .xla_ops_entry_colors = &saved_full_overview_->xla_ops_entry_colors,
+      .op_name_to_category = &op_name_to_category_,
+      .active = IsOpCategoryColoringActive(),
+      .version_matches =
+          saved_full_overview_->cached_op_category_version ==
+              op_category_version_ &&
+          !IsOpCategoryPaletteVersionStale(
+              saved_full_overview_->cached_palette_op_category_version),
+  };
   const internal::EventColorLookup lookup_saved_color(
-      data, colors, saved_full_overview_->cached_trace_colors_version,
-      palette_);
+      data, colors, saved_full_overview_->cached_trace_colors_version, palette_,
+      saved_op_category_ctx);
 
   for (int lvl = 0; lvl < num_levels; ++lvl) {
     LevelMipPyramid& pyr = pyramids[lvl];
     const Group* const grp = data.FindGroupForLevel(lvl);
+    if (scope == ColorRecolorScope::kXlaOpsOnly &&
+        !internal::IsXlaOpsGroup(grp)) {
+      continue;
+    }
     if (pyr.raw_events_compacted) {
       RecolorCompactedPyramidTiles(
           data, grp, accents, default_trace_color,
@@ -2265,17 +2281,37 @@ bool Timeline::ShouldEagerlyBuildMipPyramids() const {
 }
 
 void Timeline::RecolorMipAndEntryColorsOnPaletteChange() {
-  ClearZoomMipCache();
-  RebuildEntryColors();
-  RecolorSavedFullOverviewIfNeeded();
+  const size_t expected_colors_size =
+      !timeline_data_.interned_string_pool.empty()
+          ? timeline_data_.interned_string_pool.size()
+          : timeline_data_.entry_names.size();
+  const bool live_trace_colors_stale =
+      IsTraceColorsCacheStale() ||
+      entry_colors_.size() != expected_colors_size ||
+      group_accent_colors_.size() != timeline_data_.groups.size();
+  const ColorRecolorScope scope = live_trace_colors_stale
+                                      ? ColorRecolorScope::kAllTracks
+                                      : ColorRecolorScope::kXlaOpsOnly;
+  if (scope == ColorRecolorScope::kAllTracks) {
+    ClearZoomMipCache();
+  } else {
+    ClearZoomMipCacheForXlaOps();
+  }
+  RebuildEntryColors(scope);
+  const std::optional<ColorRecolorScope> saved_recolor_scope =
+      RecolorSavedFullOverviewIfNeeded();
   const int num_levels = timeline_data_.total_levels();
   const bool eager_build = ShouldEagerlyBuildMipPyramids();
   level_mip_pyramids_.resize(num_levels);
   const ImU32 default_trace_color = DefaultTraceColor(palette_);
   for (int lvl = 0; lvl < num_levels; ++lvl) {
+    const Group* const grp = timeline_data_.FindGroupForLevel(lvl);
+    if (scope == ColorRecolorScope::kXlaOpsOnly &&
+        !internal::IsXlaOpsGroup(grp)) {
+      continue;
+    }
     LevelMipPyramid& pyr = level_mip_pyramids_[lvl];
     if (pyr.raw_events_compacted) {
-      const Group* const grp = timeline_data_.FindGroupForLevel(lvl);
       RecolorCompactedPyramidTiles(
           timeline_data_, grp, group_accent_colors_, default_trace_color,
           /*reset_gpu_offsets=*/false,
@@ -2286,7 +2322,12 @@ void Timeline::RecolorMipAndEntryColorsOnPaletteChange() {
                                    /*force_coarse_downscale=*/pyr.has_pyramid);
     }
   }
-  BorrowOverviewMipPyramids();
+  const ColorRecolorScope borrow_scope =
+      (scope == ColorRecolorScope::kAllTracks ||
+       saved_recolor_scope == ColorRecolorScope::kAllTracks)
+          ? ColorRecolorScope::kAllTracks
+          : ColorRecolorScope::kXlaOpsOnly;
+  BorrowOverviewMipPyramids(borrow_scope);
 }
 
 void Timeline::RefreshMipAndEntryColorsOnPaletteChange() {
@@ -2345,6 +2386,29 @@ void Timeline::ClearZoomMipCache() {
   internal::ReleaseContainer(zoom_visible_tiles_scratch_);
 }
 
+void Timeline::ClearZoomMipCacheForXlaOps() {
+  for (auto it = zoom_mip_map_.begin(); it != zoom_mip_map_.end();) {
+    if (internal::IsXlaOpsGroup(timeline_data_.FindGroupForLevel(it->first.lvl))) {
+      const size_t entry_bytes = it->second->ByteFootprint();
+      zoom_mip_cached_bytes_ = zoom_mip_cached_bytes_ >= entry_bytes
+                                   ? zoom_mip_cached_bytes_ - entry_bytes
+                                   : 0;
+      zoom_mip_lru_.erase(it->second);
+      zoom_mip_map_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = zoom_mip_oversized_keys_.begin();
+       it != zoom_mip_oversized_keys_.end();) {
+    if (internal::IsXlaOpsGroup(timeline_data_.FindGroupForLevel(it->lvl))) {
+      zoom_mip_oversized_keys_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+}
+
 absl::Span<const ImU32> Timeline::EnsureMipLocalColorLut(
     const MipColorLookupOptions& options) {
   if (!options.can_use_group_names || options.wide_names ||
@@ -2352,14 +2416,24 @@ absl::Span<const ImU32> Timeline::EnsureMipLocalColorLut(
     return {};
   }
   const uint64_t palette_version = palette_.GetTraceVersion();
+  const bool is_xla_ops = internal::IsXlaOpsGroup(options.group);
+  const bool use_xla_ops_colors = IsOpCategoryColoringActive() && is_xla_ops;
+  const uint64_t local_op_category_version =
+      is_xla_ops ? op_category_version_ : 0;
+  const uint64_t palette_op_category_version =
+      use_xla_ops_colors ? palette_.GetOpCategoryVersion() : 0;
   if (mip_local_color_lut_group_ == options.group &&
       mip_local_color_lut_palette_version_ == palette_version &&
+      mip_local_color_lut_op_category_version_ == local_op_category_version &&
+      mip_local_color_lut_palette_op_category_version_ ==
+          palette_op_category_version &&
       mip_local_color_lut_.size() == options.group->local_name_ids.size()) {
     return absl::MakeConstSpan(mip_local_color_lut_);
   }
   const absl::Span<const uint32_t> local_names =
       absl::MakeConstSpan(options.group->local_name_ids);
-  const absl::Span<const ImU32> colors = absl::MakeConstSpan(entry_colors_);
+  const absl::Span<const ImU32> colors = absl::MakeConstSpan(
+      use_xla_ops_colors ? xla_ops_entry_colors_ : entry_colors_);
   mip_local_color_lut_.resize(local_names.size());
   for (size_t k = 0; k < local_names.size(); ++k) {
     const uint32_t gid = local_names[k];
@@ -2367,6 +2441,9 @@ absl::Span<const ImU32> Timeline::EnsureMipLocalColorLut(
   }
   mip_local_color_lut_group_ = options.group;
   mip_local_color_lut_palette_version_ = palette_version;
+  mip_local_color_lut_op_category_version_ = local_op_category_version;
+  mip_local_color_lut_palette_op_category_version_ =
+      palette_op_category_version;
   return absl::MakeConstSpan(mip_local_color_lut_);
 }
 
@@ -2374,10 +2451,15 @@ Timeline::MipLevelScanContext Timeline::MakeMipLevelScanContext(
     int lvl, const Group* absl_nullable lvl_group, size_t scan_begin,
     const LevelMipPyramid& pyramid) {
   DCHECK_GE(lvl, 0);
+  const bool use_xla_ops_colors =
+      IsOpCategoryColoringActive() && internal::IsXlaOpsGroup(lvl_group);
   const bool trace_colors_match =
-      cached_trace_colors_version_ == palette_.GetTraceVersion();
+      !IsTraceColorsCacheStale() &&
+      (!use_xla_ops_colors || !IsOpCategoryColorsCacheStale());
+  const std::vector<ImU32>& active_colors =
+      use_xla_ops_colors ? xla_ops_entry_colors_ : entry_colors_;
   const bool can_use_group_names = CanUseCompactGroupNames(
-      timeline_data_, lvl_group, trace_colors_match, entry_colors_);
+      timeline_data_, lvl_group, trace_colors_match, active_colors);
   const bool wide_names = can_use_group_names && lvl_group->wide_name_ids;
   const absl::Span<const ImU32> local_color_lut =
       EnsureMipLocalColorLut(MipColorLookupOptions{
@@ -2404,7 +2486,7 @@ Timeline::MipLevelScanContext Timeline::MakeMipLevelScanContext(
               ? timeline_data_.level_offsets[lvl_group->start_level]
               : 0,
       .group_name_offset = can_use_group_names ? lvl_group->name_offset : 0,
-      .colors = entry_colors_,
+      .colors = active_colors,
       .local_color_lut = local_color_lut,
   };
 }
@@ -3044,8 +3126,9 @@ bool Timeline::CompactTimelineDataToMipOverviewInternal(
   if (!process_utilization_all_built_) {
     BuildProcessUtilizationPyramids();
   }
-  CompactDenseAndPackedColumns(timeline_data_, entry_colors_, kept.kept_bits,
-                               old_n, remapper.new_n);
+  CompactDenseAndPackedColumns(timeline_data_, entry_colors_,
+                               xla_ops_entry_colors_, kept.kept_bits, old_n,
+                               remapper.new_n);
   CompactSparseMetadataAndRuns(timeline_data_, remapper);
   CompactGroupCompactNames(timeline_data_, kept.kept_bits, old_n,
                            remapper.new_n);
@@ -3986,8 +4069,7 @@ Timeline::DynamicGpuHoveredEvent Timeline::CollectDynamicGpuLevelInstances(
 
   const double subpixel_limit = 0.5 / request.px_per_time_unit;
   const size_t total_events = timeline_data_.total_events();
-  const internal::EventColorLookup color_lookup(
-      timeline_data_, entry_colors_, cached_trace_colors_version_, palette_);
+  const internal::EventColorLookup color_lookup = MakeEventColorLookup();
   const bool is_contiguous = request.events.is_contiguous();
   const size_t base = is_contiguous ? request.events.start_index() : 0;
   const bool can_gallop = CanGallopLevel(request.global_level, request.events);

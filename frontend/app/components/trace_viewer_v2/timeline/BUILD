@@ -344,6 +344,20 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "timeline_op_category_test",
+    srcs = ["timeline_op_category_test.cc"],
+    deps = [
+        ":constants",
+        ":timeline",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_googletest//:gtest_main",
+        "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+    ],
+)
+
 wasm_cc_library(
     name = "saved_expanded_states",
     srcs = ["saved_expanded_states.cc"],

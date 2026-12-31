@@ -16756,6 +16756,70 @@ TEST_F(TimelineMultiSelectClickTest,
   EXPECT_THAT(SelectedEvents(), ElementsAre(0, 2, 4, 6, 8, 10));
 }
 
+TEST_F(TimelineMultiSelectClickTest, JumpToEventReplacesMultiSelection) {
+  SetSelectedEventIndices(timeline_, {0, 1});
+  timeline_.ZoomEvent(1);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+
+  SetSelectedEventIndices(timeline_, {0, 1});
+  timeline_.RevealEvent(1);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+
+  // The next Ctrl+Click extends the event that was jumped to.
+  timeline_.SetVisibleRange({0.0, 165.5});
+  SimulateFrame();
+  ClickEventWithKey(2, ImGuiMod_Ctrl);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(1, 2));
+}
+
+TEST_F(TimelineMultiSelectClickTest, JumpFindsShortEventAtNewIndex) {
+  // The events are closer to each other than the timestamp tolerance.
+  timeline_.SetTimelineData(CreateTimelineData(
+      {{.name = "op", .start_time = 100.0, .total_time = 0.1, .level = 0},
+       {.name = "op", .start_time = 100.2, .total_time = 0.1, .level = 0},
+       {.name = "op", .start_time = 100.4, .total_time = 0.1, .level = 0}}));
+
+  // The event had another index before the data was replaced.
+  timeline_.RevealEvent(/*index=*/0, "op", /*start_us=*/100.2,
+                        /*duration_us=*/0.1);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+
+  // Rounded timestamps still match approximately.
+  timeline_.RevealEvent(/*index=*/2, "op", /*start_us=*/100.5,
+                        /*duration_us=*/0.0);
+  EXPECT_EQ(timeline_.selected_event_index(), 2);
+}
+
+TEST_F(TimelineMultiSelectClickTest, JumpToInstantEventWithoutDuration) {
+  FlameChartTimelineData data = CreateTimelineData(
+      {{.name = "op", .start_time = 100.0, .total_time = 5.0, .level = 0},
+       {.name = "marker",
+        .start_time = 500.0,
+        .total_time = std::numeric_limits<double>::quiet_NaN(),
+        .level = 0}});
+  timeline_.SetTimelineData(std::move(data));
+
+  timeline_.ZoomEvent(1);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 500.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().duration(),
+                   kEventNavigationMinDurationMicros);
+
+  // The metrics describe the event with a duration of 0.
+  timeline_.RevealEvent(0);
+  timeline_.RevealEvent(/*index=*/1, "marker", /*start_us=*/500.0,
+                        /*duration_us=*/0.0);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+
+  // Non-finite start timestamps must not match any event.
+  timeline_.RevealEvent(0);
+  timeline_.RevealEvent(/*index=*/1, "marker",
+                        /*start_us=*/std::numeric_limits<double>::quiet_NaN(),
+                        /*duration_us=*/0.0);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
 // The metrics of a multi-selection of events that share a few names.
 class SelectionMetricsTest : public RealTimelineImGuiFixture {
  protected:

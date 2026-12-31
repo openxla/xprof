@@ -3513,6 +3513,16 @@ class Timeline {
       const std::optional<OverlayPillHitTarget>& edit_target);
   void EmitEditAnnotationLabel(const OverlayPillHitTarget& target) const;
 
+  // Clears multi-selected events and counter points.
+  void ClearMultiSelection() {
+    selected_event_indices_.clear();
+    selected_counter_points_.clear();
+  }
+
+  // Switches selection to `event_index` and prepares scroll/track expansion
+  // for RevealEvent/ZoomEvent navigation.
+  void SelectSingleEventForNavigation(int event_index);
+
   // Returns true if `event_index` should draw a selection outline given its
   // clipped on-screen `width`. Single-selected events are always outlined;
   // multi-selected events are outlined when instant or at least

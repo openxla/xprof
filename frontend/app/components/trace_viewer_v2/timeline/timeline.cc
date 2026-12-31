@@ -6952,11 +6952,7 @@ void Timeline::RevealEvent(int event_index) {
       !AreViewRangesClose(*target_range, observed_view_)) {
     FlushObservedViewIfSettled();
   }
-  pending_counter_reveal_.reset();
-  SetSelectedEventIndex(event_index);
-  ClearCounterSelection();
-  event_index_to_scroll_to_ = event_index;
-  ExpandRelatedTracks(event_index);
+  SelectSingleEventForNavigation(event_index);
 
   if (target_range.has_value()) {
     SetVisibleRange(*target_range, /*animate=*/true);
@@ -6965,11 +6961,24 @@ void Timeline::RevealEvent(int event_index) {
   EmitEventSelected(event_index);
 }
 
+void Timeline::SelectSingleEventForNavigation(int event_index) {
+  pending_counter_reveal_.reset();
+  ClearMultiSelection();
+  SetSelectedEventIndex(event_index);
+  ClearCounterSelection();
+  event_index_to_scroll_to_ = event_index;
+  ExpandRelatedTracks(event_index);
+}
+
 void Timeline::RevealEvent(int index, absl::string_view name,
                            Microseconds start_us, Microseconds duration_us) {
   // Tolerance in microseconds to accommodate floating-point conversion jitter
   // across the JavaScript/WASM boundary (e.g. double precision differences).
   constexpr Microseconds kTimestampToleranceUs = 1.0;
+  // Tried first: short events with the same name can be less than
+  // `kTimestampToleranceUs` apart, and `index` can be from before a data
+  // update.
+  constexpr Microseconds kExactTimestampToleranceUs = 0.001;
   // Per-level candidate cap for the second look at levels where the default cap
   // of `FindEventByIdentity` hid a match.
   constexpr size_t kMaxFallbackCandidatesPerLevel = 4096;
@@ -7020,17 +7029,28 @@ void Timeline::RevealEvent(int index, absl::string_view name,
     return result.first_match_index;
   };
 
+  const bool can_use_index =
+      timeline_data_.all_levels_start_sorted &&
+      timeline_data_.total_levels() > 0 &&
+      (timeline_data_.HasContiguousLevelOrder() ||
+       (timeline_data_.level_event_indices.size() ==
+            timeline_data_.total_events() &&
+        timeline_data_.level_offsets.back() == timeline_data_.total_events()));
+
   int target_index = -1;
-  if (matches_at(index, kTimestampToleranceUs)) {
+  if (matches_at(index, kExactTimestampToleranceUs)) {
     target_index = index;
-  } else {
+  } else if (can_use_index) {
     // Try tight tolerance across both primary and alternate instant-event
-    // identities first so a nearby short slice cannot shadow an exact instant
-    // event at `start_us` and busy levels do not overflow the candidate cap.
-    target_index = find_by_identity(identity, kEventIdentityToleranceUs);
+    // identities first so a nearby short slice or stale index cannot shadow an
+    // exact match, and busy levels do not overflow the candidate cap.
+    target_index = find_by_identity(identity, kExactTimestampToleranceUs);
     if (target_index == -1 && alternate_identity.has_value()) {
       target_index =
-          find_by_identity(*alternate_identity, kEventIdentityToleranceUs);
+          find_by_identity(*alternate_identity, kExactTimestampToleranceUs);
+    }
+    if (target_index == -1 && matches_at(index, kTimestampToleranceUs)) {
+      target_index = index;
     }
     if (target_index == -1) {
       target_index = find_by_identity(identity, kTimestampToleranceUs);
@@ -7039,31 +7059,30 @@ void Timeline::RevealEvent(int index, absl::string_view name,
       target_index =
           find_by_identity(*alternate_identity, kTimestampToleranceUs);
     }
-
-    const bool has_level_index =
-        timeline_data_.total_levels() > 0 &&
-        (timeline_data_.HasContiguousLevelOrder() ||
-         (timeline_data_.level_event_indices.size() ==
-              timeline_data_.total_events() &&
-          timeline_data_.level_offsets.back() ==
-              timeline_data_.total_events()));
-    if (target_index == -1 &&
-        !(timeline_data_.all_levels_start_sorted && has_level_index)) {
-      // Fallback for unsorted or unindexed data that FindEventByIdentity
-      // skips. Prefers an exact match over an earlier near match.
-      const int timed_event_count =
-          static_cast<int>(timeline_data_.TimedEventCount());
-      for (int i = 0; i < timed_event_count; ++i) {
-        if (!matches_at(i, kTimestampToleranceUs)) {
-          continue;
-        }
-        if (matches_at(i, /*tolerance_us=*/0.0)) {
-          target_index = i;
-          break;
-        }
-        if (target_index == -1) target_index = i;
+  } else {
+    // Fallback for unsorted or unindexed data that FindEventByIdentity skips.
+    // Prefers a tight match (and exact within it) over the hinted approximate
+    // `index`, and `index` over an arbitrary approximate match.
+    int tight_index = -1;
+    int approx_index = matches_at(index, kTimestampToleranceUs) ? index : -1;
+    const int timed_event_count =
+        static_cast<int>(timeline_data_.TimedEventCount());
+    for (int i = 0; i < timed_event_count; ++i) {
+      if (!matches_at(i, kTimestampToleranceUs)) {
+        continue;
+      }
+      if (matches_at(i, /*tolerance_us=*/0.0)) {
+        tight_index = i;
+        break;
+      }
+      if (tight_index == -1 && matches_at(i, kExactTimestampToleranceUs)) {
+        tight_index = i;
+      }
+      if (approx_index == -1) {
+        approx_index = i;
       }
     }
+    target_index = tight_index != -1 ? tight_index : approx_index;
   }
 
   if (target_index != -1) {
@@ -7091,7 +7110,9 @@ void Timeline::ZoomEvent(int event_index) {
   }
 
   const Microseconds start = timeline_data_.EntryStartUs(event_index);
-  const Microseconds event_duration = timeline_data_.EntryTotalUs(event_index);
+  // Instant events can have a NaN duration.
+  const Microseconds event_duration =
+      ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
   // When navigating to an event, set the visible duration to 2.5 times the
   // event's duration to provide context around the event. Clamp the
   // duration between 10us and 5s to prevent zooming in too far on
@@ -7109,11 +7130,7 @@ void Timeline::ZoomEvent(int event_index) {
   if (!AreViewRangesClose(new_range, observed_view_)) {
     FlushObservedViewIfSettled();
   }
-  pending_counter_reveal_.reset();
-  SetSelectedEventIndex(event_index);
-  ClearCounterSelection();
-  event_index_to_scroll_to_ = event_index;
-  ExpandRelatedTracks(event_index);
+  SelectSingleEventForNavigation(event_index);
 
   SetVisibleRange(new_range, /*animate=*/true);
 

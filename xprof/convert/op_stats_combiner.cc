@@ -23,6 +23,8 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/strings/string_view.h"
 #include "xprof/convert/flat_op_metrics_db_combiner.h"
 #include "xprof/convert/op_metrics_db_combiner.h"
 #include "xprof/convert/xplane_to_tf_functions.h"
@@ -210,11 +212,22 @@ void CombinePerfEnv(const PerfEnv& src, PerfEnv* dst) {
   }
 }
 
-// Combines the src Diagnostics into the dst Diagnostics.
+// Combines the src Diagnostics into the dst Diagnostics without duplicating
+// entries, preserving first-seen order.
 void CombineDiagnostics(const Diagnostics& src, Diagnostics* dst) {
-  dst->mutable_info()->MergeFrom(src.info());
-  dst->mutable_warnings()->MergeFrom(src.warnings());
-  dst->mutable_errors()->MergeFrom(src.errors());
+  auto append_unique = [](const auto& src_field, auto* dst_field) {
+    if (src_field.empty()) return;
+    absl::flat_hash_set<absl::string_view> seen(dst_field->begin(),
+                                                dst_field->end());
+    for (const std::string& entry : src_field) {
+      if (seen.insert(entry).second) {
+        *dst_field->Add() = entry;
+      }
+    }
+  };
+  append_unique(src.info(), dst->mutable_info());
+  append_unique(src.warnings(), dst->mutable_warnings());
+  append_unique(src.errors(), dst->mutable_errors());
 }
 
 // Combine the src OpStats into the dst OpStats.

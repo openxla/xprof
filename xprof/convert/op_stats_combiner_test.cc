@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "google/protobuf/util/message_differencer.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
+#include "plugin/xprof/protobuf/diagnostics.pb.h"
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
 #include "plugin/xprof/protobuf/power_metrics.pb.h"
@@ -558,6 +559,50 @@ TEST(CombineAllOpStatsTest,
 
   OpStats dst = CombinePowerOpStats({&no_power, &no_components});
   EXPECT_FALSE(dst.run_environment().has_power_metrics());
+}
+
+TEST(CombineAllOpStatsTest, CombineDiagnosticsDeduplicatesInFirstSeenOrder) {
+  OpStats host1;
+  host1.mutable_diagnostics()->add_info("i_2");
+  host1.mutable_diagnostics()->add_info("i_1");
+  host1.mutable_diagnostics()->add_warnings("w_b");
+  host1.mutable_diagnostics()->add_warnings("w_a");
+  host1.mutable_diagnostics()->add_errors("e_1");
+
+  OpStats host2;
+  host2.mutable_diagnostics()->add_info("i_1");
+  host2.mutable_diagnostics()->add_info("i_3");
+  host2.mutable_diagnostics()->add_warnings("w_a");
+  host2.mutable_diagnostics()->add_warnings("w_c");
+  host2.mutable_diagnostics()->add_warnings("w_b");
+  host2.mutable_diagnostics()->add_errors("e_2");
+
+  OpStats host3;
+  host3.mutable_diagnostics()->add_info("i_3");
+  host3.mutable_diagnostics()->add_warnings("w_b");
+  host3.mutable_diagnostics()->add_warnings("w_b");
+  host3.mutable_diagnostics()->add_errors("e_1");
+  host3.mutable_diagnostics()->add_errors("e_3");
+
+  std::vector<OpStatsInfo> infos = {
+      OpStatsInfo(&host1, TPU, 0),
+      OpStatsInfo(&host2, TPU, 1),
+      OpStatsInfo(&host3, TPU, 2),
+  };
+  OpStats dst;
+  CombineAllOpStats(infos, EmptyStepIntersection(), &dst);
+
+  EXPECT_THAT(dst.diagnostics(), EqualsProto(R"pb(
+                info: "i_2"
+                info: "i_1"
+                info: "i_3"
+                warnings: "w_b"
+                warnings: "w_a"
+                warnings: "w_c"
+                errors: "e_1"
+                errors: "e_2"
+                errors: "e_3"
+              )pb"));
 }
 
 }  // namespace

@@ -81,9 +81,10 @@ const SORT_OPTIONS: ReadonlyArray<{
  * keep its property names from being renamed by the compiler.
  */
 export declare interface CommentReply {
-  readonly id: number;
+  readonly id: string;
   readonly author: string;
   readonly createdAtMs: number;
+  readonly updatedAtMs?: number;
   readonly text: string;
 }
 
@@ -210,10 +211,12 @@ export type CommentAnchor =
  * keep its property names from being renamed by the compiler.
  */
 export declare interface CommentThread {
-  readonly id: number;
+  readonly id: string;
   readonly author: string;
   readonly initials: string;
   readonly createdAtMs: number;
+  readonly updatedAtMs?: number;
+  readonly version?: number;
   readonly anchorOp: string;
   /** The event the comment is anchored to, if it is anchored to one. */
   readonly anchorEvent?: CommentAnchorEvent;
@@ -221,13 +224,15 @@ export declare interface CommentThread {
   readonly anchor?: AnnotationAnchor;
   readonly text: string;
   readonly resolved: boolean;
+  readonly resolvedBy?: string;
   readonly replies: readonly CommentReply[];
 }
 
 /** LocalStorage key prefix for per-session comments. */
 export const COMMENTS_STORAGE_PREFIX = 'xprof_trace_comments_v1_';
 
-const MAX_STORED_THREADS = 200;
+/** Maximum number of threads persisted per session in browser storage. */
+export const MAX_STORED_THREADS = 200;
 const MIN_THREADS_FOR_SEARCH = 4;
 
 const MINUTE_MS = 60_000;
@@ -273,15 +278,32 @@ function removeStorageItem(key: string): boolean {
   }
 }
 
-function isCommentReply(value: unknown): value is CommentReply {
-  if (!value || typeof value !== 'object') return false;
+function parseCommentId(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.length > 0) return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
+function parseStoredCommentReply(value: unknown): CommentReply | undefined {
+  if (!value || typeof value !== 'object') return undefined;
   const r = value as Record<string, unknown>;
-  return (
-    typeof r['id'] === 'number' &&
-    typeof r['author'] === 'string' &&
-    typeof r['createdAtMs'] === 'number' &&
-    typeof r['text'] === 'string'
-  );
+  const id = parseCommentId(r['id']);
+  if (
+    id === undefined ||
+    typeof r['author'] !== 'string' ||
+    !isFiniteNumber(r['createdAtMs']) ||
+    (r['updatedAtMs'] !== undefined && !isFiniteNumber(r['updatedAtMs'])) ||
+    typeof r['text'] !== 'string'
+  ) {
+    return undefined;
+  }
+  return {
+    id,
+    author: r['author'],
+    createdAtMs: r['createdAtMs'],
+    ...(isFiniteNumber(r['updatedAtMs']) ? {updatedAtMs: r['updatedAtMs']} : {}),
+    text: r['text'],
+  };
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -300,7 +322,8 @@ function isCommentAnchorEvent(value: unknown): value is CommentAnchorEvent {
   );
 }
 
-function isAnnotationAnchor(value: unknown): value is AnnotationAnchor {
+/** Returns whether `value` is a structurally valid `AnnotationAnchor`. */
+export function isAnnotationAnchor(value: unknown): value is AnnotationAnchor {
   if (!value || typeof value !== 'object') return false;
   const a = value as Record<string, unknown>;
   switch (a['kind']) {
@@ -349,39 +372,56 @@ function isAnnotationAnchor(value: unknown): value is AnnotationAnchor {
   }
 }
 
-function parseStoredCommentThread(value: unknown): CommentThread | undefined {
+/** Validates and parses a persisted `CommentThread`, coercing legacy numeric IDs. */
+export function parseStoredCommentThread(
+  value: unknown,
+): CommentThread | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const t = value as Record<string, unknown>;
+  const id = parseCommentId(t['id']);
   if (
-    typeof t['id'] !== 'number' ||
+    id === undefined ||
     typeof t['author'] !== 'string' ||
     typeof t['initials'] !== 'string' ||
-    typeof t['createdAtMs'] !== 'number' ||
+    !isFiniteNumber(t['createdAtMs']) ||
+    (t['updatedAtMs'] !== undefined && !isFiniteNumber(t['updatedAtMs'])) ||
+    (t['version'] !== undefined && !isFiniteNumber(t['version'])) ||
     typeof t['anchorOp'] !== 'string' ||
     (t['anchorEvent'] !== undefined &&
       !isCommentAnchorEvent(t['anchorEvent'])) ||
     typeof t['text'] !== 'string' ||
     typeof t['resolved'] !== 'boolean' ||
-    !Array.isArray(t['replies']) ||
-    !t['replies'].every(isCommentReply)
+    (t['resolvedBy'] !== undefined && typeof t['resolvedBy'] !== 'string') ||
+    !Array.isArray(t['replies'])
   ) {
     return undefined;
+  }
+  const replies: CommentReply[] = [];
+  for (const item of t['replies']) {
+    const reply = parseStoredCommentReply(item);
+    if (!reply) return undefined;
+    replies.push(reply);
   }
   const anchor = isAnnotationAnchor(t['anchor']) ? t['anchor'] : undefined;
   const anchorEvent = isCommentAnchorEvent(t['anchorEvent'])
     ? t['anchorEvent']
     : undefined;
   return {
-    id: t['id'],
+    id,
     author: t['author'],
     initials: t['initials'],
     createdAtMs: t['createdAtMs'],
+    ...(isFiniteNumber(t['updatedAtMs']) ? {updatedAtMs: t['updatedAtMs']} : {}),
+    ...(isFiniteNumber(t['version']) ? {version: t['version']} : {}),
     anchorOp: t['anchorOp'],
     ...(anchorEvent ? {anchorEvent} : {}),
     ...(anchor ? {anchor} : {}),
     text: t['text'],
     resolved: t['resolved'],
-    replies: t['replies'],
+    ...(typeof t['resolvedBy'] === 'string'
+      ? {resolvedBy: t['resolvedBy']}
+      : {}),
+    replies,
   };
 }
 
@@ -400,7 +440,7 @@ export function getThreadAnchor(
 }
 
 /** Normalizes reversed range bounds and rejects anchors failing validation. */
-function normalizeAnnotationAnchor(
+export function normalizeAnnotationAnchor(
   anchor: AnnotationAnchor,
 ): AnnotationAnchor | undefined {
   let candidate: AnnotationAnchor = anchor;
@@ -758,7 +798,7 @@ export function canvasAnchorsMatch(
 }
 
 function createCanvasThread(
-  id: number,
+  id: string,
   anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
   text = '',
 ): CommentThread {
@@ -935,13 +975,22 @@ function syncCanvasAnchors<
       ? [{...thread, resolved: true}]
       : [];
   });
+  const usedIds = new Set<string>();
+  for (const thread of current) {
+    usedIds.add(thread.id);
+    for (const reply of thread.replies) usedIds.add(reply.id);
+  }
   const added: CommentThread[] = [];
   for (const anchor of normalizedAnchors) {
     if (!listedIndex.has(anchor)) {
       listedIndex.add(anchor);
       // `observeThreadIds(current)` already ran above, so avoid rescanning
-      // `current` on every added anchor (keeps sync O(N + M)).
-      added.push(createCanvasThread(allocateThreadId(), anchor));
+      // `current` on every added anchor (keeps sync O(N + M)); fall back only
+      // on a collision (e.g. an existing `Number.MAX_SAFE_INTEGER` ID).
+      let id = allocateThreadId();
+      if (usedIds.has(id)) id = allocateThreadId(current);
+      usedIds.add(id);
+      added.push(createCanvasThread(id, anchor));
     }
   }
   const updated = trimStoredThreads([...added.reverse(), ...kept]);
@@ -961,7 +1010,9 @@ function isAutoListedCanvasThread(thread: CommentThread): boolean {
  * Enforces `MAX_STORED_THREADS` while retaining user-authored threads (with
  * text or replies) ahead of unmodified auto-listed canvas entries.
  */
-function trimStoredThreads(threads: readonly CommentThread[]): CommentThread[] {
+export function trimStoredThreads(
+  threads: readonly CommentThread[],
+): CommentThread[] {
   if (threads.length <= MAX_STORED_THREADS) return [...threads];
   let excess = threads.length - MAX_STORED_THREADS;
   const dropIndices = new Set<number>();
@@ -1345,23 +1396,80 @@ function hasSameTarget(
 
 let lastAllocatedThreadId = 0;
 
-function observeThreadIds(comments: readonly CommentThread[]): void {
+function parseNumericId(id: string): number | undefined {
+  if (!/^\d+$/.test(id)) return undefined;
+  const parsed = Number(id);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function maxNumericThreadId(
+  comments: readonly CommentThread[],
+  initialMax: number,
+  excludeMaxSafeInteger = false,
+): number {
+  let max = initialMax;
   for (const thread of comments) {
-    if (thread.id > lastAllocatedThreadId) {
-      lastAllocatedThreadId = thread.id;
+    const threadNum = parseNumericId(thread.id);
+    if (
+      threadNum !== undefined &&
+      threadNum > max &&
+      (!excludeMaxSafeInteger || Number.isSafeInteger(threadNum + 1))
+    ) {
+      max = threadNum;
     }
     for (const reply of thread.replies) {
-      if (reply.id > lastAllocatedThreadId) {
-        lastAllocatedThreadId = reply.id;
+      const replyNum = parseNumericId(reply.id);
+      if (
+        replyNum !== undefined &&
+        replyNum > max &&
+        (!excludeMaxSafeInteger || Number.isSafeInteger(replyNum + 1))
+      ) {
+        max = replyNum;
       }
     }
   }
+  return max;
 }
 
-function allocateThreadId(comments: readonly CommentThread[] = []): number {
-  observeThreadIds(comments);
-  lastAllocatedThreadId += 1;
-  return lastAllocatedThreadId;
+function observeThreadIds(comments: readonly CommentThread[]): void {
+  lastAllocatedThreadId = maxNumericThreadId(
+    comments,
+    lastAllocatedThreadId,
+    /* excludeMaxSafeInteger= */ true,
+  );
+}
+
+/**
+ * Allocates a monotonically increasing local thread/reply ID string, or a
+ * random one once the numeric IDs in use leave no room to count on.
+ */
+export function allocateThreadId(
+  comments: readonly CommentThread[] = [],
+): string {
+  const max = maxNumericThreadId(comments, lastAllocatedThreadId);
+  // Above the largest safe integer, adding 1 does not give the next integer,
+  // so every later ID would be the same. The dashes keep a random ID from
+  // being counted as a numeric one.
+  if (!Number.isSafeInteger(max + 1)) {
+    lastAllocatedThreadId = maxNumericThreadId(
+      comments,
+      lastAllocatedThreadId,
+      /* excludeMaxSafeInteger= */ true,
+    );
+    return crypto.getRandomValues(new Uint32Array(4)).join('-');
+  }
+  lastAllocatedThreadId = max + 1;
+  return String(lastAllocatedThreadId);
+}
+
+function findThreadActionElement(
+  host: HTMLElement,
+  selector: string,
+  threadId: string,
+): HTMLElement | undefined {
+  return Array.from(host.querySelectorAll<HTMLElement>(selector)).find(
+    (el) => el.getAttribute('data-thread-id') === threadId,
+  );
 }
 
 /**
@@ -1395,9 +1503,9 @@ interface CommentDrafts {
   readonly sessionId: string;
   readonly text: string;
   readonly anchor?: DraftAnchor;
-  readonly reply?: {readonly threadId: number; readonly text: string};
+  readonly reply?: {readonly threadId: string; readonly text: string};
   readonly edit?: {
-    readonly threadId: number;
+    readonly threadId: string;
     readonly text: string;
     readonly originalText: string;
     readonly originalResolved: boolean;
@@ -1568,12 +1676,12 @@ export class CommentsPanel implements OnInit {
     return false;
   });
   /** ID of the thread that asks to confirm its deletion. */
-  protected readonly deletingId = linkedSignal<string, number | undefined>({
+  protected readonly deletingId = linkedSignal<string, string | undefined>({
     source: this.sessionId,
     computation: () => undefined,
   });
   /** ID of the thread that was resolved last. */
-  private readonly resolvedId = linkedSignal<number | undefined>(() => {
+  private readonly resolvedId = linkedSignal<string | undefined>(() => {
     this.sessionId();
     this.revision();
     this.filter();
@@ -1588,7 +1696,7 @@ export class CommentsPanel implements OnInit {
       : undefined,
   );
   /** ID of the thread that `locateOutcome` is about. */
-  protected readonly locatedId = linkedSignal<number | undefined>(() => {
+  protected readonly locatedId = linkedSignal<string | undefined>(() => {
     this.sessionId();
     this.filter();
     this.sort();
@@ -1606,7 +1714,7 @@ export class CommentsPanel implements OnInit {
         return '';
     }
   });
-  protected readonly replyingId = linkedSignal<string, number | undefined>({
+  protected readonly replyingId = linkedSignal<string, string | undefined>({
     source: this.sessionId,
     computation: () => undefined,
   });
@@ -1614,7 +1722,7 @@ export class CommentsPanel implements OnInit {
     source: this.sessionId,
     computation: () => '',
   });
-  protected readonly editingId = linkedSignal<string, number | undefined>({
+  protected readonly editingId = linkedSignal<string, string | undefined>({
     source: this.sessionId,
     computation: () => undefined,
   });
@@ -1942,7 +2050,7 @@ export class CommentsPanel implements OnInit {
     return formatTimeAgo(createdAtMs, Date.now());
   }
 
-  private readonly visibleIds = computed<ReadonlySet<number>>(
+  private readonly visibleIds = computed<ReadonlySet<string>>(
     () => new Set(this.visibleComments().map((c) => c.id)),
   );
   protected readonly hoveredId = this.createVisibleIdSignal();
@@ -1960,10 +2068,10 @@ export class CommentsPanel implements OnInit {
    * Holds the ID of a listed thread until the thread is not listed anymore. A
    * card that is removed reports neither mouseleave nor focusout.
    */
-  private createVisibleIdSignal(): WritableSignal<number | undefined> {
+  private createVisibleIdSignal(): WritableSignal<string | undefined> {
     return linkedSignal<
-      {readonly sessionId: string; readonly ids: ReadonlySet<number>},
-      number | undefined
+      {readonly sessionId: string; readonly ids: ReadonlySet<string>},
+      string | undefined
     >({
       source: () => ({sessionId: this.sessionId(), ids: this.visibleIds()}),
       computation: ({sessionId, ids}, previous) =>
@@ -1982,7 +2090,7 @@ export class CommentsPanel implements OnInit {
   };
 
   /** Previews a thread on keyboard focus, but not when a click focuses it. */
-  protected onCardFocusIn(threadId: number, event: FocusEvent): void {
+  protected onCardFocusIn(threadId: string, event: FocusEvent): void {
     const target = event.target;
     if (target instanceof Element && target.matches(':focus-visible')) {
       this.focusedControl = {
@@ -2007,7 +2115,7 @@ export class CommentsPanel implements OnInit {
   }
 
   /** Returns whether the user is replying to, editing or deleting a thread. */
-  private hasOpenBox(threadId: number): boolean {
+  private hasOpenBox(threadId: string): boolean {
     return (
       this.replyingId() === threadId ||
       this.editingId() === threadId ||
@@ -2291,7 +2399,7 @@ export class CommentsPanel implements OnInit {
     }
   }
 
-  protected startReply(threadId: number): void {
+  protected startReply(threadId: string): void {
     this.resolvedId.set(undefined);
     this.locatedId.set(undefined);
     this.cancelEditNote();
@@ -2343,7 +2451,7 @@ export class CommentsPanel implements OnInit {
     );
   }
 
-  protected cancelEditNote(restoreFocusThreadId?: number): void {
+  protected cancelEditNote(restoreFocusThreadId?: string): void {
     this.editingId.set(undefined);
     this.editText.set('');
     this.editOriginalText = '';
@@ -2384,13 +2492,15 @@ export class CommentsPanel implements OnInit {
     );
   }
 
-  private focusEditButton(threadId: number): void {
+  private focusEditButton(threadId: string): void {
     afterNextRender(
       () => {
         const host = this.host.nativeElement;
         const target =
-          host.querySelector<HTMLElement>(
-            `.comments-edit-note-btn[data-thread-id="${threadId}"], .comments-add-note-btn[data-thread-id="${threadId}"]`,
+          findThreadActionElement(
+            host,
+            '.comments-edit-note-btn[data-thread-id], .comments-add-note-btn[data-thread-id]',
+            threadId,
           ) ??
           host.querySelector<HTMLElement>('.comments-search-input') ??
           host.querySelector<HTMLElement>('.comments-filter-btn');
@@ -2445,13 +2555,15 @@ export class CommentsPanel implements OnInit {
    * Focuses the Reply link of a thread once it is rendered again. Otherwise
    * the focus would be lost when the reply box, which had it, goes away.
    */
-  private focusReplyLink(threadId: number): void {
+  private focusReplyLink(threadId: string): void {
     afterNextRender(
       () => {
         const host = this.host.nativeElement;
         const target =
-          host.querySelector<HTMLElement>(
-            `.comments-reply-link[data-thread-id="${threadId}"]`,
+          findThreadActionElement(
+            host,
+            '.comments-reply-link[data-thread-id]',
+            threadId,
           ) ??
           host.querySelector<HTMLElement>('.comments-search-input') ??
           host.querySelector<HTMLElement>('.comments-filter-btn');

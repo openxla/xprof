@@ -162,6 +162,7 @@ function repliesEqual(
       ra.id !== rb.id ||
       ra.author !== rb.author ||
       !numbersEqual(ra.createdAtMs, rb.createdAtMs) ||
+      !numbersEqual(ra.updatedAtMs, rb.updatedAtMs) ||
       ra.text !== rb.text
     ) {
       return false;
@@ -186,9 +187,12 @@ export function threadsEqual(
       ta.author !== tb.author ||
       ta.initials !== tb.initials ||
       !numbersEqual(ta.createdAtMs, tb.createdAtMs) ||
+      !numbersEqual(ta.updatedAtMs, tb.updatedAtMs) ||
+      ta.version !== tb.version ||
       ta.anchorOp !== tb.anchorOp ||
       ta.text !== tb.text ||
       ta.resolved !== tb.resolved ||
+      ta.resolvedBy !== tb.resolvedBy ||
       !anchorEventEqual(ta.anchorEvent, tb.anchorEvent) ||
       !anchorEqual(ta.anchor, tb.anchor) ||
       !repliesEqual(ta.replies, tb.replies)

@@ -34,7 +34,7 @@ export interface MinimapAnnotationMarker {
   /** Optional truncated user note or first reply snippet. */
   readonly previewText: string;
   readonly replyCount: number;
-  readonly threadId?: number;
+  readonly threadId?: string;
 }
 
 /** Lightweight selected-event indicator projected onto the minimap. */

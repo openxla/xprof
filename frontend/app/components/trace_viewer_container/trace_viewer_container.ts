@@ -66,21 +66,24 @@ import {
   type CommentAnchor,
   type CommentAnchorEvent,
   CommentDraftStore,
+  COMMENTS_STORE_TOKEN,
   type CommentsChangeEvent,
   CommentsPanel,
+  type CommentsSnapshot,
+  type CommentsStore,
+  CommentsStoreError,
   type CommentThread,
   type CounterAnnotationAnchor,
   extractCanvasAnnotationLabels,
+  findCanvasNoteThread,
   formatAnnotationLabel,
   getThreadAnchor,
-  loadOpenCommentCount,
-  loadStoredComments,
+  LocalStorageCommentsStore,
   type LocateOutcome,
   normalizeCanvasTimeRange,
   rangesMatch,
   type RegionAnnotationAnchor,
   type ResizedCanvasRange,
-  saveStoredComments,
   syncCanvasBookmarksWithResult,
   syncCanvasTimeRangesWithResult,
   type TimeRangeAnnotationAnchor,
@@ -121,6 +124,7 @@ import {
   canvasAfterCommentsChange,
   type CanvasMirror,
   flattenUndoTimeRanges,
+  keepAnnotatedMarks,
   normalizeUndoBookmarks,
   threadsEqual,
   type TraceUndoSnapshot,
@@ -381,6 +385,29 @@ function toMinimapAnnotationMarker(thread: CommentThread):
   };
 }
 
+/** Maximum UTF-8 byte length for anchor label and event-identity strings. */
+const MAX_ANCHOR_FIELD_BYTES = 512;
+
+/**
+ * Truncates `value` on a Unicode code-point boundary so its UTF-8 encoding
+ * (and therefore also its UTF-16 `.length`) never exceeds `maxBytes`.
+ */
+function truncateUtf8(value: string, maxBytes: number): string {
+  let bytes = 0;
+  let i = 0;
+  while (i < value.length) {
+    const cp = value.codePointAt(i) ?? 0;
+    const charUnits = cp > 0xffff ? 2 : 1;
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) {
+      return value.slice(0, i);
+    }
+    bytes += charBytes;
+    i += charUnits;
+  }
+  return value;
+}
+
 /**
  * Returns what a comment on the selected event is anchored to, or null if no
  * single timeline event is selected.
@@ -401,16 +428,19 @@ function toCommentAnchor(
     }
     const anchor: CounterAnnotationAnchor = {
       kind: 'counter',
-      name: event.name,
+      name: truncateUtf8(event.name, MAX_ANCHOR_FIELD_BYTES),
       timeUs: startUs,
       value: counterValue,
-      valueFormatted: event.counterValueFormatted ?? String(counterValue),
+      valueFormatted: truncateUtf8(
+        event.counterValueFormatted ?? String(counterValue),
+        MAX_ANCHOR_FIELD_BYTES,
+      ),
       ...(typeof event.pid === 'number' && Number.isFinite(event.pid)
         ? {pid: event.pid}
         : {}),
     };
     return {
-      label: formatAnnotationLabel(anchor),
+      label: truncateUtf8(formatAnnotationLabel(anchor), MAX_ANCHOR_FIELD_BYTES),
       annotation: anchor,
     };
   }
@@ -427,14 +457,20 @@ function toCommentAnchor(
       ? getSelectedEventId(event)
       : undefined;
   return {
-    label: event.hloOpName || event.name,
+    label: truncateUtf8(
+      event.hloOpName || event.name,
+      MAX_ANCHOR_FIELD_BYTES,
+    ),
     ...(selectionId !== undefined ? {selectionId} : {}),
     event: {
-      name: event.name,
+      name: truncateUtf8(event.name, MAX_ANCHOR_FIELD_BYTES),
       startUs: event.startUs,
       durationUs: event.durationUs,
       pid: event.pid,
-      trackName: event.trackName,
+      trackName:
+        event.trackName !== undefined
+          ? truncateUtf8(event.trackName, MAX_ANCHOR_FIELD_BYTES)
+          : undefined,
     },
   };
 }
@@ -1039,7 +1075,42 @@ export interface CanvasLabelEditorState {
   readonly leftPx: number;
   readonly topPx: number;
   text: string;
+  /**
+   * The thread whose note the editor shows, as it was when it was shown, or
+   * undefined if the mark had no thread.
+   */
+  readonly shownThread?: CommentThread;
   saveFailed?: boolean;
+  /** Why the note was not saved, if the store that rejected it said so. */
+  saveError?: string;
+}
+
+/** A canvas note that could not be saved after its editor was closed. */
+export interface UnsavedCanvasNote {
+  readonly sessionId: string;
+  readonly editor: CanvasLabelEditorState;
+}
+
+function isCanvasNoteEdited(editor: CanvasLabelEditorState): boolean {
+  return editor.text.trim() !== (editor.shownThread?.text.trim() ?? '');
+}
+
+/**
+ * Returns what to tell the user if the note of a canvas mark is not the one any
+ * more that its editor has shown, or undefined if it still is.
+ */
+function describeCanvasNoteConflict(
+  shown: CommentThread | undefined,
+  latest: CommentThread | undefined,
+): string | undefined {
+  const shownText = shown?.text.trim() ?? '';
+  const latestText = latest?.text.trim() ?? '';
+  if (shownText === latestText && (!latestText || shown?.id === latest?.id)) {
+    return undefined;
+  }
+  return latestText
+    ? `This note was changed to “${truncateAnnotationSnippet(latestText)}”. Save again to replace it.`
+    : 'This note was removed or resolved. Save again to add yours.';
 }
 
 /** Type guard for `edit_annotation_label`. */
@@ -1281,12 +1352,13 @@ export class TraceViewerContainer
 
   private getCurrentAnnotationThreads(): readonly CommentThread[] {
     if (!this.isAnnotationsStorageActive) return [];
-    if (this.commentsPanel?.sessionId() === this.commentsSessionId) {
+    if (
+      this.commentsPanel?.sessionId() === this.commentsSessionId &&
+      this.commentsPanel.hasLoadedSnapshot()
+    ) {
       return this.commentsPanel.currentThreads();
     }
-    return (this.cachedStoredThreads ??= loadStoredComments(
-      this.commentsSessionId,
-    ));
+    return this.loadThreadsFromStore(this.commentsSessionId);
   }
 
   private refreshMinimapAnnotationMarkers(
@@ -2333,7 +2405,10 @@ export class TraceViewerContainer
    */
   protected openAnnotationsWithAnchor(anchor: AnnotationAnchor): void {
     this.commentAnchorOverride = {
-      label: formatAnnotationLabel(anchor),
+      label: truncateUtf8(
+        formatAnnotationLabel(anchor),
+        MAX_ANCHOR_FIELD_BYTES,
+      ),
       annotation: anchor,
     };
     this.commentAnchor = this.commentAnchorOverride;
@@ -2380,7 +2455,7 @@ export class TraceViewerContainer
     const current = toCommentAnchor(this.selectedEvent)?.event;
     if (!current) return;
     const peer: CommentAnchorEvent = {
-      name: flow.name,
+      name: truncateUtf8(flow.name, MAX_ANCHOR_FIELD_BYTES),
       startUs: flow.startUs,
       durationUs: flow.durationUs,
       ...(flow.pid !== undefined ? {pid: flow.pid} : {}),
@@ -2416,7 +2491,7 @@ export class TraceViewerContainer
     this.openAnnotationsWithAnchor({
       kind: 'detail_field',
       event: current,
-      field,
+      field: truncateUtf8(field, MAX_ANCHOR_FIELD_BYTES),
       ...(snippet ? {snippet} : {}),
     });
   }
@@ -2644,6 +2719,7 @@ export class TraceViewerContainer
   private currentCanvasBookmarks: readonly number[] = [];
   private suppressCanvasSyncEvent = false;
   protected canvasLabelEditor: CanvasLabelEditorState | null = null;
+  private unsavedCanvasNotes: readonly UnsavedCanvasNote[] = [];
   private canvasLabelEditorFocusTimer: ReturnType<typeof setTimeout> | null =
     null;
   private canvasContainerResizeObserver?: ResizeObserver;
@@ -2661,7 +2737,7 @@ export class TraceViewerContainer
     const list =
       threads ??
       (this.rightSidePanelEnabled && this.commentsSessionId
-        ? loadStoredComments(this.commentsSessionId)
+        ? this.loadThreadsFromStore(this.commentsSessionId)
         : []);
     const {rangeBounds, rangeLabels, bookmarkTimes, bookmarkLabels} =
       extractCanvasAnnotationLabels(list);
@@ -2672,55 +2748,319 @@ export class TraceViewerContainer
   protected commitCanvasLabelEdit(options?: {
     readonly keepOpenOnFailure?: boolean;
   }): void {
-    const keepOpenOnFailure = options?.keepOpenOnFailure ?? false;
     this.clearCanvasLabelEditorFocusTimer();
     const editor = this.canvasLabelEditor;
     if (!editor) return;
     this.canvasLabelEditor = null;
-    if (
-      this.rightSidePanelEnabled &&
-      this.commentsSessionId &&
-      this.isCanvasAnchorActiveFn(editor.anchor)
-    ) {
-      const result = updateCanvasAnnotationNoteWithResult(
+    this.cdRef.markForCheck();
+    if (!this.isAnnotationsStorageActive || !isCanvasNoteEdited(editor)) return;
+    if (!this.isCanvasAnchorActiveFn(editor.anchor)) {
+      this.keepUnsavedCanvasNote(
         this.commentsSessionId,
-        editor.anchor,
-        editor.text,
-        {beforeThreads: this.commentsPanel?.currentThreads()},
+        {...editor, saveError: 'Its mark is not on the timeline any more.'},
+        /* reopen= */ false,
       );
-      if (!result.changed) {
-        this.cdRef.markForCheck();
-        return;
-      }
-      if (!result.saved) {
-        if (this.commentsPanel) {
-          this.commentsPanel.applyExternalThreads(
-            this.commentsPanel.currentThreads(),
-            /* saveFailed= */ true,
-          );
-        }
-        if (keepOpenOnFailure) {
-          this.canvasLabelEditor = {...editor, saveFailed: true};
-        }
-        this.cdRef.markForCheck();
-        return;
-      }
-      this.traceUndoStack.record(
-        {
-          ranges: this.currentCanvasRanges,
-          bookmarks: this.currentCanvasBookmarks,
-          threads: result.previous,
-        },
-        {
-          ranges: this.currentCanvasRanges,
-          bookmarks: this.currentCanvasBookmarks,
-          threads: result.threads,
-        },
-      );
-      this.applySavedAnnotationThreads(result.threads);
       return;
     }
+    this.saveCanvasNote(editor, options?.keepOpenOnFailure ?? false);
+  }
+
+  private saveCanvasNote(
+    editor: CanvasLabelEditorState,
+    reopenOnFailure: boolean,
+  ): void {
+    if (!this.isAnnotationsStorageActive) return;
+    if (!this.isCanvasAnchorActiveFn(editor.anchor)) {
+      this.keepUnsavedCanvasNote(
+        this.commentsSessionId,
+        {...editor, saveError: 'Its mark is not on the timeline any more.'},
+        /* reopen= */ false,
+      );
+      return;
+    }
+    if (this.commentsStore.mode !== 'local') {
+      this.commitCanvasNoteToStore(editor, reopenOnFailure);
+      return;
+    }
+    const sessionId = this.commentsSessionId;
+    const beforeThreads = this.currentLocalThreadsForWrite();
+    const latest = findCanvasNoteThread(beforeThreads ?? [], editor.anchor);
+    const conflict = describeCanvasNoteConflict(editor.shownThread, latest);
+    if (conflict) {
+      this.keepUnsavedCanvasNote(
+        sessionId,
+        {...editor, shownThread: latest, saveError: conflict},
+        reopenOnFailure,
+      );
+      return;
+    }
+    const result = updateCanvasAnnotationNoteWithResult(
+      sessionId,
+      editor.anchor,
+      editor.text,
+      {beforeThreads, persist: this.persistLocalThreadsFn},
+    );
+    if (!result.changed) return;
+    if (!result.saved) {
+      if (this.commentsPanel) {
+        this.commentsPanel.applyExternalThreads(
+          this.commentsPanel.currentThreads(),
+          /* saveFailed= */ true,
+        );
+      }
+      this.keepUnsavedCanvasNote(
+        sessionId,
+        {...editor, saveError: undefined},
+        reopenOnFailure,
+      );
+      return;
+    }
+    this.clearUndoHistoryIfOutdated(result.previous);
+    this.traceUndoStack.record(
+      {
+        ranges: this.currentCanvasRanges,
+        bookmarks: this.currentCanvasBookmarks,
+        threads: result.previous,
+      },
+      {
+        ranges: this.currentCanvasRanges,
+        bookmarks: this.currentCanvasBookmarks,
+        threads: result.threads,
+      },
+    );
+    this.applySavedAnnotationThreads(result.threads);
+  }
+
+  /**
+   * Offers a note that could not be saved again: in its editor if `reopen` is
+   * set and no other note is being edited, or else in a message on the canvas.
+   */
+  private keepUnsavedCanvasNote(
+    sessionId: string,
+    editor: CanvasLabelEditorState,
+    reopen: boolean,
+  ): void {
+    const unsaved = {...editor, saveFailed: true};
+    if (
+      reopen &&
+      !this.canvasLabelEditor &&
+      this.commentsSessionId === sessionId &&
+      this.isCanvasAnchorActiveFn(editor.anchor)
+    ) {
+      this.canvasLabelEditor = unsaved;
+    } else {
+      this.unsavedCanvasNotes = [
+        ...this.unsavedCanvasNotes,
+        {sessionId, editor: unsaved},
+      ];
+    }
     this.cdRef.markForCheck();
+  }
+
+  /** The oldest note of the session that is still not saved, if there is one. */
+  protected get unsavedCanvasNote(): UnsavedCanvasNote | undefined {
+    return this.unsavedCanvasNotes.find(
+      (note) => note.sessionId === this.commentsSessionId,
+    );
+  }
+
+  protected isCanvasNoteAnchorActive(note: UnsavedCanvasNote): boolean {
+    return this.isCanvasAnchorActiveFn(note.editor.anchor);
+  }
+
+  protected retryUnsavedCanvasNote(note: UnsavedCanvasNote): void {
+    this.discardUnsavedCanvasNote(note);
+    this.saveCanvasNote(note.editor, /* reopenOnFailure= */ false);
+  }
+
+  protected discardUnsavedCanvasNote(note: UnsavedCanvasNote): void {
+    this.unsavedCanvasNotes = this.unsavedCanvasNotes.filter((n) => n !== note);
+  }
+
+  private enqueueCanvasNoteMutation(
+    queueKey: string,
+    run: (done: () => void) => void,
+  ): void {
+    const queue = this.canvasNoteMutationQueues.get(queueKey) ?? [];
+    const executeNext = () => {
+      const next = queue[0];
+      if (!next) {
+        this.canvasNoteMutationQueues.delete(queueKey);
+        this.canvasNoteChainState.delete(queueKey);
+        return;
+      }
+      next();
+    };
+    queue.push(() => {
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        queue.shift();
+        executeNext();
+      };
+      run(done);
+    });
+    if (!this.canvasNoteMutationQueues.has(queueKey)) {
+      this.canvasNoteMutationQueues.set(queueKey, queue);
+      executeNext();
+    }
+  }
+
+  /**
+   * Sends the note of a canvas time range or bookmark to a store that is not
+   * the browser's own storage. Such a store is only written by its own
+   * methods, so the helpers that write to `localStorage` must not be used.
+   */
+  private commitCanvasNoteToStore(
+    editor: CanvasLabelEditorState,
+    reopenOnFailure: boolean,
+  ): void {
+    const sessionId = this.commentsSessionId;
+    const sessionGen = this.commentsSessionGeneration;
+    const queueKey =
+      editor.anchor.kind === 'bookmark'
+        ? `${sessionId}|b|${editor.anchor.timeUs}`
+        : `${sessionId}|r|${editor.anchor.startUs}|${editor.anchor.endUs}`;
+    const keepNote = (saveError: string, shownThread = editor.shownThread) => {
+      this.keepUnsavedCanvasNote(
+        sessionId,
+        {...editor, shownThread, saveError},
+        reopenOnFailure && this.commentsSessionGeneration === sessionGen,
+      );
+    };
+    this.enqueueCanvasNoteMutation(queueKey, (done) => {
+      if (
+        this.isContainerDestroyed ||
+        this.commentsSessionGeneration !== sessionGen ||
+        this.commentsSessionId !== sessionId
+      ) {
+        done();
+        return;
+      }
+      if (this.commentsSnapshotStatus !== 'ready' || !this.cachedCanWrite) {
+        keepNote(
+          this.commentsSnapshotStatus === 'loading'
+            ? 'Annotations are still loading. Please try again.'
+            : 'Annotations are read-only or unavailable.',
+        );
+        done();
+        return;
+      }
+      const text = editor.text.trim();
+      const currentThreads = () =>
+        this.commentsPanel?.hasLoadedSnapshot()
+          ? this.commentsPanel.currentThreads()
+          : (this.cachedStoredThreads ?? []);
+      const thread = findCanvasNoteThread(currentThreads(), editor.anchor);
+      const chained = this.canvasNoteChainState.get(queueKey);
+      const effectiveShown =
+        chained &&
+        thread &&
+        chained.saved.id === thread.id &&
+        chained.saved.version === thread.version &&
+        chained.prior?.id === editor.shownThread?.id &&
+        chained.prior?.version === editor.shownThread?.version
+          ? thread
+          : editor.shownThread;
+      const conflict = describeCanvasNoteConflict(effectiveShown, thread);
+      if (conflict) {
+        // From now on, `thread` is what the user knows to replace.
+        keepNote(conflict, thread);
+        done();
+        return;
+      }
+      if (thread ? thread.text === text : !text) {
+        done();
+        return;
+      }
+      if (
+        thread &&
+        this.cachedViewerId !== undefined &&
+        thread.author !== this.cachedViewerId
+      ) {
+        keepNote('Only the author of this note can change it.');
+        done();
+        return;
+      }
+      const request$ = thread
+        ? this.commentsStore.updateThread(
+            sessionId,
+            thread.id,
+            {text},
+            thread.version,
+          )
+        : this.commentsStore.createThread(sessionId, {
+            anchorOp: formatAnnotationLabel(editor.anchor),
+            anchor: editor.anchor,
+            text,
+          });
+      request$.pipe(takeUntil(this.destroyed)).subscribe({
+        next: (saved) => {
+          if (
+            this.isContainerDestroyed ||
+            this.commentsSessionGeneration !== sessionGen ||
+            this.commentsSessionId !== sessionId
+          ) {
+            done();
+            return;
+          }
+          this.canvasNoteChainState.set(queueKey, {
+            prior: editor.shownThread,
+            saved,
+          });
+          const threads = currentThreads();
+          const existing = threads.find((c) => c.id === saved.id);
+          if (
+            existing?.version !== undefined &&
+            saved.version !== undefined &&
+            saved.version < existing.version
+          ) {
+            done();
+            return;
+          }
+          this.applySavedAnnotationThreads(
+            existing
+              ? threads.map((c) => (c.id === saved.id ? saved : c))
+              : [saved, ...threads],
+          );
+          done();
+        },
+        error: (err: unknown) => {
+          if (this.isContainerDestroyed) {
+            done();
+            return;
+          }
+          keepNote(
+            err instanceof CommentsStoreError
+              ? err.message
+              : 'Could not save note.',
+          );
+          if (
+            err instanceof CommentsStoreError &&
+            err.code === 'conflict' &&
+            this.commentsSessionGeneration === sessionGen &&
+            this.commentsSessionId === sessionId
+          ) {
+            this.reloadAnnotations();
+          }
+          done();
+        },
+        complete: () => {
+          done();
+        },
+      });
+    });
+  }
+
+  /** Reads the threads from the store again. */
+  private reloadAnnotations(): void {
+    if (this.commentsPanel) {
+      this.annotationsRevision += 1;
+      return;
+    }
+    this.commentsSnapshotStatus = 'idle';
+    this.loadThreadsFromStore(this.commentsSessionId);
   }
 
   protected cancelCanvasLabelEdit(): void {
@@ -2779,10 +3119,28 @@ export class TraceViewerContainer
     this.refreshMinimapAnnotationMarkers();
   }
 
+  /**
+   * Clears the undo history if `latest` has changes of another tab that this
+   * tab has not shown yet. The recorded snapshots do not have these changes, so
+   * restoring one of them would undo the work of the other tab.
+   */
+  private clearUndoHistoryIfOutdated(latest: readonly CommentThread[]): void {
+    if (
+      this.commentsStore.mode === 'local' &&
+      this.cachedStoredThreads !== undefined &&
+      !threadsEqual(this.cachedStoredThreads, latest)
+    ) {
+      this.traceUndoStack.clear();
+    }
+  }
+
   private applySavedAnnotationThreads(
     threads: readonly CommentThread[],
     saveFailed = false,
   ): void {
+    this.invalidateCommentsLoad();
+    this.cachedStoredThreads = threads;
+    this.commentsSnapshotStatus = 'ready';
     if (this.commentsPanel) {
       this.commentsPanel.applyExternalThreads(threads, saveFailed);
     } else {
@@ -2794,13 +3152,22 @@ export class TraceViewerContainer
     this.cdRef.markForCheck();
   }
 
+  private get canEditCanvasAnnotationLabels(): boolean {
+    return (
+      this.useTraceViewerV2 &&
+      this.isAnnotationsStorageActive &&
+      (this.commentsStore.mode === 'local' ||
+        (this.commentsSnapshotStatus === 'ready' && this.cachedCanWrite))
+    );
+  }
+
   private syncCanvasUndoRedoMode(): void {
     // TraceViewerContainer owns v2 undo/redo and keeps native canvas undo off.
     this.traceViewerModule?.application
       ?.instance()
       ?.setCanvasUndoRedoEnabled?.(false);
     this.traceViewerModule?.SetAnnotationLabelEditingEnabled?.(
-      this.useTraceViewerV2 && this.isAnnotationsStorageActive,
+      this.canEditCanvasAnnotationLabels,
     );
   }
 
@@ -2828,9 +3195,170 @@ export class TraceViewerContainer
     });
   }
 
+  /** Syncs container state when `CommentsPanel` finishes loading a snapshot. */
+  onCommentsSnapshotLoaded(snapshot: CommentsSnapshot): void {
+    if (!this.isAnnotationsStorageActive) return;
+    this.invalidateCommentsLoad();
+    this.clearUndoHistoryIfOutdated(snapshot.threads);
+    const previous = this.cachedStoredThreads ?? [];
+    this.cachedStoredThreads = snapshot.threads;
+    this.cachedCanWrite = snapshot.canWrite;
+    this.cachedViewerId = snapshot.viewerId;
+    this.commentsSnapshotStatus = 'ready';
+    this.setOpenCommentCount(
+      snapshot.threads.filter((c) => !c.resolved).length,
+    );
+    this.syncCanvasUndoRedoMode();
+    if (
+      this.canvasOverlaysAwaitThreads &&
+      this.datasetReadyForAnnotationRestore &&
+      this.restoredAnnotationsSessionId !== this.commentsSessionId
+    ) {
+      this.canvasOverlaysAwaitThreads = false;
+      this.restoredAnnotationsSessionId = this.commentsSessionId;
+      this.restoreCanvasOverlays(snapshot.threads);
+    } else {
+      if (
+        this.commentsStore.mode === 'remote' &&
+        this.canSyncAnnotationsWithCanvas
+      ) {
+        this.reconcileRemoteCanvasOverlays(previous, snapshot.threads);
+      }
+      this.syncCanvasAnnotationLabels(snapshot.threads);
+      this.refreshMinimapAnnotationMarkers(snapshot.threads);
+    }
+    this.cdRef.markForCheck();
+  }
+
+  /** Makes the canvas notes read-only until the threads are loaded again. */
+  onCommentsSnapshotFailed(): void {
+    this.invalidateCommentsLoad();
+    this.cachedCanWrite = false;
+    this.commentsSnapshotStatus = 'error';
+    this.syncCanvasUndoRedoMode();
+    this.cdRef.markForCheck();
+  }
+
+  private extractOpenCanvasAnchors(threads: readonly CommentThread[]): {
+    readonly ranges: readonly UndoTimeRange[];
+    readonly bookmarks: readonly number[];
+  } {
+    const ranges: UndoTimeRange[] = [];
+    const bookmarks: number[] = [];
+    for (const thread of threads) {
+      if (thread.resolved) continue;
+      const anchor = getThreadAnchor(thread);
+      if (anchor?.kind === 'time_range') {
+        const norm = normalizeCanvasTimeRange(anchor);
+        if (!ranges.some((r) => rangesMatch(r, norm))) ranges.push(norm);
+      } else if (anchor?.kind === 'bookmark') {
+        if (!bookmarks.some((t) => bookmarksMatch({timeUs: t}, anchor))) {
+          bookmarks.push(anchor.timeUs);
+        }
+      }
+    }
+    return {ranges, bookmarks: normalizeUndoBookmarks(bookmarks)};
+  }
+
+  /**
+   * Reconciles remote-backed canvas overlays between `previous` and `current`
+   * snapshots while preserving unrelated local canvas-only marks.
+   */
+  private reconcileRemoteCanvasOverlays(
+    previous: readonly CommentThread[],
+    current: readonly CommentThread[],
+  ): void {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    const prevAnchors = this.extractOpenCanvasAnchors(previous);
+    const nextAnchors = this.extractOpenCanvasAnchors(current);
+    const nextRanges: UndoTimeRange[] = [];
+    let changed = false;
+
+    this.withCanvasSyncSuppressed(() => {
+      for (const existing of this.currentCanvasRanges) {
+        const wasRemote = prevAnchors.ranges.some((r) =>
+          rangesMatch(r, existing),
+        );
+        const stillRemote = nextAnchors.ranges.some((r) =>
+          rangesMatch(r, existing),
+        );
+        if (wasRemote && !stillRemote) {
+          app.removeSelectedTimeRange?.(existing.startUs, existing.endUs);
+          changed = true;
+        } else {
+          nextRanges.push(existing);
+        }
+      }
+      for (const added of nextAnchors.ranges) {
+        if (!nextRanges.some((r) => rangesMatch(r, added))) {
+          if (app.restoreSelectedTimeRange?.(added.startUs, added.endUs)) {
+            nextRanges.push(added);
+            changed = true;
+          }
+        }
+      }
+
+      const nextBookmarks: number[] = [];
+      for (const existing of this.currentCanvasBookmarks) {
+        const wasRemote = prevAnchors.bookmarks.some((b) =>
+          bookmarksMatch({timeUs: b}, {timeUs: existing}),
+        );
+        const stillRemote = nextAnchors.bookmarks.some((b) =>
+          bookmarksMatch({timeUs: b}, {timeUs: existing}),
+        );
+        if (wasRemote && !stillRemote) {
+          app.removeBookmark?.(existing);
+          changed = true;
+        } else {
+          nextBookmarks.push(existing);
+        }
+      }
+      for (const added of nextAnchors.bookmarks) {
+        if (
+          !nextBookmarks.some((b) =>
+            bookmarksMatch({timeUs: b}, {timeUs: added}),
+          )
+        ) {
+          if (app.restoreBookmark?.(added)) {
+            nextBookmarks.push(added);
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        this.currentCanvasRanges = nextRanges;
+        this.currentCanvasBookmarks = normalizeUndoBookmarks(nextBookmarks);
+        this.traceUndoStack.clear();
+      }
+    });
+  }
+
   /** Records user-initiated Annotations panel edits in the unified undo stack. */
   onCommentsChanged(event: CommentsChangeEvent): void {
-    this.cancelCanvasLabelEdit();
+    // The answer of a remote store can arrive while a note is typed on the
+    // canvas. That note is kept, and checked for conflicts when it is saved.
+    if (this.canvasLabelEditor && !isCanvasNoteEdited(this.canvasLabelEditor)) {
+      this.cancelCanvasLabelEdit();
+    }
+    // Always keep the session snapshot, badge, and minimap in sync even before
+    // the canvas dataset is ready for overlay mutations.
+    if (this.isAnnotationsStorageActive) {
+      const needsReload =
+        this.commentsStore.mode === 'remote' &&
+        this.commentsSnapshotStatus !== 'ready';
+      this.invalidateCommentsLoad();
+      this.clearUndoHistoryIfOutdated(event.previous);
+      this.cachedStoredThreads = event.current;
+      this.commentsSnapshotStatus = needsReload ? 'idle' : 'ready';
+      this.setOpenCommentCount(event.current.filter((c) => !c.resolved).length);
+      if (needsReload) {
+        // The panel may lack threads, because the last load failed. A load that
+        // has not finished yet does not have this change.
+        this.loadThreadsFromStore(this.commentsSessionId);
+      }
+    }
     if (!this.useTraceViewerV2) return;
     if (!this.canSyncAnnotationsWithCanvas) {
       if (this.isAnnotationsStorageActive && !this.canvasShowsPreviousSession) {
@@ -2845,10 +3373,19 @@ export class TraceViewerContainer
     const after = canvasAfterCommentsChange(before, event);
     this.currentCanvasRanges = after.ranges;
     this.currentCanvasBookmarks = after.bookmarks;
-    this.traceUndoStack.record(
-      {...before, threads: event.previous},
-      {...after, threads: event.current},
-    );
+    if (this.commentsStore.mode === 'local') {
+      this.traceUndoStack.record(
+        {...before, threads: event.previous},
+        {...after, threads: event.current},
+      );
+    } else if (
+      !undoTimeRangesEqual(before.ranges, after.ranges) ||
+      !undoBookmarksEqual(before.bookmarks, after.bookmarks)
+    ) {
+      // Drop prior canvas undo snapshots so Ctrl+Z cannot resurrect a remotely
+      // resolved or deleted overlay.
+      this.traceUndoStack.clear();
+    }
     this.syncCanvasAnnotationLabels(event.current);
     this.refreshMinimapAnnotationMarkers(event.current, !event.saveFailed);
   }
@@ -2865,7 +3402,10 @@ export class TraceViewerContainer
     if (isRedo ? !this.traceUndoStack.canRedo : !this.traceUndoStack.canUndo) {
       return;
     }
-    const currentThreads = this.getCurrentAnnotationThreads();
+    const isLocalStore = this.commentsStore.mode === 'local';
+    const currentThreads = isLocalStore
+      ? this.getCurrentAnnotationThreads()
+      : [];
     const currentSnapshot: TraceUndoSnapshot = {
       ranges: this.currentCanvasRanges,
       bookmarks: this.currentCanvasBookmarks,
@@ -2875,52 +3415,136 @@ export class TraceViewerContainer
       ? this.traceUndoStack.redo(currentSnapshot)
       : this.traceUndoStack.undo(currentSnapshot);
     if (!snapshot) return;
-    const result = this.persistUndoThreads(currentThreads, snapshot, isRedo);
-    if (result === 'rolledBack') return;
+    const stored =
+      this.isAnnotationsStorageActive &&
+      this.commentsStore instanceof LocalStorageCommentsStore
+        ? this.commentsStore.readForWrite(this.commentsSessionId)
+        : undefined;
+    const latestThreads =
+      stored?.threads ??
+      (isLocalStore && this.isAnnotationsStorageActive
+        ? (this.currentLocalThreadsForWrite() ?? currentThreads)
+        : currentThreads);
+    const changedByOtherTab = !threadsEqual(latestThreads, currentThreads);
+    let threadsToPersist = snapshot.threads;
+    if (changedByOtherTab) {
+      // Only the edit of this tab is undone. The changes of the other tab stay.
+      const threads =
+        stored && this.commentsStore instanceof LocalStorageCommentsStore
+          ? this.commentsStore.applyChangeToStored(
+              stored,
+              currentThreads,
+              snapshot.threads,
+            )
+          : undefined;
+      if (!threads) {
+        const hasDirty =
+          this.commentsStore instanceof LocalStorageCommentsStore &&
+          this.commentsStore.hasDirtySession(this.commentsSessionId);
+        this.traceUndoStack.clear();
+        this.applySavedAnnotationThreads(latestThreads, hasDirty);
+        return;
+      }
+      threadsToPersist = threads;
+    }
+    const result = this.persistUndoThreads(
+      latestThreads,
+      snapshot,
+      threadsToPersist,
+      isRedo,
+    );
+    if (result.status === 'rolledBack') return;
+    // The remaining snapshots do not have the changes of the other tab.
+    const reconciledExternal =
+      changedByOtherTab || (result.status === 'saved' && result.reconciled);
+    if (reconciledExternal) this.traceUndoStack.clear();
+    const nextThreads =
+      result.status === 'saved' || result.status === 'unsaved'
+        ? result.threads
+        : threadsToPersist;
 
     this.cancelCanvasLabelEdit();
-    this.applyCanvasSnapshot(snapshot);
-    if (result === 'unchanged') {
+    this.applyCanvasSnapshot(
+      reconciledExternal
+        ? keepAnnotatedMarks(snapshot, currentSnapshot, nextThreads)
+        : snapshot,
+    );
+    if (result.status === 'unchanged' && !changedByOtherTab) {
       // Restoring canvas primitives can reset their labels without changing
       // any annotation threads or the panel's unsaved state.
-      this.syncCanvasAnnotationLabels(currentThreads);
+      const displayThreads = isLocalStore
+        ? currentThreads
+        : this.getCurrentAnnotationThreads();
+      this.syncCanvasAnnotationLabels(displayThreads);
       this.refreshMinimapAnnotationMarkers(
-        currentThreads,
+        displayThreads,
         /* persisted= */ false,
       );
     } else {
       this.applySavedAnnotationThreads(
-        snapshot.threads,
-        /* saveFailed= */ result === 'unsaved',
+        nextThreads,
+        /* saveFailed= */ result.status === 'unsaved',
       );
     }
   }
 
   private persistUndoThreads(
     currentThreads: readonly CommentThread[],
-    snapshot: TraceUndoSnapshot,
+    rollbackSnapshot: TraceUndoSnapshot,
+    targetThreads: readonly CommentThread[],
     isRedo: boolean,
-  ): 'unchanged' | 'saved' | 'unsaved' | 'rolledBack' {
+  ):
+    | {readonly status: 'unchanged' | 'rolledBack'}
+    | {
+        readonly status: 'saved';
+        readonly threads: readonly CommentThread[];
+        readonly reconciled: boolean;
+      }
+    | {
+        readonly status: 'unsaved';
+        readonly threads: readonly CommentThread[];
+      } {
     if (
       !this.isAnnotationsStorageActive ||
-      threadsEqual(currentThreads, snapshot.threads)
+      threadsEqual(currentThreads, targetThreads)
     ) {
-      return 'unchanged';
+      return {status: 'unchanged'};
     }
-    if (saveStoredComments(this.commentsSessionId, snapshot.threads)) {
-      return 'saved';
+    if (this.commentsStore.mode !== 'local') {
+      return {status: 'unchanged'};
     }
     // Only an open panel can retain unsaved threads for the next edit.
-    if (this.commentsPanel) return 'unsaved';
-    if (isRedo) {
-      this.traceUndoStack.undo(snapshot);
-    } else {
-      this.traceUndoStack.redo(snapshot);
+    if (this.commentsPanel) {
+      const result = this.commentsStore.replaceAll?.(
+        this.commentsSessionId,
+        targetThreads,
+      );
+      if (result?.status === 'saved') {
+        return {
+          status: 'saved',
+          threads: result.threads,
+          reconciled: result.reconciled,
+        };
+      }
+      if (result?.status === 'staged' || result?.status === 'merge_blocked') {
+        return {status: 'unsaved', threads: result.threads};
+      }
+      this.commentsPanel.applyExternalThreads(
+        this.commentsPanel.currentThreads(),
+        /* saveFailed= */ true,
+      );
+    } else if (this.persistLocalThreadsFn(targetThreads)) {
+      return {status: 'saved', threads: targetThreads, reconciled: false};
     }
-    return 'rolledBack';
+    if (isRedo) {
+      this.traceUndoStack.undo(rollbackSnapshot);
+    } else {
+      this.traceUndoStack.redo(rollbackSnapshot);
+    }
+    return {status: 'rolledBack'};
   }
 
-  private applyCanvasSnapshot(snapshot: TraceUndoSnapshot): void {
+  private applyCanvasSnapshot(snapshot: CanvasMirror): void {
     const rangesChanged = !undoTimeRangesEqual(
       this.currentCanvasRanges,
       snapshot.ranges,
@@ -2991,10 +3615,28 @@ export class TraceViewerContainer
     if (this.restoredAnnotationsSessionId === this.commentsSessionId) {
       return false;
     }
+    this.canvasOverlaysAwaitThreads = false;
+    const stored = this.loadThreadsFromStore(this.commentsSessionId);
+    if (
+      this.commentsSnapshotStatus !== 'ready' ||
+      this.cachedStoredThreads === undefined
+    ) {
+      // The store has not returned the threads yet. Their overlays are drawn
+      // once both the dataset and the snapshot are ready.
+      this.canvasOverlaysAwaitThreads = true;
+      return false;
+    }
     this.restoredAnnotationsSessionId = this.commentsSessionId;
+    this.restoreCanvasOverlays(stored);
+    return true;
+  }
+
+  /** Draws the open time ranges and bookmarks of `stored` onto the canvas. */
+  private restoreCanvasOverlays(stored: readonly CommentThread[]): void {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
     const restoredRanges: UndoTimeRange[] = [...this.currentCanvasRanges];
     const restoredBookmarks: number[] = [...this.currentCanvasBookmarks];
-    const stored = loadStoredComments(this.commentsSessionId);
     for (const thread of stored) {
       if (thread.resolved) continue;
       const anchor = getThreadAnchor(thread);
@@ -3016,7 +3658,6 @@ export class TraceViewerContainer
     // Without `stored`, so that an open panel keeps the markers of edits that it
     // could not save.
     this.refreshMinimapAnnotationMarkers();
-    return true;
   }
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
     this.rawEventsDataSource.data = data ?? [];
@@ -3083,7 +3724,127 @@ export class TraceViewerContainer
   private selectedRegionAnchor: RegionAnnotationAnchor | null = null;
   private restoredAnnotationsSessionId = '';
   private datasetReadyForAnnotationRestore = false;
+  /**
+   * Whether the overlays of the session are still to be drawn, because its
+   * threads were not known when the dataset became ready.
+   */
+  private canvasOverlaysAwaitThreads = false;
   private openCommentCount = 0;
+  private isContainerDestroyed = false;
+  private readonly canvasNoteMutationQueues = new Map<
+    string,
+    Array<() => void>
+  >();
+  private readonly canvasNoteChainState = new Map<
+    string,
+    {
+      readonly prior: CommentThread | undefined;
+      readonly saved: CommentThread;
+    }
+  >();
+  private commentsLoadSub?: Subscription;
+  /** ID of the session whose threads the store has yet to return. */
+  private pendingCommentsLoadSessionId?: string;
+  private commentsSnapshotStatus: 'idle' | 'loading' | 'ready' | 'error' =
+    'idle';
+  private cachedCanWrite = false;
+  private cachedViewerId?: string;
+  private commentsLoadGeneration = 0;
+  private commentsSessionGeneration = 0;
+  private readonly commentsStore: CommentsStore =
+    inject(COMMENTS_STORE_TOKEN, {optional: true}) ??
+    inject(LocalStorageCommentsStore);
+  private readonly persistLocalThreadsFn = (
+    threads: readonly CommentThread[],
+  ): boolean =>
+    this.commentsStore instanceof LocalStorageCommentsStore
+      ? this.commentsStore.trySaveWithoutStaging(this.commentsSessionId, threads)
+      : this.commentsStore.replaceAll?.(this.commentsSessionId, threads)
+          ?.status === 'saved';
+
+  private invalidateCommentsLoad(): void {
+    this.commentsLoadGeneration += 1;
+    this.commentsLoadSub?.unsubscribe();
+    this.commentsLoadSub = undefined;
+    this.pendingCommentsLoadSessionId = undefined;
+  }
+
+  private resetCommentsSnapshotState(): void {
+    this.invalidateCommentsLoad();
+    this.cachedStoredThreads = undefined;
+    this.cachedCanWrite = false;
+    this.cachedViewerId = undefined;
+    this.commentsSnapshotStatus = 'idle';
+    this.canvasOverlaysAwaitThreads = false;
+  }
+
+  private loadThreadsFromStore(sessionId: string): readonly CommentThread[] {
+    if (!sessionId || !this.rightSidePanelEnabled) return [];
+    if (
+      this.commentsSnapshotStatus === 'ready' &&
+      this.cachedStoredThreads !== undefined
+    ) {
+      return this.cachedStoredThreads;
+    }
+    // A store that has not answered yet is not asked again.
+    if (this.pendingCommentsLoadSessionId === sessionId) return [];
+    let syncThreads: readonly CommentThread[] | undefined;
+    this.invalidateCommentsLoad();
+    const loadGen = this.commentsLoadGeneration;
+    this.pendingCommentsLoadSessionId = sessionId;
+    this.commentsSnapshotStatus = 'loading';
+    this.commentsLoadSub = this.commentsStore.load(sessionId).subscribe({
+      next: (snapshot) => {
+        if (
+          this.isContainerDestroyed ||
+          loadGen !== this.commentsLoadGeneration ||
+          !this.rightSidePanelEnabled ||
+          this.commentsSessionId !== sessionId
+        ) {
+          return;
+        }
+        this.pendingCommentsLoadSessionId = undefined;
+        const previous = this.cachedStoredThreads ?? [];
+        syncThreads = snapshot.threads;
+        this.clearUndoHistoryIfOutdated(snapshot.threads);
+        this.cachedStoredThreads = snapshot.threads;
+        this.cachedCanWrite = snapshot.canWrite;
+        this.cachedViewerId = snapshot.viewerId;
+        this.commentsSnapshotStatus = 'ready';
+        this.syncCanvasUndoRedoMode();
+        if (this.commentsStore.mode === 'remote') {
+          this.setOpenCommentCount(
+            snapshot.threads.filter((c) => !c.resolved).length,
+          );
+          if (
+            this.canvasOverlaysAwaitThreads &&
+            this.datasetReadyForAnnotationRestore &&
+            this.restoredAnnotationsSessionId !== sessionId
+          ) {
+            this.canvasOverlaysAwaitThreads = false;
+            this.restoredAnnotationsSessionId = sessionId;
+            this.restoreCanvasOverlays(snapshot.threads);
+          } else {
+            if (this.canSyncAnnotationsWithCanvas) {
+              this.reconcileRemoteCanvasOverlays(previous, snapshot.threads);
+            }
+            this.syncCanvasAnnotationLabels(snapshot.threads);
+            this.refreshMinimapAnnotationMarkers(snapshot.threads);
+          }
+          this.cdRef.markForCheck();
+        }
+      },
+      // A failed load is not cached, so that the next read asks again.
+      error: () => {
+        if (loadGen !== this.commentsLoadGeneration) return;
+        this.pendingCommentsLoadSessionId = undefined;
+        this.cachedCanWrite = false;
+        this.commentsSnapshotStatus = 'error';
+        this.syncCanvasUndoRedoMode();
+      },
+    });
+    return syncThreads ?? [];
+  }
 
   get isRightSidePanelOpen(): boolean {
     return (
@@ -3467,6 +4228,8 @@ export class TraceViewerContainer
   }
 
   ngOnDestroy() {
+    this.isContainerDestroyed = true;
+    this.invalidateCommentsLoad();
     clearTimeout(this.tourButtonPulseTimer);
     this.clearCanvasLabelEditorFocusTimer();
     this.canvasLabelEditor = null;
@@ -3553,6 +4316,9 @@ export class TraceViewerContainer
     }
     if (changes['useTraceViewerV2']) {
       this.syncMouseUpListener();
+    }
+    if (changes['commentsSessionId'] || changes['rightSidePanelEnabled']) {
+      this.resetCommentsSnapshotState();
     }
     if (changes['traceViewerModule']) {
       this.awaitingLoadAfterDatasetReset = false;
@@ -3670,13 +4436,18 @@ export class TraceViewerContainer
     if (changes['rightSidePanelTabs']) {
       this.updateRailTabs();
     }
-    if (
-      changes['commentsSessionId'] ||
-      changes['rightSidePanelEnabled'] ||
-      (changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
-        this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
-    ) {
-      this.cachedStoredThreads = undefined;
+    const closedLocalCommentsTab =
+      this.commentsStore.mode === 'local' &&
+      changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
+      this.activeRightSidePanelTab !== COMMENTS_TAB_ID;
+    const threadsBeforeCommentsTabClose = closedLocalCommentsTab
+      ? this.commentsPanel?.hasLoadedSnapshot()
+        ? this.commentsPanel.currentThreads()
+        : this.cachedStoredThreads
+      : undefined;
+    if (closedLocalCommentsTab) {
+      // Another browser tab may have changed the local threads by now.
+      this.resetCommentsSnapshotState();
     }
     if (changes['useTraceViewerV2'] || changes['disableMinimap']) {
       this.refreshMinimapAnnotationMarkers();
@@ -3690,6 +4461,7 @@ export class TraceViewerContainer
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
     ) {
       if (changes['commentsSessionId']) {
+        this.commentsSessionGeneration += 1;
         // Local uploads clear the session after replacing the canvas and may
         // not send another loading status to enable canvas edits.
         this.canvasShowsPreviousSession =
@@ -3721,11 +4493,28 @@ export class TraceViewerContainer
         this.commentAnchor = this.resolveSelectionCommentAnchor();
       }
       // Comments are only read from storage while the panel is enabled.
-      this.setOpenCommentCount(
-        this.rightSidePanelEnabled
-          ? loadOpenCommentCount(this.commentsSessionId)
-          : 0,
-      );
+      const reloadedThreads = this.rightSidePanelEnabled
+        ? this.loadThreadsFromStore(this.commentsSessionId)
+        : [];
+      // A remote store that failed or has not answered yet tells nothing about
+      // the threads of the session, so what is shown of them stays.
+      const keepsShownThreads =
+        this.rightSidePanelEnabled &&
+        !changes['commentsSessionId'] &&
+        this.commentsSnapshotStatus !== 'ready';
+      if (
+        !keepsShownThreads &&
+        threadsBeforeCommentsTabClose !== undefined &&
+        this.rightSidePanelEnabled &&
+        !threadsEqual(threadsBeforeCommentsTabClose, reloadedThreads)
+      ) {
+        this.traceUndoStack.clear();
+      }
+      if (!keepsShownThreads) {
+        this.setOpenCommentCount(
+          reloadedThreads.filter((c) => !c.resolved).length,
+        );
+      }
       if (
         (changes['rightSidePanelEnabled'] && !this.rightSidePanelEnabled) ||
         changes['commentsSessionId']
@@ -3749,15 +4538,15 @@ export class TraceViewerContainer
       } else if (
         changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
         this.activeRightSidePanelTab !== COMMENTS_TAB_ID &&
-        this.rightSidePanelEnabled
+        this.rightSidePanelEnabled &&
+        !keepsShownThreads
       ) {
-        // Reload storage explicitly because `commentsPanel` is still mounted
+        // Pass the threads explicitly because `commentsPanel` is still mounted
         // during `ngOnChanges` until Angular destroys the `@if` branch.
-        const storedThreads = loadStoredComments(this.commentsSessionId);
         if (this.datasetReadyForAnnotationRestore) {
-          this.syncCanvasAnnotationLabels(storedThreads);
+          this.syncCanvasAnnotationLabels(reloadedThreads);
         }
-        this.refreshMinimapAnnotationMarkers(storedThreads);
+        this.refreshMinimapAnnotationMarkers(reloadedThreads);
       }
     }
     if (changes['selectedEvent']) {
@@ -4304,7 +5093,20 @@ export class TraceViewerContainer
       this.cdRef.markForCheck();
       return;
     }
-    const result = syncAnnotations(this.commentsPanel?.currentThreads());
+    if (this.commentsStore.mode !== 'local') {
+      // A store that is not the browser's own storage is only written by the
+      // Annotations panel and the canvas note editor, so these overlays are
+      // kept on the canvas alone.
+      this.traceUndoStack.record(
+        {...before, threads: []},
+        {...after, threads: []},
+      );
+      this.refreshMinimapAnnotationMarkers();
+      this.cdRef.markForCheck();
+      return;
+    }
+    const result = syncAnnotations(this.currentLocalThreadsForWrite());
+    this.clearUndoHistoryIfOutdated(result.previous);
     this.traceUndoStack.record(
       {...before, threads: result.previous},
       {...after, threads: result.threads},
@@ -4318,6 +5120,13 @@ export class TraceViewerContainer
       return;
     }
     this.applySavedAnnotationThreads(result.threads);
+  }
+
+  private currentLocalThreadsForWrite(): readonly CommentThread[] | undefined {
+    if (this.commentsStore instanceof LocalStorageCommentsStore) {
+      return this.commentsStore.currentThreads(this.commentsSessionId);
+    }
+    return this.commentsPanel?.currentThreads() ?? this.cachedStoredThreads;
   }
   private cancelCanvasLabelEditIfAnchorInactive(): void {
     if (
@@ -4353,6 +5162,8 @@ export class TraceViewerContainer
           {
             resizedRange: e.detail.resizedRange,
             beforeThreads,
+            previousRanges: beforeRanges,
+            persist: this.persistLocalThreadsFn,
           },
         ),
     );
@@ -4382,7 +5193,11 @@ export class TraceViewerContainer
         syncCanvasBookmarksWithResult(
           this.commentsSessionId,
           e.detail.bookmarks,
-          {beforeThreads},
+          {
+            beforeThreads,
+            previousBookmarks: beforeBookmarks.map((timeUs) => ({timeUs})),
+            persist: this.persistLocalThreadsFn,
+          },
         ),
     );
   };
@@ -4391,6 +5206,7 @@ export class TraceViewerContainer
     if (
       !this.useTraceViewerV2 ||
       !this.canSyncAnnotationsWithCanvas ||
+      !this.canEditCanvasAnnotationLabels ||
       !isEditAnnotationLabelEvent(e)
     ) {
       return;
@@ -4418,6 +5234,10 @@ export class TraceViewerContainer
       leftPx: Math.round(leftPx),
       topPx: Math.round(topPx),
       text: d.label ?? '',
+      shownThread: findCanvasNoteThread(
+        this.getCurrentAnnotationThreads(),
+        anchor,
+      ),
     };
     this.cdRef.markForCheck();
     this.canvasLabelEditorFocusTimer = setTimeout(() => {
@@ -5024,6 +5844,9 @@ export class TraceViewerContainer
     // and may reopen the editor with `saveFailed`, which must not be dismissed
     // by this same click.
     const dismissFailedEditor = this.canvasLabelEditor?.saveFailed === true;
+    if (dismissFailedEditor) {
+      this.cancelCanvasLabelEdit();
+    }
     const el = document.activeElement;
     if (
       (el instanceof HTMLElement || el instanceof SVGElement) &&
@@ -5037,9 +5860,6 @@ export class TraceViewerContainer
       if (selection && !selection.isCollapsed) {
         selection.removeAllRanges();
       }
-    }
-    if (dismissFailedEditor) {
-      this.cancelCanvasLabelEdit();
     }
   }
 

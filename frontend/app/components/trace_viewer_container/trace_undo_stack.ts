@@ -18,12 +18,16 @@
 import {
   anchorEqual,
   anchorEventEqual,
+  type AnnotationAnchor,
+  assertNeverAnchor,
   bookmarksMatch,
   CANVAS_MATCH_TOLERANCE_US,
   type CanvasBookmarkInput,
+  type CommentAnchorEvent,
   type CommentReply,
   type CommentsChangeEvent,
   type CommentThread,
+  getThreadAnchor,
   isCanvasAnchor,
   normalizeCanvasTimeRange,
   rangesMatch,
@@ -65,6 +69,8 @@ export function normalizeUndoBookmarks(
 
 /** Default maximum number of chronological edits retained for undo/redo. */
 export const DEFAULT_MAX_TRACE_UNDO_STEPS = 50;
+/** Default maximum estimated memory retained by the undo/redo stack (4 MiB). */
+export const DEFAULT_MAX_TRACE_UNDO_BYTES = 4 * 1024 * 1024;
 
 /** Applies a panel edit without mutating overlays from the previous snapshot. */
 export function canvasAfterCommentsChange(
@@ -92,6 +98,35 @@ export function canvasAfterCommentsChange(
     };
   }
   return before;
+}
+
+/**
+ * Returns the marks of `target`, and those of `current` that an open thread in
+ * `threads` still belongs to. Without its mark, the thread would be left behind
+ * when only another tab has kept it.
+ */
+export function keepAnnotatedMarks(
+  target: CanvasMirror,
+  current: CanvasMirror,
+  threads: readonly CommentThread[],
+): CanvasMirror {
+  let {ranges, bookmarks} = target;
+  for (const thread of threads) {
+    if (thread.resolved) continue;
+    const anchor = getThreadAnchor(thread);
+    if (anchor?.kind === 'time_range') {
+      if (current.ranges.some((range) => rangesMatch(range, anchor))) {
+        ranges = addCanvasRangeToMirror(ranges, anchor);
+      }
+    } else if (anchor?.kind === 'bookmark') {
+      if (
+        current.bookmarks.some((timeUs) => bookmarksMatch({timeUs}, anchor))
+      ) {
+        bookmarks = addCanvasBookmarkToMirror(bookmarks, anchor);
+      }
+    }
+  }
+  return {ranges, bookmarks};
 }
 
 function addCanvasRangeToMirror(
@@ -262,18 +297,106 @@ export function flattenUndoTimeRanges(
   return flat;
 }
 
+function estimateStringBytes(value: string | undefined): number {
+  return value ? value.length * 2 + 16 : 0;
+}
+
+function estimateAnchorEventBytes(
+  event: CommentAnchorEvent | undefined,
+): number {
+  if (!event) return 0;
+  return (
+    64 + estimateStringBytes(event.name) + estimateStringBytes(event.trackName)
+  );
+}
+
+function estimateAnchorBytes(anchor: AnnotationAnchor | undefined): number {
+  if (!anchor) return 0;
+  switch (anchor.kind) {
+    case 'event':
+      return 32 + estimateAnchorEventBytes(anchor.event);
+    case 'time_range':
+    case 'view':
+    case 'bookmark':
+    case 'region':
+      return 64;
+    case 'flow':
+      return (
+        48 +
+        estimateAnchorEventBytes(anchor.fromEvent) +
+        estimateAnchorEventBytes(anchor.toEvent)
+      );
+    case 'detail_field':
+      return (
+        48 +
+        estimateAnchorEventBytes(anchor.event) +
+        estimateStringBytes(anchor.field) +
+        estimateStringBytes(anchor.snippet)
+      );
+    case 'counter':
+      return (
+        64 +
+        estimateStringBytes(anchor.name) +
+        estimateStringBytes(anchor.valueFormatted)
+      );
+    default:
+      return assertNeverAnchor(anchor);
+  }
+}
+
+/** Estimates in-memory footprint of an undo snapshot without serializing it. */
+export function estimateTraceUndoSnapshotBytes(
+  snapshot: TraceUndoSnapshot,
+): number {
+  let bytes =
+    64 + snapshot.ranges.length * 32 + snapshot.bookmarks.length * 8;
+  for (const thread of snapshot.threads) {
+    bytes +=
+      128 +
+      estimateStringBytes(thread.id) +
+      estimateStringBytes(thread.author) +
+      estimateStringBytes(thread.initials) +
+      estimateStringBytes(thread.anchorOp) +
+      estimateStringBytes(thread.text) +
+      estimateStringBytes(thread.resolvedBy) +
+      estimateAnchorEventBytes(thread.anchorEvent) +
+      estimateAnchorBytes(thread.anchor);
+    for (const reply of thread.replies) {
+      bytes +=
+        64 +
+        estimateStringBytes(reply.id) +
+        estimateStringBytes(reply.author) +
+        estimateStringBytes(reply.text);
+    }
+  }
+  return bytes;
+}
+
+interface SizedUndoEntry {
+  readonly snapshot: TraceUndoSnapshot;
+  readonly bytes: number;
+}
+
 /**
  * Bounded chronological undo/redo stack unifying canvas time ranges, bookmarks,
  * and Annotations panel threads.
  */
 export class TraceUndoStack {
-  private readonly undoEntries: TraceUndoSnapshot[] = [];
-  private readonly redoEntries: TraceUndoSnapshot[] = [];
+  private readonly undoEntries: SizedUndoEntry[] = [];
+  private readonly redoEntries: SizedUndoEntry[] = [];
   private readonly maxSteps: number;
+  private readonly maxBytes: number;
+  private retainedBytes = 0;
 
-  constructor(maxSteps = DEFAULT_MAX_TRACE_UNDO_STEPS) {
+  constructor(
+    maxSteps = DEFAULT_MAX_TRACE_UNDO_STEPS,
+    maxBytes = DEFAULT_MAX_TRACE_UNDO_BYTES,
+  ) {
     this.maxSteps = Number.isFinite(maxSteps)
       ? Math.max(0, Math.floor(maxSteps))
+      : 0;
+    this.maxBytes = Number.isFinite(maxBytes)
+      ? Math.max(0, Math.floor(maxBytes))
       : 0;
   }
 
@@ -293,23 +416,47 @@ export class TraceUndoStack {
     return this.redoEntries.length;
   }
 
+  get totalBytes(): number {
+    return this.retainedBytes;
+  }
+
   /**
    * Records a transition from `before` to `after`. Ignores no-op transitions
-   * and discards any pending redo branch.
+   * and discards any pending redo branch. Clears history when `before` exceeds
+   * the byte budget so Undo never jumps across an unrecorded gap.
    */
   record(before: TraceUndoSnapshot, after: TraceUndoSnapshot): boolean {
-    if (this.maxSteps <= 0 || snapshotsEqual(before, after)) return false;
-    if (this.undoEntries.length >= this.maxSteps) {
-      this.undoEntries.shift();
+    if (
+      this.maxSteps <= 0 ||
+      this.maxBytes <= 0 ||
+      snapshotsEqual(before, after)
+    ) {
+      return false;
     }
-    this.undoEntries.push(cloneSnapshot(before));
-    this.redoEntries.length = 0;
+    const bytes = estimateTraceUndoSnapshotBytes(before);
+    if (bytes > this.maxBytes) {
+      this.clear();
+      return false;
+    }
+    const cloned = cloneSnapshot(before);
+    this.clearRedo();
+    while (
+      this.undoEntries.length >= this.maxSteps ||
+      (this.undoEntries.length > 0 &&
+        this.retainedBytes + bytes > this.maxBytes)
+    ) {
+      const evicted = this.undoEntries.shift();
+      if (evicted) this.retainedBytes -= evicted.bytes;
+    }
+    this.undoEntries.push({snapshot: cloned, bytes});
+    this.retainedBytes += bytes;
     return true;
   }
 
   /**
    * Steps back one edit by pushing `current` onto redo and returning the
-   * prior snapshot to restore, or `null` if the undo stack is empty.
+   * prior snapshot to restore, or `null` if the undo stack is empty or
+   * `current` cannot be retained for redo within the byte budget.
    */
   undo(current: TraceUndoSnapshot): TraceUndoSnapshot | null {
     return this.stepHistory(this.undoEntries, this.redoEntries, current);
@@ -317,7 +464,8 @@ export class TraceUndoStack {
 
   /**
    * Steps forward one undone edit by pushing `current` onto undo and returning
-   * the next snapshot to restore, or `null` if the redo stack is empty.
+   * the next snapshot to restore, or `null` if the redo stack is empty or
+   * `current` cannot be retained for undo within the byte budget.
    */
   redo(current: TraceUndoSnapshot): TraceUndoSnapshot | null {
     return this.stepHistory(this.redoEntries, this.undoEntries, current);
@@ -326,18 +474,50 @@ export class TraceUndoStack {
   clear(): void {
     this.undoEntries.length = 0;
     this.redoEntries.length = 0;
+    this.retainedBytes = 0;
+  }
+
+  private clearRedo(): void {
+    for (const entry of this.redoEntries) {
+      this.retainedBytes -= entry.bytes;
+    }
+    this.redoEntries.length = 0;
   }
 
   private stepHistory(
-    from: TraceUndoSnapshot[],
-    to: TraceUndoSnapshot[],
+    from: SizedUndoEntry[],
+    to: SizedUndoEntry[],
     current: TraceUndoSnapshot,
   ): TraceUndoSnapshot | null {
+    if (from.length === 0) return null;
+    const currentBytes = estimateTraceUndoSnapshotBytes(current);
+    // Decline atomically if the immediate inverse cannot fit in the budget,
+    // rather than dropping `current` with no way to step back.
+    if (currentBytes > this.maxBytes) {
+      return null;
+    }
     const target = from.pop();
     if (!target) return null;
-    // `record()` caps `undoEntries` at `maxSteps` and clears `redoEntries`, so
-    // `undoEntries.length + redoEntries.length <= maxSteps` always holds here.
-    to.push(cloneSnapshot(current));
-    return target;
+    this.retainedBytes -= target.bytes;
+    const clonedCurrent = cloneSnapshot(current);
+    while (
+      from.length > 0 &&
+      this.retainedBytes + currentBytes > this.maxBytes
+    ) {
+      const evicted = from.shift();
+      if (evicted) this.retainedBytes -= evicted.bytes;
+    }
+    // Evict farthest destination entries if needed so the immediate inverse
+    // step is always retained without leaving a gap.
+    while (
+      to.length > 0 &&
+      this.retainedBytes + currentBytes > this.maxBytes
+    ) {
+      const evicted = to.shift();
+      if (evicted) this.retainedBytes -= evicted.bytes;
+    }
+    to.push({snapshot: clonedCurrent, bytes: currentBytes});
+    this.retainedBytes += currentBytes;
+    return target.snapshot;
   }
 }

@@ -21,9 +21,14 @@ inline constexpr Microseconds kEventIdentityToleranceUs = 1e-6;
 // wide tolerances or dense bursts of overlapping/instant events.
 inline constexpr size_t kMaxCandidatesPerLevel = 64;
 
+// Annotations store at most this many UTF-8 bytes of an event or track name,
+// see `MAX_ANCHOR_FIELD_BYTES` in trace_viewer_container.ts.
+inline constexpr size_t kMaxStoredNameBytes = 512;
+
 // Identifies a timeline event by what stays the same when trace data is
-// fetched again or compacted, unlike its index. Does not own the strings, so
-// it must not outlive them.
+// fetched again or compacted, unlike its index. A name or track name that was
+// cut to `kMaxStoredNameBytes` stands for all names that start with it. Does
+// not own the strings, so it must not outlive them.
 struct EventIdentity {
   absl::string_view name;
   Microseconds start_us = 0.0;

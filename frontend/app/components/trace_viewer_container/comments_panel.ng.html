@@ -94,7 +94,7 @@
     </div>
     @if (saveFailed()) {
       <div class="comments-warning" role="alert">
-        The annotations could not be saved in this browser.
+        {{saveFailedReason()}}
       </div>
     }
 

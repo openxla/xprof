@@ -295,6 +295,8 @@
               (deleteAnnotation)="onDeleteAnnotation($event)"
               (resolveAnnotation)="onResolveAnnotation($event)"
               (commentsChanged)="onCommentsChanged($event)"
+              (snapshotLoaded)="onCommentsSnapshotLoaded($event)"
+              (snapshotFailed)="onCommentsSnapshotFailed()"
               (commentPosted)="clearCommentAnchorOverride()"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
@@ -339,8 +341,20 @@
               *ngIf="editor.saveFailed"
               class="canvas-label-editor-error"
               role="alert">
-              Could not save note in this browser.
+              {{editor.saveError ?? 'Could not save note in this browser.'}}
             </span>
+          </div>
+          <div
+            *ngIf="unsavedCanvasNote as note"
+            class="canvas-unsaved-note"
+            role="alert"
+            (mousedown)="$event.stopPropagation()">
+            <span class="canvas-unsaved-note-text">
+              Note “{{note.editor.text}}” is not saved.
+              {{note.editor.saveError ?? 'Could not save note in this browser.'}}
+            </span>
+            <button *ngIf="isCanvasNoteAnchorActive(note)" mat-button type="button" (click)="retryUnsavedCanvasNote(note)">Save again</button>
+            <button mat-button type="button" (click)="discardUnsavedCanvasNote(note)">Discard</button>
           </div>
           <!-- The host can overlay the timeline, e.g. with a tooltip. -->
           <ng-content select="[canvasOverlay]"></ng-content>

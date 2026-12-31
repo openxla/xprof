@@ -30,6 +30,7 @@ import {
   linkedSignal,
   OnInit,
   output,
+  signal,
   untracked,
   viewChild,
   WritableSignal,
@@ -39,7 +40,8 @@ import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
-import {Observable, of, throwError} from 'rxjs';
+import {Observable, of, Subscription, throwError} from 'rxjs';
+import {take} from 'rxjs/operators';
 import {objectUrlFromSafeSource, setAnchorHref} from 'safevalues/dom';
 import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 
@@ -809,8 +811,13 @@ function persistCanvasThreads(
   previous: CommentThread[],
   updated: CommentThread[],
   hasPanelSnapshot: boolean,
+  persist?: (threads: readonly CommentThread[]) => boolean,
 ): CanvasSyncResult {
-  if (saveStoredComments(sessionId, updated)) {
+  const saved =
+    persist !== undefined
+      ? persist(updated)
+      : saveStoredComments(sessionId, updated);
+  if (saved) {
     return {saved: true, previous, threads: updated};
   }
   return {
@@ -866,6 +873,9 @@ function syncCanvasAnchors<
   isAnchor: (a: AnnotationAnchor | undefined) => a is T,
   options?: {
     readonly beforeThreads?: readonly CommentThread[];
+    /** What the canvas of this tab showed before. Absent if not known. */
+    readonly previousAnchors?: readonly T[];
+    readonly persist?: (threads: readonly CommentThread[]) => boolean;
     readonly transformCurrent?: (
       threads: readonly CommentThread[],
     ) => CommentThread[];
@@ -879,6 +889,10 @@ function syncCanvasAnchors<
     : current;
   const canvasIndex = new CanvasAnchorIndex<T>();
   for (const anchor of normalizedAnchors) canvasIndex.add(anchor);
+  const previousIndex = new CanvasAnchorIndex<T>();
+  for (const anchor of options?.previousAnchors ?? []) {
+    previousIndex.add(anchor);
+  }
   const listedIndex = new CanvasAnchorIndex<T>();
   const kept = transformed.flatMap((thread) => {
     if (thread.resolved) return [thread];
@@ -886,6 +900,11 @@ function syncCanvasAnchors<
     if (!isAnchor(anchor)) return [thread];
     if (canvasIndex.has(anchor)) {
       listedIndex.add(anchor);
+      return [thread];
+    }
+    // The user cannot have closed a mark that this canvas did not show, e.g.
+    // because another tab added it.
+    if (options?.previousAnchors && !previousIndex.has(anchor)) {
       return [thread];
     }
     // Closing a noted canvas mark resolves its thread so a reload does not
@@ -918,6 +937,7 @@ function syncCanvasAnchors<
     current,
     updated,
     Boolean(options?.beforeThreads),
+    options?.persist,
   );
 }
 function isAutoListedCanvasThread(thread: CommentThread): boolean {
@@ -952,19 +972,10 @@ export function trimStoredThreads(
   return threads.filter((_, idx) => !dropIndices.has(idx));
 }
 
-/**
- * Syncs canvas-originated selected time ranges into the session's stored
- * annotations, returning save status alongside pre- and post-sync snapshots.
- */
-export function syncCanvasTimeRangesWithResult(
-  sessionId: string,
+function toTimeRangeAnchors(
   ranges: readonly CanvasTimeRangeInput[],
-  options?: {
-    readonly resizedRange?: ResizedCanvasRange;
-    readonly beforeThreads?: readonly CommentThread[];
-  },
-): CanvasSyncResult {
-  const normalized: TimeRangeAnnotationAnchor[] = ranges
+): TimeRangeAnnotationAnchor[] {
+  return ranges
     .filter((r) => Number.isFinite(r.startUs) && Number.isFinite(r.endUs))
     .map(
       (r): TimeRangeAnnotationAnchor => ({
@@ -973,12 +984,46 @@ export function syncCanvasTimeRangesWithResult(
       }),
     )
     .filter((r) => r.endUs > r.startUs);
+}
+
+function toBookmarkAnchors(
+  bookmarks: readonly CanvasBookmarkInput[],
+): BookmarkAnnotationAnchor[] {
+  return bookmarks
+    .filter((b) => Number.isFinite(b.timeUs))
+    .map(
+      (b): BookmarkAnnotationAnchor => ({
+        kind: 'bookmark',
+        timeUs: b.timeUs,
+      }),
+    );
+}
+
+/**
+ * Syncs canvas-originated selected time ranges into the session's stored
+ * annotations, returning save status alongside pre- and post-sync snapshots.
+ * With `previousRanges`, only threads of these ranges are removed or resolved.
+ */
+export function syncCanvasTimeRangesWithResult(
+  sessionId: string,
+  ranges: readonly CanvasTimeRangeInput[],
+  options?: {
+    readonly resizedRange?: ResizedCanvasRange;
+    readonly beforeThreads?: readonly CommentThread[];
+    readonly previousRanges?: readonly CanvasTimeRangeInput[];
+    readonly persist?: (threads: readonly CommentThread[]) => boolean;
+  },
+): CanvasSyncResult {
+  const normalized = toTimeRangeAnchors(ranges);
   return syncCanvasAnchors<TimeRangeAnnotationAnchor>(
     sessionId,
     normalized,
     (a): a is TimeRangeAnnotationAnchor => a?.kind === 'time_range',
     {
       beforeThreads: options?.beforeThreads,
+      previousAnchors:
+        options?.previousRanges && toTimeRangeAnchors(options.previousRanges),
+      persist: options?.persist,
       transformCurrent: (threads) =>
         applyResizedCanvasRange(threads, options?.resizedRange, normalized),
     },
@@ -1003,29 +1048,29 @@ export function syncCanvasTimeRanges(
 
 /**
  * Syncs canvas-originated bookmarks into the session's stored annotations,
- * returning save status alongside pre- and post-sync snapshots.
+ * returning save status alongside pre- and post-sync snapshots. With
+ * `previousBookmarks`, only threads of these bookmarks are removed or resolved.
  */
 export function syncCanvasBookmarksWithResult(
   sessionId: string,
   bookmarks: readonly CanvasBookmarkInput[],
   options?: {
     readonly beforeThreads?: readonly CommentThread[];
+    readonly previousBookmarks?: readonly CanvasBookmarkInput[];
+    readonly persist?: (threads: readonly CommentThread[]) => boolean;
   },
 ): CanvasSyncResult {
-  const normalized: BookmarkAnnotationAnchor[] = bookmarks
-    .filter((b) => Number.isFinite(b.timeUs))
-    .map(
-      (b): BookmarkAnnotationAnchor => ({
-        kind: 'bookmark',
-        timeUs: b.timeUs,
-      }),
-    );
+  const normalized = toBookmarkAnchors(bookmarks);
   return syncCanvasAnchors<BookmarkAnnotationAnchor>(
     sessionId,
     normalized,
     (a): a is BookmarkAnnotationAnchor => a?.kind === 'bookmark',
     {
       beforeThreads: options?.beforeThreads,
+      previousAnchors:
+        options?.previousBookmarks &&
+        toBookmarkAnchors(options.previousBookmarks),
+      persist: options?.persist,
     },
   );
 }
@@ -1082,6 +1127,28 @@ export interface CanvasNoteUpdateResult extends CanvasSyncResult {
 }
 
 /**
+ * Returns the open thread that holds the note of a canvas time range or
+ * bookmark, or undefined if the anchor has no open thread.
+ */
+export function findCanvasNoteThread(
+  threads: readonly CommentThread[],
+  anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+): CommentThread | undefined {
+  const matchesAnchor = (thread: CommentThread): boolean => {
+    if (thread.resolved) return false;
+    const existing = getThreadAnchor(thread);
+    return existing !== undefined && canvasAnchorsMatch(existing, anchor);
+  };
+  // Prefer the first open thread with a non-empty note to match
+  // `extractCanvasAnnotationLabels`, falling back to the first open match.
+  return (
+    threads.find(
+      (thread) => matchesAnchor(thread) && thread.text.trim().length > 0,
+    ) ?? threads.find(matchesAnchor)
+  );
+}
+
+/**
  * Updates (or creates) the stored annotation note for a canvas time range or
  * bookmark anchor, returning whether anything changed and whether storage
  * succeeded. Skips writes when no matching open thread exists and `nextText` is
@@ -1091,34 +1158,24 @@ export function updateCanvasAnnotationNoteWithResult(
   sessionId: string,
   anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
   nextText: string,
-  options?: {readonly beforeThreads?: readonly CommentThread[]},
+  options?: {
+    readonly beforeThreads?: readonly CommentThread[];
+    readonly persist?: (threads: readonly CommentThread[]) => boolean;
+  },
 ): CanvasNoteUpdateResult {
   if (!sessionId) {
     return {changed: false, saved: false, previous: [], threads: []};
   }
   const trimmed = nextText.trim();
   const current = loadCanvasThreads(sessionId, options?.beforeThreads);
-  const matchesAnchor = (thread: CommentThread): boolean => {
-    if (thread.resolved) return false;
-    const existing = getThreadAnchor(thread);
-    return existing !== undefined && canvasAnchorsMatch(existing, anchor);
-  };
-  // Prefer the first open thread with a non-empty note to match
-  // `extractCanvasAnnotationLabels`, falling back to the first open match.
-  const notedIdx = current.findIndex(
-    (thread) => matchesAnchor(thread) && thread.text.trim().length > 0,
-  );
-  const matchIdx = notedIdx >= 0 ? notedIdx : current.findIndex(matchesAnchor);
-  if (
-    (matchIdx < 0 && !trimmed) ||
-    (matchIdx >= 0 && current[matchIdx].text === trimmed)
-  ) {
+  const match = findCanvasNoteThread(current, anchor);
+  if (match ? match.text === trimmed : !trimmed) {
     return {changed: false, saved: true, previous: current, threads: current};
   }
   let updated: CommentThread[];
-  if (matchIdx >= 0) {
-    updated = current.map((thread, idx) =>
-      idx === matchIdx ? {...thread, text: trimmed} : thread,
+  if (match) {
+    updated = current.map((thread) =>
+      thread === match ? {...thread, text: trimmed} : thread,
     );
   } else {
     updated = trimStoredThreads([
@@ -1133,6 +1190,7 @@ export function updateCanvasAnnotationNoteWithResult(
       current,
       updated,
       Boolean(options?.beforeThreads),
+      options?.persist,
     ),
   };
 }
@@ -1217,7 +1275,8 @@ export function anchorEventEqual(
   );
 }
 
-function assertNeverAnchor(value: never): never {
+/** Throws for an annotation anchor kind that a `switch` does not handle. */
+export function assertNeverAnchor(value: never): never {
   throw new Error(`Unexpected annotation anchor kind: ${String(value)}`);
 }
 
@@ -1733,6 +1792,33 @@ function reconcileDirtyLocalThreads(
     : undefined;
 }
 
+/**
+ * Threads of the local store, and the new IDs of unsaved threads and of unsaved
+ * replies (by thread) whose IDs another tab has used in the meantime.
+ */
+export interface LocalThreadsForWrite {
+  readonly threads: readonly CommentThread[];
+  readonly renamedThreadIds: ReadonlyMap<string, string>;
+  readonly renamedReplyIds: ReadonlyMap<string, ReadonlyMap<string, string>>;
+}
+
+function renameLocalIds(
+  threads: readonly CommentThread[],
+  {renamedThreadIds, renamedReplyIds}: LocalThreadsForWrite,
+): readonly CommentThread[] {
+  if (renamedThreadIds.size === 0 && renamedReplyIds.size === 0) return threads;
+  return threads.map((thread) => {
+    const replyIds = renamedReplyIds.get(thread.id);
+    return {
+      ...thread,
+      id: renamedThreadIds.get(thread.id) ?? thread.id,
+      replies: replyIds
+        ? thread.replies.map((r) => ({...r, id: replyIds.get(r.id) ?? r.id}))
+        : thread.replies,
+    };
+  });
+}
+
 /** Default `CommentsStore` backed by browser `localStorage`. */
 @Injectable({providedIn: 'root'})
 export class LocalStorageCommentsStore implements CommentsStore {
@@ -1988,6 +2074,44 @@ export class LocalStorageCommentsStore implements CommentsStore {
     return {status: commit.status, threads: commit.threads};
   }
 
+  /**
+   * Returns the latest threads like `currentThreads`, together with the IDs
+   * that this read changed. A caller that then writes with the IDs of an
+   * earlier read must map them with these.
+   */
+  readForWrite(sessionId: string): LocalThreadsForWrite {
+    if (!sessionId) {
+      return {
+        threads: [],
+        renamedThreadIds: new Map(),
+        renamedReplyIds: new Map(),
+      };
+    }
+    const {threads, renamedThreadIds, renamedReplyIds} =
+      this.readCurrentThreads(sessionId);
+    return {threads, renamedThreadIds, renamedReplyIds};
+  }
+
+  /**
+   * Returns the threads of `stored` with only the change from `base` to `target`
+   * applied to them, or undefined if the result has too many threads. `base` and
+   * `target` have the IDs from before the read that returned `stored`.
+   */
+  applyChangeToStored(
+    stored: LocalThreadsForWrite,
+    base: readonly CommentThread[],
+    target: readonly CommentThread[],
+  ): CommentThread[] | undefined {
+    return reconcileDirtyLocalThreads(
+      {
+        diskRaw: undefined,
+        baseThreads: renameLocalIds(base, stored),
+        threads: renameLocalIds(target, stored),
+      },
+      stored.threads,
+    );
+  }
+
   /** Says why the last edits of `sessionId` are not stored. */
   saveFailedReason(sessionId: string): string {
     return this.isMergeBlocked(sessionId)
@@ -2034,6 +2158,24 @@ export class LocalStorageCommentsStore implements CommentsStore {
       this.dirtySessions.set(sessionId, {...dirty, blockedDiskRaw: currentRaw});
     }
     return blocked;
+  }
+
+  /**
+   * Attempts to persist `threads` without staging them as dirty on failure.
+   * Used by canvas edits that roll back or keep an editor open when storage fails.
+   */
+  trySaveWithoutStaging(
+    sessionId: string,
+    threads: readonly CommentThread[],
+  ): boolean {
+    if (!sessionId || this.isMergeBlocked(sessionId)) return false;
+    const dirty = this.dirtySessions.get(sessionId);
+    if (dirty && dirty.diskRaw !== readDiskRaw(sessionId)) return false;
+    if (saveStoredComments(sessionId, trimStoredThreads(threads))) {
+      this.dirtySessions.delete(sessionId);
+      return true;
+    }
+    return false;
   }
 
   private readCurrentThreads(sessionId: string): {
@@ -2330,15 +2472,17 @@ export class CommentsPanel implements OnInit {
   readonly resolveAnnotation = output<ResolveAnnotationEvent>();
   /** Emits before/after threads whenever a user action edits annotations. */
   readonly commentsChanged = output<CommentsChangeEvent>();
+  /** Emits the accepted snapshot whenever the panel loads or refreshes threads. */
+  readonly snapshotLoaded = output<CommentsSnapshot>();
+  /** Emits when the threads could not be loaded or refreshed. */
+  readonly snapshotFailed = output<void>();
   readonly openCountChange = output<number>();
   /** Emits right after a new annotation is posted from the composer. */
   readonly commentPosted = output<void>();
   readonly closePanel = output<void>();
 
-  protected readonly comments = linkedSignal<readonly CommentThread[]>(() => {
-    this.revision();
-    return loadStoredComments(this.sessionId());
-  });
+  protected readonly comments = signal<readonly CommentThread[]>([]);
+  private hasLoadedSession = false;
   protected readonly filterOptions = FILTER_OPTIONS;
   protected readonly filter = linkedSignal<string, CommentFilter>({
     source: this.sessionId,
@@ -2403,11 +2547,20 @@ export class CommentsPanel implements OnInit {
     this.revision();
     return false;
   });
+  /** Says why the last change could not be stored. */
+  protected readonly saveFailedReason = computed(() => {
+    this.comments();
+    return this.commentsStore instanceof LocalStorageCommentsStore
+      ? this.commentsStore.saveFailedReason(this.sessionId())
+      : SAVE_FAILED_MESSAGE;
+  });
   /** ID of the thread that asks to confirm its deletion. */
   protected readonly deletingId = linkedSignal<string, string | undefined>({
     source: this.sessionId,
     computation: () => undefined,
   });
+  /** The thread that the user was asked to delete, as it was then. */
+  private deletingThread?: CommentThread;
   /** ID of the thread that was resolved last. */
   private readonly resolvedId = linkedSignal<string | undefined>(() => {
     this.sessionId();
@@ -2468,6 +2621,19 @@ export class CommentsPanel implements OnInit {
   });
   private exportStatusTimer: ReturnType<typeof setTimeout> | undefined;
   private isDestroyed = false;
+  /** Monotonic generation incremented on every session switch and destroy. */
+  private sessionGeneration = 0;
+  /** Monotonic revision incremented on every accepted write or external sync. */
+  private writeRevision = 0;
+  private readonly reloadAfterStaleLoad = signal(0);
+  private lastTrackedSessionId: string | undefined;
+  private readonly activeMutationSubs = new Set<Subscription>();
+  private readonly threadMutationQueues = new Map<string, Array<() => void>>();
+  private readonly pendingDraftRestores = new Set<() => void>();
+  /** Drafts whose reply or note edit waits for the threads to be loaded. */
+  private pendingThreadDrafts?: CommentDrafts;
+  /** What the local store had right before the write that is in progress. */
+  private storedBeforeWrite?: readonly CommentThread[];
 
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
@@ -2535,12 +2701,81 @@ export class CommentsPanel implements OnInit {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly injector = inject(Injector);
   private readonly draftStore = inject(CommentDraftStore, {optional: true});
+  private readonly commentsStore: CommentsStore =
+    inject(COMMENTS_STORE_TOKEN, {optional: true}) ??
+    inject(LocalStorageCommentsStore);
 
   constructor() {
     inject(DestroyRef).onDestroy(() => {
       this.isDestroyed = true;
+      this.sessionGeneration += 1;
+      this.restorePendingDrafts();
+      this.cancelActiveMutations();
       this.clearExportStatusTimer();
       this.saveDrafts();
+    });
+    effect((onCleanup) => {
+      const sessionId = this.sessionId();
+      this.revision();
+      this.reloadAfterStaleLoad();
+      if (this.lastTrackedSessionId !== sessionId) {
+        this.lastTrackedSessionId = sessionId;
+        this.sessionGeneration += 1;
+        this.cancelActiveMutations();
+      }
+      const gen = this.sessionGeneration;
+      const readWriteRevision = this.writeRevision;
+      this.hasLoadedSession = false;
+      this.saveFailed.set(false);
+      if (!sessionId) {
+        this.comments.set([]);
+        this.hasLoadedSession = true;
+        return;
+      }
+      const sub = this.commentsStore.load(sessionId).subscribe({
+        next: (snapshot) => {
+          if (
+            this.isDestroyed ||
+            this.sessionGeneration !== gen ||
+            this.sessionId() !== sessionId
+          ) {
+            return;
+          }
+          if (readWriteRevision !== this.writeRevision) {
+            this.reloadAfterStaleLoad.update((n) => n + 1);
+            return;
+          }
+          this.comments.set(snapshot.threads);
+          this.saveFailed.set(Boolean(snapshot.saveFailed));
+          this.hasLoadedSession = true;
+          this.restoreThreadDrafts(snapshot.threads);
+          this.snapshotLoaded.emit(snapshot);
+          if (this.commentsStore.mode === 'remote') {
+            // The count is read untracked. Otherwise a store that answers at
+            // once would be loaded again whenever the count changes.
+            this.openCountChange.emit(untracked(this.openCount));
+          }
+        },
+        error: () => {
+          if (
+            this.isDestroyed ||
+            this.sessionGeneration !== gen ||
+            this.sessionId() !== sessionId
+          ) {
+            return;
+          }
+          if (readWriteRevision !== this.writeRevision) {
+            this.reloadAfterStaleLoad.update((n) => n + 1);
+            return;
+          }
+          this.comments.set([]);
+          this.hasLoadedSession = true;
+          this.snapshotFailed.emit();
+        },
+      });
+      onCleanup(() => {
+        sub.unsubscribe();
+      });
     });
     // Move focus into the composer whenever the host opens Annotations for a
     // specific anchor (flow, detail field, or JSON selection).
@@ -2596,13 +2831,22 @@ export class CommentsPanel implements OnInit {
     // thread (preventing stale prompts from attaching to a reused thread ID).
     effect(() => {
       const current = this.comments();
+      if (!this.hasLoadedSession) return;
       if (current.length === 0) {
         this.searchText.set('');
         this.searchRetained.set(false);
       }
       const delId = this.deletingId();
-      if (delId !== undefined && !current.some((c) => c.id === delId)) {
-        this.deletingId.set(undefined);
+      if (delId !== undefined) {
+        // The deletion has to be confirmed again if the thread has changed.
+        const latest = current.find((c) => c.id === delId);
+        if (
+          !latest ||
+          !this.deletingThread ||
+          !threadEqual(latest, this.deletingThread)
+        ) {
+          this.deletingId.set(undefined);
+        }
       }
       const repId = this.replyingId();
       if (repId !== undefined && !current.some((c) => c.id === repId)) {
@@ -2636,7 +2880,17 @@ export class CommentsPanel implements OnInit {
           : drafts.anchor,
       );
     }
-    const current = this.comments();
+    this.pendingThreadDrafts = drafts;
+  }
+
+  /**
+   * Reopens the unsent reply and note edit once the threads are loaded, unless
+   * their thread is gone or was changed in the meantime.
+   */
+  private restoreThreadDrafts(current: readonly CommentThread[]): void {
+    const drafts = this.pendingThreadDrafts;
+    this.pendingThreadDrafts = undefined;
+    if (!drafts || drafts.sessionId !== this.sessionId()) return;
     let restoredThread: CommentThread | undefined;
     if (drafts.reply) {
       const target = current.find((c) => c.id === drafts.reply?.threadId);
@@ -2666,10 +2920,14 @@ export class CommentsPanel implements OnInit {
   private saveDrafts(): void {
     const replyingId = this.replyingId();
     const editingId = this.editingId();
+    const pending =
+      this.pendingThreadDrafts?.sessionId === this.sessionId()
+        ? this.pendingThreadDrafts
+        : undefined;
     const reply =
       replyingId !== undefined && this.replyText().trim()
         ? {threadId: replyingId, text: this.replyText()}
-        : undefined;
+        : pending?.reply;
     const edit =
       editingId !== undefined && this.editText() !== this.editOriginalText
         ? {
@@ -2678,7 +2936,7 @@ export class CommentsPanel implements OnInit {
             originalText: this.editOriginalText,
             originalResolved: this.editOriginalResolved,
           }
-        : undefined;
+        : pending?.edit;
     const text = this.draftText();
     if (!text && !reply && !edit) return;
     this.draftStore?.save({
@@ -2851,6 +3109,11 @@ export class CommentsPanel implements OnInit {
     );
   }
 
+  /** Returns whether this panel instance has finished loading its active session. */
+  hasLoadedSnapshot(): boolean {
+    return this.hasLoadedSession;
+  }
+
   /** Returns the current in-memory threads displayed by the panel. */
   currentThreads(): readonly CommentThread[] {
     return this.comments();
@@ -2864,8 +3127,11 @@ export class CommentsPanel implements OnInit {
     threads: readonly CommentThread[],
     saveFailed: boolean,
   ): void {
+    this.writeRevision += 1;
     this.resolvedId.set(undefined);
-    this.comments.set(threads);
+    // Shallow-copy so `saveFailedReason` recomputes even if callers pass the
+    // existing array reference while `saveFailed` remains true.
+    this.comments.set([...threads]);
     this.saveFailed.set(saveFailed);
   }
 
@@ -2950,14 +3216,16 @@ export class CommentsPanel implements OnInit {
   }
 
   protected addComment(): boolean {
-    const text = this.draftText().trim();
+    const rawDraft = this.draftText();
+    const text = rawDraft.trim();
     if (!text || !this.sessionId()) return false;
-    const current = this.comments();
+    const savedDraftAnchor = this.draftAnchor();
     this.draftText.set('');
     // The new thread is open, so leave the resolved threads to show it.
     this.setFilter('open');
     this.searchText.set('');
     this.searchRetained.set(false);
+    this.resolvedId.set(undefined);
     this.locatedId.set(undefined);
     const anchorInput = this.composerAnchor();
     const rawAnchor = toAnnotationAnchor(anchorInput);
@@ -2982,24 +3250,57 @@ export class CommentsPanel implements OnInit {
         anchorOp = formatAnnotationLabel(typedAnchor);
       }
     }
-    const anchorEvent =
-      typedAnchor?.kind === 'event' ? typedAnchor.event : undefined;
-    this.commitComments([
-      {
-        id: allocateThreadId(current),
-        author: 'You',
-        initials: 'ME',
-        createdAtMs: Date.now(),
-        anchorOp,
-        ...(anchorEvent ? {anchorEvent} : {}),
-        ...(typedAnchor ? {anchor: typedAnchor} : {}),
-        text,
-        resolved: false,
-        replies: [],
+    const sessionId = this.sessionId();
+    this.runStoreMutation(
+      sessionId,
+      () =>
+        this.commentsStore.createThread(sessionId, {
+          anchorOp,
+          anchor: typedAnchor,
+          text,
+        }),
+      (created) => {
+        const next = this.threadsAfterWrite(() => {
+          // Upsert by ID so a refresh that already delivered `created` does not
+          // duplicate it.
+          const current = this.comments();
+          return current.some((c) => c.id === created.id)
+            ? this.mergeUpdatedThread(created)
+            : [created, ...current];
+        });
+        this.applyCommittedComments(next, false);
+        this.commentPosted.emit();
       },
-      ...current,
-    ]);
-    this.commentPosted.emit();
+      () => {
+        const next = this.readCurrentLocalThreads(sessionId, () => {
+          const anchorEvent =
+            typedAnchor?.kind === 'event' ? typedAnchor.event : undefined;
+          const fallbackThread: CommentThread = {
+            id: allocateThreadId(this.comments()),
+            author: 'You',
+            initials: 'ME',
+            createdAtMs: Date.now(),
+            anchorOp,
+            ...(anchorEvent ? {anchorEvent} : {}),
+            ...(typedAnchor ? {anchor: typedAnchor} : {}),
+            text,
+            resolved: false,
+            replies: [],
+          };
+          return [fallbackThread, ...this.comments()];
+        });
+        this.applyCommittedComments(next, true);
+        this.commentPosted.emit();
+      },
+      {
+        onRemoteRestoreDraft: () => {
+          if (!this.draftText().trim()) {
+            this.draftText.set(rawDraft);
+            this.draftAnchor.set(savedDraftAnchor);
+          }
+        },
+      },
+    );
     return true;
   }
 
@@ -3058,25 +3359,65 @@ export class CommentsPanel implements OnInit {
     const card =
       button instanceof HTMLElement ? button.closest('.comments-card') : null;
     const hadFocus = card?.contains(document.activeElement) ?? false;
+    const sessionId = this.sessionId();
     const nextResolved = !thread.resolved;
-    const updated = this.comments().map((c) =>
-      c.id === thread.id ? {...c, resolved: nextResolved} : c,
+    this.resolvedId.set(undefined);
+    const finishResolve = (
+      next: readonly CommentThread[],
+      targetThread: CommentThread,
+      failed: boolean,
+    ) => {
+      const anchor = getThreadAnchor(targetThread);
+      const resolvedAnchor =
+        isCanvasAnchor(anchor) &&
+        (!targetThread.resolved ||
+          !this.hasOtherOpenThreadWithSameCanvasAnchor(
+            targetThread,
+            anchor,
+            next,
+          ))
+          ? {anchor, resolved: targetThread.resolved}
+          : undefined;
+      this.applyCommittedComments(next, failed, {resolvedAnchor});
+      if (targetThread.resolved) this.resolvedId.set(targetThread.id);
+      if (resolvedAnchor) this.resolveAnnotation.emit(resolvedAnchor);
+      if (hadFocus) this.focusAfterThreadLeft(index);
+    };
+    this.runStoreMutation(
+      sessionId,
+      (toStoredId) => {
+        const latest =
+          this.comments().find((c) => c.id === thread.id) ?? thread;
+        const expectedVersion =
+          latest.text === thread.text ? latest.version : thread.version;
+        return this.commentsStore.setResolved(
+          sessionId,
+          toStoredId(thread.id),
+          nextResolved,
+          expectedVersion,
+        );
+      },
+      (saved) => {
+        const merged = this.threadsAfterWrite(() =>
+          this.mergeUpdatedThread(saved),
+        );
+        const applied = merged.find((c) => c.id === saved.id) ?? saved;
+        finishResolve(merged, applied, false);
+      },
+      (toStoredId) => {
+        const next = this.readCurrentLocalThreads(sessionId, () =>
+          this.comments().map((c) =>
+            c.id === thread.id ? {...c, resolved: nextResolved} : c,
+          ),
+        );
+        const applied = next.find((c) => c.id === toStoredId(thread.id)) ?? {
+          ...thread,
+          resolved: nextResolved,
+        };
+        finishResolve(next, applied, true);
+      },
+      {threadId: thread.id},
     );
-    const anchor = getThreadAnchor(thread);
-    const resolvedAnchor =
-      isCanvasAnchor(anchor) &&
-      (!nextResolved ||
-        !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, updated))
-        ? {anchor, resolved: nextResolved}
-        : undefined;
-    this.commitComments(updated, {resolvedAnchor});
-    if (nextResolved) {
-      this.resolvedId.set(thread.id);
-    }
-    if (resolvedAnchor) {
-      this.resolveAnnotation.emit(resolvedAnchor);
-    }
-    if (hadFocus) this.focusAfterThreadLeft(index);
   }
 
   protected undoResolve(thread: CommentThread, event: Event): void {
@@ -3105,26 +3446,103 @@ export class CommentsPanel implements OnInit {
     this.resolvedId.set(undefined);
     this.locatedId.set(undefined);
     if (this.editingId() === thread.id) this.cancelEditNote();
+    this.deletingThread = thread;
     this.deletingId.set(thread.id);
   }
 
   protected deleteThread(thread: CommentThread): void {
+    const sessionId = this.sessionId();
     this.locatedId.set(undefined);
     this.deletingId.set(undefined);
     if (this.replyingId() === thread.id) this.closeReplyBox();
     if (this.editingId() === thread.id) this.cancelEditNote();
-    const remaining = this.comments().filter((c) => c.id !== thread.id);
-    const anchor = getThreadAnchor(thread);
-    const deletedAnchor =
-      anchor &&
-      !thread.resolved &&
-      !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, remaining)
-        ? anchor
-        : undefined;
-    this.commitComments(remaining, {deletedAnchor});
-    if (deletedAnchor) {
-      this.deleteAnnotation.emit(deletedAnchor);
-    }
+    const finishDelete = (failed: boolean) => {
+      // Another request may have changed the threads in the meantime.
+      const current = this.comments();
+      const remaining = this.threadsAfterWrite(() =>
+        current.filter((c) => c.id !== thread.id),
+      );
+      const deleted = current.find((c) => c.id === thread.id) ?? thread;
+      const anchor = getThreadAnchor(deleted);
+      const deletedAnchor =
+        anchor &&
+        !deleted.resolved &&
+        !this.hasOtherOpenThreadWithSameCanvasAnchor(deleted, anchor, remaining)
+          ? anchor
+          : undefined;
+      this.applyCommittedComments(remaining, failed, {deletedAnchor});
+      if (deletedAnchor) this.deleteAnnotation.emit(deletedAnchor);
+    };
+    let alreadyDeletedLocal = false;
+    this.runStoreMutation(
+      sessionId,
+      (toStoredId) => {
+        const storedId = toStoredId(thread.id);
+        if (this.commentsStore.mode === 'local') {
+          const localThreads = this.readCurrentLocalThreads(sessionId, () =>
+            this.comments(),
+          );
+          const latestLocal = localThreads.find((c) => c.id === storedId);
+          if (!latestLocal) {
+            alreadyDeletedLocal = true;
+            return of(undefined);
+          }
+          if (!threadEqual(latestLocal, {...thread, id: storedId})) {
+            const hasDirty =
+              this.commentsStore instanceof LocalStorageCommentsStore &&
+              this.commentsStore.hasDirtySession(sessionId);
+            this.comments.set(localThreads);
+            this.saveFailed.set(hasDirty);
+            this.openCountChange.emit(this.openCount());
+            this.snapshotLoaded.emit({
+              threads: localThreads,
+              canWrite: true,
+              maxThreads: MAX_STORED_THREADS,
+              ...(hasDirty ? {saveFailed: true} : {}),
+            });
+            return throwError(
+              () =>
+                new CommentsStoreError(
+                  'conflict',
+                  'Annotation changed before deletion — please review and confirm again.',
+                ),
+            );
+          }
+        }
+        const latest = this.comments().find((c) => c.id === thread.id);
+        if (
+          this.commentsStore.mode === 'remote' &&
+          latest &&
+          thread.version !== undefined &&
+          latest.version !== undefined &&
+          latest.version !== thread.version
+        ) {
+          return throwError(
+            () =>
+              new CommentsStoreError(
+                'conflict',
+                'Annotation changed before deletion — please review and confirm again.',
+              ),
+          );
+        }
+        return this.commentsStore.deleteThread(
+          sessionId,
+          storedId,
+          thread.version,
+        );
+      },
+      () => {
+        const failed =
+          alreadyDeletedLocal &&
+          this.commentsStore instanceof LocalStorageCommentsStore &&
+          this.commentsStore.hasDirtySession(sessionId);
+        finishDelete(failed);
+      },
+      () => {
+        finishDelete(true);
+      },
+      {threadId: thread.id},
+    );
   }
 
   protected startReply(threadId: string): void {
@@ -3207,16 +3625,58 @@ export class CommentsPanel implements OnInit {
   }
 
   protected saveEditNote(thread: CommentThread): void {
-    const nextText = this.editText().trim();
+    const sessionId = this.sessionId();
+    const rawEdit = this.editText();
+    const nextText = rawEdit.trim();
     if (!nextText && !this.canClearNote(thread)) {
       return;
     }
     this.cancelEditNote(thread.id);
     if (nextText === thread.text) return;
-    this.commitComments(
-      this.comments().map((c) =>
-        c.id === thread.id ? {...c, text: nextText} : c,
-      ),
+    this.runStoreMutation(
+      sessionId,
+      (toStoredId) => {
+        const latest =
+          this.comments().find((c) => c.id === thread.id) ?? thread;
+        const expectedVersion =
+          latest.text === thread.text && latest.resolved === thread.resolved
+            ? latest.version
+            : thread.version;
+        return this.commentsStore.updateThread(
+          sessionId,
+          toStoredId(thread.id),
+          {text: nextText},
+          expectedVersion,
+        );
+      },
+      (saved) => {
+        this.applyCommittedComments(
+          this.threadsAfterWrite(() => this.mergeUpdatedThread(saved)),
+          false,
+        );
+        if (saved.id !== thread.id) this.focusEditButton(saved.id);
+      },
+      () => {
+        this.applyCommittedComments(
+          this.readCurrentLocalThreads(sessionId, () =>
+            this.comments().map((c) =>
+              c.id === thread.id ? {...c, text: nextText} : c,
+            ),
+          ),
+          true,
+        );
+      },
+      {
+        threadId: thread.id,
+        onRemoteRestoreDraft: () => {
+          if (this.editingId() === undefined && !this.editText().trim()) {
+            this.editingId.set(thread.id);
+            this.editText.set(rawEdit);
+            this.editOriginalText = thread.text;
+            this.editOriginalResolved = thread.resolved;
+          }
+        },
+      },
     );
   }
 
@@ -3257,21 +3717,51 @@ export class CommentsPanel implements OnInit {
   }
 
   protected submitReply(thread: CommentThread): void {
-    const text = this.replyText().trim();
+    const sessionId = this.sessionId();
+    const rawReply = this.replyText();
+    const text = rawReply.trim();
     if (!text) return;
-    const reply: CommentReply = {
-      id: allocateThreadId(this.comments()),
-      author: 'You',
-      createdAtMs: Date.now(),
-      text,
-    };
     this.closeReplyBox();
-    this.commitComments(
-      this.comments().map((c) =>
-        c.id === thread.id ? {...c, replies: [...c.replies, reply]} : c,
-      ),
+    this.runStoreMutation(
+      sessionId,
+      // The version of the thread is left out, so that the reply is added to
+      // the replies that others have sent in the meantime.
+      (toStoredId) =>
+        this.commentsStore.addReply(sessionId, toStoredId(thread.id), text),
+      (saved) => {
+        this.applyCommittedComments(
+          this.threadsAfterWrite(() => this.mergeUpdatedThread(saved)),
+          false,
+        );
+        this.focusReplyLink(saved.id);
+      },
+      (toStoredId) => {
+        const next = this.readCurrentLocalThreads(sessionId, () => {
+          const fallbackReply: CommentReply = {
+            id: allocateThreadId(this.comments()),
+            author: 'You',
+            createdAtMs: Date.now(),
+            text,
+          };
+          return this.comments().map((c) =>
+            c.id === thread.id
+              ? {...c, replies: [...c.replies, fallbackReply]}
+              : c,
+          );
+        });
+        this.applyCommittedComments(next, true);
+        this.focusReplyLink(toStoredId(thread.id));
+      },
+      {
+        threadId: thread.id,
+        onRemoteRestoreDraft: () => {
+          if (this.replyingId() === undefined && !this.replyText().trim()) {
+            this.replyingId.set(thread.id);
+            this.replyText.set(rawReply);
+          }
+        },
+      },
     );
-    this.focusReplyLink(thread.id);
   }
 
   private closeReplyBox(): void {
@@ -3323,17 +3813,200 @@ export class CommentsPanel implements OnInit {
     );
   }
 
-  private commitComments(
+  private restorePendingDrafts(): void {
+    for (const restore of this.pendingDraftRestores) {
+      restore();
+    }
+    this.pendingDraftRestores.clear();
+  }
+
+  private cancelActiveMutations(): void {
+    for (const sub of this.activeMutationSubs) {
+      sub.unsubscribe();
+    }
+    this.activeMutationSubs.clear();
+    this.threadMutationQueues.clear();
+    this.pendingDraftRestores.clear();
+  }
+
+  private mergeUpdatedThread(saved: CommentThread): readonly CommentThread[] {
+    return this.comments().map((c) => {
+      if (c.id !== saved.id) return c;
+      if (
+        c.version !== undefined &&
+        saved.version !== undefined &&
+        saved.version < c.version
+      ) {
+        return c;
+      }
+      return saved;
+    });
+  }
+
+  /**
+   * Returns the threads to show after a write. The local store has the changes
+   * of other tabs, too, so its threads are preferred to those of `update`.
+   */
+  private threadsAfterWrite(
+    update: () => readonly CommentThread[],
+  ): readonly CommentThread[] {
+    return this.commentsStore.mode === 'local'
+      ? this.readCurrentLocalThreads(this.sessionId(), update)
+      : update();
+  }
+
+  private readCurrentLocalThreads(
+    sessionId: string,
+    fallback: () => readonly CommentThread[],
+  ): readonly CommentThread[] {
+    let staged: readonly CommentThread[] | undefined;
+    const sub = this.commentsStore.load(sessionId).subscribe({
+      next: (snapshot) => {
+        staged = snapshot.threads;
+      },
+    });
+    sub.unsubscribe();
+    return staged ?? fallback();
+  }
+
+  private advanceThreadQueue(threadId: string): void {
+    const queue = this.threadMutationQueues.get(threadId);
+    if (!queue || queue.length === 0) {
+      this.threadMutationQueues.delete(threadId);
+      return;
+    }
+    const next = queue.shift();
+    next?.();
+  }
+
+  /**
+   * Sends a request to the store. The local store may have changed the ID of an
+   * unsaved thread since the panel listed it, so the callbacks get a function
+   * that maps a listed ID to the current one.
+   */
+  private runStoreMutation<T>(
+    sessionId: string,
+    createRequest: (toStoredId: (listedId: string) => string) => Observable<T>,
+    onSuccess: (result: T) => void,
+    onLocalFallback: (toStoredId: (listedId: string) => string) => void,
+    options?: {
+      readonly threadId?: string;
+      readonly onRemoteRestoreDraft?: () => void;
+    },
+  ): void {
+    const gen = this.sessionGeneration;
+    const restoreDraft =
+      this.commentsStore.mode === 'remote'
+        ? options?.onRemoteRestoreDraft
+        : undefined;
+    if (restoreDraft) {
+      this.pendingDraftRestores.add(restoreDraft);
+    }
+    const execute = (done: () => void) => {
+      if (
+        this.isDestroyed ||
+        this.sessionGeneration !== gen ||
+        this.sessionId() !== sessionId
+      ) {
+        if (restoreDraft) this.pendingDraftRestores.delete(restoreDraft);
+        done();
+        return;
+      }
+      let settled = false;
+      let sub: Subscription | undefined;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        if (restoreDraft) this.pendingDraftRestores.delete(restoreDraft);
+        if (sub) this.activeMutationSubs.delete(sub);
+        this.storedBeforeWrite = undefined;
+        done();
+      };
+      let toStoredId = (listedId: string) => listedId;
+      if (this.commentsStore instanceof LocalStorageCommentsStore) {
+        const {threads, renamedThreadIds} =
+          this.commentsStore.readForWrite(sessionId);
+        this.storedBeforeWrite = threads;
+        toStoredId = (listedId) => renamedThreadIds.get(listedId) ?? listedId;
+      } else if (this.commentsStore.mode === 'local') {
+        this.storedBeforeWrite = this.readCurrentLocalThreads(sessionId, () =>
+          this.comments(),
+        );
+      }
+      sub = createRequest(toStoredId)
+        .pipe(take(1))
+        .subscribe({
+          next: (result) => {
+            if (
+              !this.isDestroyed &&
+              this.sessionGeneration === gen &&
+              this.sessionId() === sessionId
+            ) {
+              onSuccess(result);
+            }
+            settle();
+          },
+          error: (err: unknown) => {
+            if (
+              !this.isDestroyed &&
+              this.sessionGeneration === gen &&
+              this.sessionId() === sessionId
+            ) {
+              if (
+                this.commentsStore.mode === 'local' &&
+                err instanceof CommentsStoreError &&
+                err.code === 'storage_failed'
+              ) {
+                onLocalFallback(toStoredId);
+              } else {
+                options?.onRemoteRestoreDraft?.();
+              }
+            }
+            settle();
+          },
+          complete: () => {
+            settle();
+          },
+        });
+      if (!settled) {
+        this.activeMutationSubs.add(sub);
+      }
+    };
+    const threadId = options?.threadId;
+    if (!threadId) {
+      execute(() => {});
+      return;
+    }
+    const queue = this.threadMutationQueues.get(threadId);
+    const task = () => {
+      execute(() => {
+        this.advanceThreadQueue(threadId);
+      });
+    };
+    if (queue) {
+      queue.push(task);
+      return;
+    }
+    this.threadMutationQueues.set(threadId, []);
+    task();
+  }
+
+  private applyCommittedComments(
     updated: readonly CommentThread[],
+    saveFailed: boolean,
     meta?: Pick<CommentsChangeEvent, 'deletedAnchor' | 'resolvedAnchor'>,
   ): void {
-    const previous = this.comments();
+    this.writeRevision += 1;
+    // Undo restores `previous`, so it must have the changes of other tabs.
+    const previous = this.storedBeforeWrite ?? this.comments();
     // Threads beyond the limit are dropped here, not only from storage, so
     // that the panel never shows a thread that is not stored.
-    const kept = trimStoredThreads(updated);
+    const kept =
+      this.commentsStore.mode === 'local'
+        ? trimStoredThreads(updated)
+        : [...updated];
     this.resolvedId.set(undefined);
     this.comments.set(kept);
-    const saveFailed = !saveStoredComments(this.sessionId(), kept);
     this.saveFailed.set(saveFailed);
     this.openCountChange.emit(this.openCount());
     this.commentsChanged.emit({

@@ -187,6 +187,49 @@ TEST(FindEventByIdentityTest, DoesNotFindEventOfOtherProcessOrTrack) {
   EXPECT_EQ(on_steps_track.status, EventLookupStatus::kNotFound);
 }
 
+TEST(FindEventByIdentityTest, FindsEventByNamesThatAnnotationsCut) {
+  const std::string long_name(kMaxStoredNameBytes + 100, 'x');
+  // The 2-byte character at the limit is dropped as a whole.
+  const std::string accented_name =
+      std::string(kMaxStoredNameBytes - 1, 'y') + "\u00e9 tail";
+  const std::string long_track(kMaxStoredNameBytes + 1, 't');
+  FlameChartTimelineData data =
+      MakeData({{long_name, 10.0, 2.0}, {accented_name, 20.0, 2.0}});
+  data.groups[0].name = long_track;
+
+  EXPECT_EQ(FindEventByIdentity(
+                data, {.name = long_name.substr(0, kMaxStoredNameBytes),
+                       .start_us = 10.0,
+                       .duration_us = 2.0})
+                .event_index,
+            0);
+  EXPECT_EQ(FindEventByIdentity(
+                data, {.name = accented_name.substr(0, kMaxStoredNameBytes - 1),
+                       .start_us = 20.0,
+                       .duration_us = 2.0,
+                       .track_name = long_track.substr(0, kMaxStoredNameBytes)})
+                .event_index,
+            1);
+}
+
+TEST(FindEventByIdentityTest, DoesNotFindEventByShorterStartOfItsName) {
+  const std::string long_name(kMaxStoredNameBytes + 100, 'x');
+  const FlameChartTimelineData data =
+      MakeData({{"fusion.12", 10.0, 2.0}, {long_name, 20.0, 2.0}});
+
+  EXPECT_EQ(
+      FindEventByIdentity(
+          data, {.name = "fusion.1", .start_us = 10.0, .duration_us = 2.0})
+          .status,
+      EventLookupStatus::kNotFound);
+  EXPECT_EQ(FindEventByIdentity(
+                data, {.name = long_name.substr(0, kMaxStoredNameBytes - 1),
+                       .start_us = 20.0,
+                       .duration_us = 2.0})
+                .status,
+            EventLookupStatus::kNotFound);
+}
+
 TEST(FindEventByIdentityTest, FindsEventAtLargeTimestamp) {
   // The default tolerance is smaller than the spacing of doubles here.
   constexpr Microseconds kStartUs = 1e12;

@@ -57,6 +57,10 @@ $search-bar-height: 56px;
     color: var(--mat-sys-on-surface-variant);
   }
 
+  .canvas-unsaved-note {
+    background: var(--mat-sys-surface-container-high);
+  }
+
   ::ng-deep as-split > .as-split-gutter .as-split-gutter-icon {
     filter: invert(0.82);
   }
@@ -234,6 +238,31 @@ iframe {
   font-family: 'Google Sans Text', 'Google Sans', Roboto, sans-serif;
   font-size: 11px;
   line-height: 15px;
+}
+
+.canvas-unsaved-note {
+  position: absolute;
+  z-index: 30;
+  bottom: 16px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 32px);
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--mat-sys-error, #b3261e);
+  border-radius: 8px;
+  background: var(--mat-sys-surface-container-lowest, #fff);
+  color: var(--mat-sys-on-surface, #1f1f1f);
+  font-family: 'Google Sans Text', 'Google Sans', Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.canvas-unsaved-note-text {
+  max-height: 72px;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 
 .canvas-label-editor-input {

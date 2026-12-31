@@ -40,13 +40,28 @@ TimingMatch MatchTiming(const FlameChartTimelineData& data, size_t index,
   return TimingMatch::kNone;
 }
 
+// Returns whether `stored` is `name`, or what is left of it when an annotation
+// cuts it to `kMaxStoredNameBytes` without splitting a UTF-8 character.
+bool MatchesStoredName(absl::string_view name, absl::string_view stored) {
+  if (name == stored) return true;
+  if (name.size() <= kMaxStoredNameBytes) return false;
+  size_t length = kMaxStoredNameBytes;
+  // Continuation bytes look like 0b10xxxxxx.
+  while (length > 0 &&
+         (static_cast<unsigned char>(name[length]) & 0xC0) == 0x80) {
+    --length;
+  }
+  return name.substr(0, length) == stored;
+}
+
 // Returns whether `identity` allows an event on the track `group`, which is
 // null for an event that is on no track.
 bool AllowsTrack(const EventIdentity& identity, const Group* group) {
   if (!identity.pid.has_value() && identity.track_name.empty()) return true;
   if (group == nullptr) return false;
   return (!identity.pid.has_value() || group->pid == *identity.pid) &&
-         (identity.track_name.empty() || group->name == identity.track_name);
+         (identity.track_name.empty() ||
+          MatchesStoredName(group->name, identity.track_name));
 }
 
 absl::string_view EventName(const FlameChartTimelineData& data,
@@ -163,7 +178,7 @@ EventLookupResult FindEventByIdentity(const FlameChartTimelineData& data,
     for (size_t k = 0; k < window.events.size(); ++k) {
       const int index = window.events[k];
       if (!IsTimedEvent(data, index) ||
-          EventName(data, group, index) != identity.name) {
+          !MatchesStoredName(EventName(data, group, index), identity.name)) {
         continue;
       }
       switch (MatchTiming(data, index, identity, tolerance_us)) {
@@ -227,7 +242,7 @@ bool MatchesEventIdentity(const FlameChartTimelineData& data, int event_index,
   const Group* const group =
       data.FindGroupForLevel(data.GetEntryLevelSafe(index));
   return AllowsTrack(identity, group) &&
-         EventName(data, group, index) == identity.name;
+         MatchesStoredName(EventName(data, group, index), identity.name);
 }
 
 }  // namespace traceviewer

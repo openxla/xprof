@@ -11895,6 +11895,108 @@ class TimelineDragSelectionTest : public RealTimelineImGuiFixture {
   }
 };
 
+class ZoomToSelectionTest : public RealTimelineImGuiFixture {
+ protected:
+  void SetUp() override {
+    RealTimelineImGuiFixture::SetUp();
+    timeline_.SetTimelineData(CreateTimelineData({
+        {.name = "a", .start_time = 1000.0, .total_time = 50.0, .level = 0},
+        {.name = "b", .start_time = 1100.0, .total_time = 100.0, .level = 1},
+        {.name = "long", .start_time = 0.0, .total_time = 8e6, .level = 2},
+        {.name = "short", .start_time = 5000.0, .total_time = 1.0, .level = 3},
+        {.name = "instant",
+         .start_time = 1150.0,
+         .total_time = 0.0,
+         .level = 4},
+        {.name = "marker",
+         .start_time = 1160.0,
+         .total_time = std::numeric_limits<double>::quiet_NaN(),
+         .level = 5},
+    }));
+    timeline_.set_data_time_range({0.0, 1e7});
+    timeline_.SetVisibleRange({0.0, 1e7});
+    SimulateFrame();
+  }
+
+  void PressF() {
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_F, true);
+    SimulateFrame();
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_F, false);
+    SimulateFrame();
+  }
+};
+
+TEST_F(ZoomToSelectionTest, KeyFShowsMultiSelectionWithContext) {
+  SetSelectedEventIndices(timeline_, {0, 1});
+
+  PressF();
+
+  // The selection spans [1000, 1200] us, shown with 2.5 times its duration.
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 850.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1350.0);
+  EXPECT_THAT(CollectSetBits(timeline_.selected_event_indices_for_test()),
+              ElementsAre(0, 1));
+}
+
+TEST_F(ZoomToSelectionTest, LongMultiSelectionStaysFullyVisible) {
+  timeline_.SetVisibleRange({0.0, 100.0});
+  SetSelectedEventIndices(timeline_, {0, 2});
+
+  EXPECT_TRUE(timeline_.ZoomToSelection());
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 0.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 8e6);
+}
+
+TEST_F(ZoomToSelectionTest, ShortMultiSelectionIsNotZoomedTooFar) {
+  SetSelectedEventIndices(timeline_, {3});
+
+  EXPECT_TRUE(timeline_.ZoomToSelection());
+
+  EXPECT_NEAR(timeline_.visible_range_target().duration(),
+              kEventNavigationMinDurationMicros, 1e-6);
+}
+
+TEST_F(ZoomToSelectionTest, CentersOnMultiSelectedInstantEvent) {
+  for (const auto& [index, time] :
+       {std::pair(4, 1150.0), std::pair(5, 1160.0)}) {
+    SCOPED_TRACE(index);
+    SetSelectedEventIndices(timeline_, {index});
+
+    EXPECT_TRUE(timeline_.ZoomToSelection());
+
+    const TimeRange& range = timeline_.visible_range_target();
+    EXPECT_NEAR(range.center(), time, 1e-6);
+    EXPECT_NEAR(range.duration(), kEventNavigationMinDurationMicros, 1e-6);
+  }
+}
+
+TEST_F(ZoomToSelectionTest, InstantEventsDoNotWidenMultiSelection) {
+  SetSelectedEventIndices(timeline_, {1, 4, 5});
+
+  EXPECT_TRUE(timeline_.ZoomToSelection());
+
+  // The instant events are inside of [1100, 1200] us.
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 1025.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1275.0);
+}
+
+TEST_F(ZoomToSelectionTest, SingleSelectionTakesPrecedence) {
+  timeline_.set_selected_event_index_for_test(1);
+
+  PressF();
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 1025.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1275.0);
+}
+
+TEST_F(ZoomToSelectionTest, DoesNothingWithoutSelection) {
+  EXPECT_FALSE(timeline_.ZoomToSelection());
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 0.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1e7);
+}
+
 TEST_F(RealTimelineImGuiFixture, ZoomEventInvalidIndexReturnsEarly) {
   FlameChartTimelineData data;  // timeline_ is RealTimelineImGuiFixture
   data.entry_start_times.push_back(100.0);
@@ -14420,9 +14522,7 @@ TEST_F(TimelineImGuiFixture,
   SimulateFrame();
 
   // Switching from MouseMode::kZoom to MouseMode::kPan in the middle of a drag
-  // (exercising the HandleMouseDrag fallback path, because the pan was not
-  // applied before drawing while the frame started in MouseMode::kZoom) must
-  // also snap without animation lag.
+  // cancels the active zoom drag instead of falling through into panning.
   Animation::ClearAll();
   timeline_.set_mouse_mode(MouseMode::kZoom);
   timeline_.SetVisibleRange({1000.0, 2000.0}, /*animate=*/false);
@@ -14438,13 +14538,12 @@ TEST_F(TimelineImGuiFixture,
   ImGui::EndFrame();
   io.AddKeyEvent(ImGuiKey_2, false);
 
-  EXPECT_GT(timeline_.visible_range().start(), 1000.0);
+  EXPECT_EQ(timeline_.visible_range(), TimeRange(1000.0, 2000.0));
   EXPECT_EQ(timeline_.visible_range(), timeline_.visible_range_target());
   EXPECT_FALSE(Animation::HasActiveAnimations());
 
   // Subsequent keyboard panning on the release frame must remain smoothly
-  // animated, verifying that the HandleMouseDrag fallback resets
-  // `is_mouse_drag_panning_` after Pan().
+  // animated rather than snap like a mouse drag.
   io.AddMouseButtonEvent(0, false);
   io.AddKeyEvent(ImGuiKey_D, true);
   ImGui::NewFrame();
@@ -15904,6 +16003,69 @@ class TimelineClickOrDragTest : public TimeRangeDeleteButtonTest {
     EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
   }
 };
+
+TEST_F(TimelineClickOrDragTest, PanDragDoesNotTurnIntoZoomDrag) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({300.0, 500.0});
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(600.0f, 500.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(700.0f, 500.0f);
+  SimulateFrame();
+  const TimeRange panned_range = timeline_.visible_range();
+  ASSERT_LT(panned_range.start(), 300.0);
+
+  // Zoom mode was only suspended, and is restored during the drag.
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  io.AddMousePosEvent(700.0f, 700.0f);
+  SimulateFrame();
+  SimulateFrame();
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().start(), panned_range.start());
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().end(), panned_range.end());
+
+  // The next drag zooms.
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  PressMoveRelease({ImVec2(700.0f, 500.0f), ImVec2(700.0f, 600.0f)});
+  EXPECT_NE(timeline_.visible_range().duration(), panned_range.duration());
+}
+
+TEST_F(TimelineClickOrDragTest, ZoomDragDoesNotTurnIntoPanDrag) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({300.0, 500.0});
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(600.0f, 500.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(600.0f, 600.0f);
+  SimulateFrame();
+  const TimeRange zoomed_range = timeline_.visible_range();
+  ASSERT_NE(zoomed_range.duration(), 200.0);
+
+  // Switching from zoom mode to pan mode mid-drag cancels the gesture instead
+  // of falling through into panning.
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  io.AddMousePosEvent(750.0f, 600.0f);
+  SimulateFrame();
+  SimulateFrame();
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().start(), zoomed_range.start());
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().end(), zoomed_range.end());
+
+  // The next drag pans normally.
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  PressMoveRelease({ImVec2(700.0f, 500.0f), ImVec2(800.0f, 500.0f)});
+  EXPECT_LT(timeline_.visible_range().start(), zoomed_range.start());
+}
 
 TEST_F(TimelineClickOrDragTest, HeldPressOnRangeEdgeDoesNotResize) {
   const float row_y = SelectTimeRangeAndGetFirstRowY();

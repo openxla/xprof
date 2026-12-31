@@ -1819,8 +1819,14 @@ class Timeline {
   virtual void Zoom(float zoom_factor);
 
   void set_mouse_mode(MouseMode mode) {
+    // End an active drag whenever switching into or out of zoom mode so a pan
+    // drag never turns into a zoom drag (or vice versa) mid-gesture.
+    const bool crosses_zoom_mode =
+        (mode == MouseMode::kZoom || mouse_mode_ == MouseMode::kZoom) &&
+        is_dragging_ && !time_range_resizing_state_.has_value();
     if (mode != mouse_mode_ &&
-        (is_selecting_ || cleared_multi_selection_on_press_)) {
+        (is_selecting_ || cleared_multi_selection_on_press_ ||
+         crosses_zoom_mode)) {
       CancelActiveMouseInteraction();
     }
     mouse_mode_ = mode;
@@ -2048,6 +2054,10 @@ class Timeline {
 
   // Navigates to and selects the event with the given index, zooming to it.
   void ZoomEvent(int event_index);
+
+  // Zooms to the selected event or, if several events are selected, to the time
+  // range that they span. Returns false if no event is selected.
+  bool ZoomToSelection();
 
   // Navigates selection to the previous event on the current level/track.
   void SelectPreviousEvent();
@@ -3402,7 +3412,10 @@ class Timeline {
   // multiple selection (via selected_event_indices_) or single selection
   // (via selected_event_index_). Returns std::nullopt if no event is selected,
   // even if counter samples are.
-  std::optional<TimeRange> GetSelectionTimeRange() const;
+  // `fallback_duration` is used for events without a positive duration. By
+  // default it makes the range wide enough to see.
+  std::optional<TimeRange> GetSelectionTimeRange(
+      Microseconds fallback_duration = kMinVisibleEventDuration) const;
   // Computes the exact bounding time range of the active selection, including
   // counter samples, using `ClampNonNegativeDuration()` without
   // minimum-duration padding, for metrics emission. Returns std::nullopt if
@@ -3512,6 +3525,12 @@ class Timeline {
       const std::optional<OverlayPillHitTarget>& delete_target,
       const std::optional<OverlayPillHitTarget>& edit_target);
   void EmitEditAnnotationLabel(const OverlayPillHitTarget& target) const;
+
+  // Computes the constrained visible range centered on `span` using the event
+  // navigation zoom factor and min/max duration bounds. When
+  // `keep_span_visible` is true, the range is never shorter than `span`.
+  TimeRange ComputeEventNavigationRange(const TimeRange& span,
+                                        bool keep_span_visible) const;
 
   // Clears multi-selected events and counter points.
   void ClearMultiSelection() {
@@ -4388,9 +4407,6 @@ class Timeline {
   // Pan(), so incidental horizontal drift during vertical scrolling does not
   // cancel a pending counter reveal while its target stays in view.
   bool is_wheel_panning_ = false;
-  // True when Timeline::Draw() already applied this frame's ongoing pan drag
-  // before drawing so HandleMouseDrag() does not apply it twice.
-  bool pan_drag_applied_this_frame_ = false;
   // Controls which flow categories are visible:
   //   `FlowCategoryFilter::kAll`: Show all categories.
   //   `FlowCategoryFilter::kNone`: Show no categories.

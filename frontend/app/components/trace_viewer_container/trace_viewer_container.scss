@@ -1860,11 +1860,10 @@ button.overflow-menu-btn.mat-mdc-icon-button {
       border: 1px solid var(--mat-sys-outline-variant, #e0e0e0);
       border-radius: 6px;
       background-color: #fafafa;
-      contain: inline-size;
       width: 100%;
-      max-width: min(100%, calc(40cqw - 26px), 760px);
+      max-width: min(100%, 760px);
       box-sizing: border-box;
-      overflow: hidden auto;
+      overflow: auto;
       max-height: 280px;
       padding: 5px;
 
@@ -1910,9 +1909,27 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         inset: 4px 4px auto auto;
       }
 
+      // Shared minimum width keeps the 3-column HTML header aligned with the
+      // 3-column SVG viewBox layout in `hlo_mini_graph.ts` and enables
+      // horizontal scrolling inside narrow drawers.
+      $mini-graph-min-width: 340px;
+
+      .hlo-mini-graph-header {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 10px;
+        min-width: $mini-graph-min-width;
+        padding: 0 2px 3px;
+        font-size: 9.5px;
+        font-weight: 600;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        color: #5f6368;
+      }
       .hlo-mini-graph-svg {
         display: block;
         width: 100%;
+        min-width: $mini-graph-min-width;
         height: auto;
         overflow: visible;
         font-family: 'Roboto Mono', monospace;
@@ -1970,6 +1987,13 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         &.diagram-consumer .diagram-node {
           fill: #f8d7da;
           stroke: #dc3545;
+          stroke-width: 1.5;
+        }
+
+        &.diagram-overflow .diagram-node {
+          fill: #f1f3f4;
+          stroke: #80868b;
+          stroke-dasharray: 3 2;
           stroke-width: 1.5;
         }
 

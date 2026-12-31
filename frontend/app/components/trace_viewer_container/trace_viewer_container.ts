@@ -95,6 +95,8 @@ import {
   type AdjacentNodeInfo,
   type AdjacentNodesResponse,
   buildHloMiniGraph,
+  DEFAULT_MINI_GRAPH_MAX_NEIGHBORS,
+  EXPANDED_MINI_GRAPH_MAX_NEIGHBORS,
   type HloMiniGraph,
   type HloMiniGraphEdge,
   type HloMiniGraphInput,
@@ -1607,6 +1609,33 @@ export class TraceViewerContainer
       return;
     }
     this.activeMiniGraphNodeKey = miniGraphNodeKey(node);
+    if (node.role === 'overflow') {
+      const side = node.overflowSide;
+      if (side) {
+        const restoreFocus = fromKeyboard && this.isFocusInsideMiniGraph();
+        this.expandedMiniGraphSides.add(side);
+        this.updateMiniGraph();
+        if (restoreFocus && this.miniGraph) {
+          const sideNodes = this.miniGraph.nodes.filter((n) => n.role === side);
+          const focusTarget =
+            sideNodes[DEFAULT_MINI_GRAPH_MAX_NEIGHBORS] ??
+            this.miniGraph.nodes.find(
+              (n) => n.role === 'overflow' && n.overflowSide === side,
+            ) ??
+            this.miniGraph.nodes.find((n) => n.role === 'selected');
+          if (focusTarget) {
+            this.activeMiniGraphNodeKey = miniGraphNodeKey(focusTarget);
+            this.cdRef.detectChanges();
+            this.focusMiniGraphNode(focusTarget);
+          } else {
+            this.cdRef.markForCheck();
+          }
+        } else {
+          this.cdRef.markForCheck();
+        }
+      }
+      return;
+    }
     if (node.role === 'operand' || node.role === 'consumer') {
       if (fromKeyboard && this.isFocusInsideMiniGraph()) {
         this.pendingMiniGraphFocusTargetName = node.name;
@@ -1685,6 +1714,8 @@ export class TraceViewerContainer
   private lastMiniGraphSelectedEventId?: string;
   /** Monotonic generation counter that invalidates stale queued focus restores. */
   private miniGraphFocusRestoreSeq = 0;
+  /** Mini graph columns whose `+N more` overflow node has been expanded. */
+  private readonly expandedMiniGraphSides = new Set<'operand' | 'consumer'>();
 
   getMiniGraphNodeTabIndex(node: HloMiniGraphNode): number {
     if (!this.miniGraph) {
@@ -1733,9 +1764,17 @@ export class TraceViewerContainer
     if (!nodes?.length) return undefined;
     const currentKey = miniGraphNodeKey(current);
     const columns = [
-      nodes.filter((n) => n.role === 'operand'),
+      nodes.filter(
+        (n) =>
+          n.role === 'operand' ||
+          (n.role === 'overflow' && n.overflowSide === 'operand'),
+      ),
       nodes.filter((n) => n.role === 'selected'),
-      nodes.filter((n) => n.role === 'consumer'),
+      nodes.filter(
+        (n) =>
+          n.role === 'consumer' ||
+          (n.role === 'overflow' && n.overflowSide === 'consumer'),
+      ),
     ].filter((col) => col.length > 0);
     const colIdx = columns.findIndex((col) =>
       col.some((n) => miniGraphNodeKey(n) === currentKey),
@@ -1851,7 +1890,7 @@ export class TraceViewerContainer
    */
   private highlightMiniGraphNodeEvent(): void {
     const node = this.hoveredMiniGraphNode ?? this.focusedMiniGraphNode;
-    if (!node?.clickable) {
+    if (!node?.clickable || node.role === 'overflow') {
       this.clearTemporaryHighlight('mini_graph');
       return;
     }
@@ -1920,6 +1959,12 @@ export class TraceViewerContainer
     );
   }
 
+  private miniGraphMaxNeighbors(side: 'operand' | 'consumer'): number {
+    return this.expandedMiniGraphSides.has(side)
+      ? EXPANDED_MINI_GRAPH_MAX_NEIGHBORS
+      : DEFAULT_MINI_GRAPH_MAX_NEIGHBORS;
+  }
+
   private updateMiniGraph(): void {
     const validated = parseMiniGraphAdjacentNodes(
       this.selectedEvent?.adjacentNodes,
@@ -1930,6 +1975,8 @@ export class TraceViewerContainer
           selectedClickable: this.selectedEventPresentInTimeline,
           clickableOperandNames: this.resolvedOperandNames,
           clickableConsumerNames: this.resolvedConsumerNames,
+          maxOperands: this.miniGraphMaxNeighbors('operand'),
+          maxConsumers: this.miniGraphMaxNeighbors('consumer'),
         })
       : undefined;
     // A node that the new graph no longer has got no `mouseleave` or `blur`.
@@ -3434,6 +3481,7 @@ export class TraceViewerContainer
         this.commentAnchorOverride = null;
         this.activeMiniGraphNodeKey = undefined;
         ++this.miniGraphFocusRestoreSeq;
+        this.expandedMiniGraphSides.clear();
       }
       this.lastMiniGraphSelectedEventId = currId;
       this.commentAnchor =
@@ -3839,6 +3887,7 @@ export class TraceViewerContainer
     this.pendingMiniGraphFocusTargetName = undefined;
     this.lastMiniGraphSelectedEventId = undefined;
     ++this.miniGraphFocusRestoreSeq;
+    this.expandedMiniGraphSides.clear();
     this.hoveredEvent = null;
     this.minimapSelectedIndicator = undefined;
     this.updateMiniGraph();

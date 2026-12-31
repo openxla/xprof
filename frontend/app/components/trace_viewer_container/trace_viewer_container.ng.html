@@ -394,6 +394,11 @@
                   <div class="split-area-inner">
                     <ng-template #hloMiniGraphTemplate>
                       <div class="hlo-mini-graph-section" data-test-id="hlo-mini-graph">
+                        <div *ngIf="miniGraph" class="hlo-mini-graph-header" aria-hidden="true">
+                          <span class="hlo-mini-graph-col-label">Operands</span>
+                          <span class="hlo-mini-graph-col-label">Selected</span>
+                          <span class="hlo-mini-graph-col-label">Consumers</span>
+                        </div>
                         <svg
                           *ngIf="miniGraph"
                           class="hlo-mini-graph-svg"
@@ -439,6 +444,7 @@
                             [class.diagram-operand]="node.role === 'operand'"
                             [class.selected-node]="node.role === 'selected'"
                             [class.diagram-consumer]="node.role === 'consumer'"
+                            [class.diagram-overflow]="node.role === 'overflow'"
                             (click)="onMiniGraphNodeClick(node)"
                             (keydown)="onMiniGraphNodeKeydown($event, node)"
                             (mouseenter)="onMiniGraphNodeHover(node)"

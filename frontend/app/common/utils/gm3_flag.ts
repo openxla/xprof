@@ -105,7 +105,7 @@ export function isGm3Enabled(
     return queryOverride === 'true';
   }
 
-  const stored = readStoredFlag(storage);
+  const stored = readStoredFlag(GM3_STORAGE_KEY, storage);
   if (stored === 'true') {
     return true;
   }
@@ -115,7 +115,8 @@ export function isGm3Enabled(
   return GM3_DEFAULT_ENABLED;
 }
 
-function readWindowSearch(): string {
+/** Safely reads `window.location.search`, returning `''` when unavailable. */
+export function readWindowSearch(): string {
   if (typeof window === 'undefined' || !window.location) {
     return '';
   }
@@ -126,7 +127,13 @@ function readWindowSearch(): string {
   }
 }
 
-function readStoredFlag(
+/**
+ * Safely reads the raw value stored under `key`, returning `null` when it is
+ * absent or storage is blocked. `storage` defaults to `window.localStorage`;
+ * pass `null` to skip storage.
+ */
+export function readStoredFlag(
+  key: string,
   storage?: Pick<Storage, 'getItem'> | null,
 ): string | null {
   if (storage === null) {
@@ -136,7 +143,7 @@ function readStoredFlag(
     const resolvedStorage =
       storage ??
       (typeof window !== 'undefined' ? window.localStorage : undefined);
-    return resolvedStorage?.getItem(GM3_STORAGE_KEY) ?? null;
+    return resolvedStorage?.getItem(key) ?? null;
   } catch {
     return null;
   }

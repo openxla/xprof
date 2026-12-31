@@ -16,11 +16,11 @@
  */
 
 import {
-  type AnnotationAnchor,
+  anchorEqual,
+  anchorEventEqual,
   bookmarksMatch,
   CANVAS_MATCH_TOLERANCE_US,
   type CanvasBookmarkInput,
-  type CommentAnchorEvent,
   type CommentReply,
   type CommentsChangeEvent,
   type CommentThread,
@@ -146,83 +146,6 @@ function cloneSnapshot(snapshot: TraceUndoSnapshot): TraceUndoSnapshot {
     bookmarks: [...snapshot.bookmarks].sort(compareNumbers),
     threads: structuredClone(snapshot.threads),
   };
-}
-
-function anchorEventEqual(
-  a: CommentAnchorEvent | undefined,
-  b: CommentAnchorEvent | undefined,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.name === b.name &&
-    numbersEqual(a.startUs, b.startUs) &&
-    numbersEqual(a.durationUs, b.durationUs) &&
-    numbersEqual(a.pid, b.pid) &&
-    a.trackName === b.trackName
-  );
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Unexpected annotation anchor kind: ${String(value)}`);
-}
-
-function anchorEqual(
-  a: AnnotationAnchor | undefined,
-  b: AnnotationAnchor | undefined,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  switch (a.kind) {
-    case 'event':
-      return b.kind === 'event' && anchorEventEqual(a.event, b.event);
-    case 'time_range':
-      return (
-        b.kind === 'time_range' &&
-        numbersEqual(a.startUs, b.startUs) &&
-        numbersEqual(a.endUs, b.endUs)
-      );
-    case 'view':
-      return (
-        b.kind === 'view' &&
-        numbersEqual(a.startUs, b.startUs) &&
-        numbersEqual(a.endUs, b.endUs)
-      );
-    case 'bookmark':
-      return b.kind === 'bookmark' && numbersEqual(a.timeUs, b.timeUs);
-    case 'flow':
-      return (
-        b.kind === 'flow' &&
-        a.direction === b.direction &&
-        anchorEventEqual(a.fromEvent, b.fromEvent) &&
-        anchorEventEqual(a.toEvent, b.toEvent)
-      );
-    case 'detail_field':
-      return (
-        b.kind === 'detail_field' &&
-        a.field === b.field &&
-        a.snippet === b.snippet &&
-        anchorEventEqual(a.event, b.event)
-      );
-    case 'region':
-      return (
-        b.kind === 'region' &&
-        numbersEqual(a.startUs, b.startUs) &&
-        numbersEqual(a.endUs, b.endUs) &&
-        numbersEqual(a.eventCount, b.eventCount)
-      );
-    case 'counter':
-      return (
-        b.kind === 'counter' &&
-        a.name === b.name &&
-        numbersEqual(a.timeUs, b.timeUs) &&
-        numbersEqual(a.value, b.value) &&
-        a.valueFormatted === b.valueFormatted &&
-        numbersEqual(a.pid, b.pid)
-      );
-    default:
-      return assertNever(a);
-  }
 }
 
 function repliesEqual(

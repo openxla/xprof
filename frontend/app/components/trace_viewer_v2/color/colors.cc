@@ -38,6 +38,8 @@ ColorPalette& ColorPalette::operator=(const ColorPalette::Preset& preset) {
   has_explicit_op_category_colors_ = preset.op_category_colors.has_value();
   op_category_colors_ =
       preset.op_category_colors.value_or(default_op_category_colors);
+  op_category_edge_darken_factor_ =
+      GetOpCategoryEdgeDarkenFactorForTable(op_category_colors_);
   version_++;
   trace_version_++;
   flow_version_++;
@@ -107,6 +109,8 @@ absl::Status ColorPalette::SetColor(ColorPalette::Key key, ImU32 color) {
       const OpCategoryColorTable& updated = GetDefaultOpCategoryColors(color);
       if (op_category_colors_ != updated) {
         op_category_colors_ = updated;
+        op_category_edge_darken_factor_ =
+            GetOpCategoryEdgeDarkenFactorForTable(op_category_colors_);
         op_category_version_++;
       }
     }

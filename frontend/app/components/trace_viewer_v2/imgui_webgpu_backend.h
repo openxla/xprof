@@ -44,6 +44,10 @@ struct ImGui_ImplWGPU_FlameBatchParams {
   float min_width_px = 1.0f;
   float padding_right_px = 0.5f;
   float alpha_multiplier = 1.0f;
+  // When > 0, darkens the rightmost 1px of slices at least 4px wide by this
+  // RGB scale factor; 0 disables the hairline (used for MIP tiles and default
+  // name-hash coloring).
+  float edge_darken_factor = 0.0f;
   bool is_dynamic = false;
 };
 

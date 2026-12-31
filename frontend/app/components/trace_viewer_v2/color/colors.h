@@ -189,6 +189,9 @@ class ColorPalette {
     return GetOpCategoryTonalColor(category, op_name, op_category_colors_);
   }
   bool IsDarkBackground() const { return is_dark_background_; }
+  float GetOpCategoryEdgeDarkenFactor() const {
+    return op_category_edge_darken_factor_;
+  }
 
   absl::Status SetColor(Key key, ImU32 color);
 
@@ -225,6 +228,7 @@ class ColorPalette {
   ImU32 precomputed_on_surface_ = kOnSurfaceColor;
   ImU32 precomputed_inverse_on_surface_ = kInverseOnSurfaceColor;
   OpCategoryColorTable op_category_colors_ = kLightOpCategoryColors;
+  float op_category_edge_darken_factor_ = kLightOpCategoryEdgeDarkenFactor;
   bool has_explicit_op_category_colors_ = false;
   bool is_dark_background_ = false;
 };

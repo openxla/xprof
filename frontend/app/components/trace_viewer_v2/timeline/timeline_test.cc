@@ -7191,6 +7191,32 @@ TEST_F(RealTimelineImGuiFixture,
 }
 
 TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleRejectsOutOfBoundsWhenLoadedButDefersWhileStreaming) {
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  timeline_.set_data_time_range({200.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 1000.0});
+  timeline_.set_full_trace_loaded(true);
+
+  // Loaded trace rejects out-of-bounds counter reveal instead of snapping to
+  // the nearest sample.
+  EXPECT_FALSE(timeline_.RevealCounterSample("Usage", 50.0));
+
+  // During progressive incremental loading, a counter timestamp beyond the
+  // partially streamed range still defers cleanly.
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(true);
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 1500.0));
+
+  // The loaded trace turns out to end before the timestamp, so the deferred
+  // reveal is dropped instead of selecting the nearest sample.
+  timeline_.set_last_fetch_request_range({200.0, 1000.0});
+  timeline_.set_is_incremental_loading(false);
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/9.0));
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
        RevealCounterSampleRefocusesOnceAfterInitialUrlWindowIsApplied) {
   timeline_.set_incremental_fetch_enabled(true);
   timeline_.set_full_trace_loaded(false);

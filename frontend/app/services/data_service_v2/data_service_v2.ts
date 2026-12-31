@@ -28,6 +28,7 @@ import {DataTable} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {type Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
 import {HostMetadata} from 'org_xprof/frontend/app/common/interfaces/hosts';
 import {type SmartSuggestionReport} from 'org_xprof/frontend/app/common/interfaces/smart_suggestion.jsonpb_decls';
+import {DARK_THEME_QUERY_PARAM} from 'org_xprof/frontend/app/common/utils/dark_theme_preference';
 import {
   getGm3QueryParamOverride,
   GM3_QUERY_PARAM,
@@ -74,6 +75,8 @@ export class DataServiceV2 implements DataServiceV2Interface {
       this.platformLocation.search,
     );
     searchParamsFromUrl.delete('use_pb');
+    // One-time override: the saved theme choice lives in `localStorage`.
+    searchParamsFromUrl.delete(DARK_THEME_QUERY_PARAM);
     if (searchParamsFromUrl.toString()) {
       window.sessionStorage.setItem(
         'searchParams',

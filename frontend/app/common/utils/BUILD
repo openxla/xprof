@@ -21,6 +21,17 @@ ts_library(
 )
 
 ts_library(
+    name = "dark_theme_preference",
+    srcs = [
+        "dark_theme_preference.ts",
+    ],
+    deps = [
+        ":gm3_flag",
+        "@org_xprof//frontend/app/common/constants",
+    ],
+)
+
+ts_library(
     name = "utils",
     srcs = [
         "diff_utils.ts",

@@ -57,7 +57,8 @@ struct alignas(256) FlameBatchUniforms {
   // math mode), which would round each hi + lo back to hi in float32 and drop
   // the lo precision terms. Do not remove it.
   uint32_t zero_mask = 0;
-  float pad[53] = {};
+  float edge_darken_factor = 0.0f;
+  float pad[52] = {};
 };
 static_assert(sizeof(FlameBatchUniforms) == 256,
               "FlameBatchUniforms must be 256-byte aligned for dynamic offset");
@@ -87,6 +88,9 @@ constexpr size_t kMaxStaticFlameInstances =
 static_assert(sizeof(ImGui_ImplWGPU_FlameInstance) ==
                   traceviewer::kGpuFlameInstanceBytes,
               "FlameInstance must match kGpuFlameInstanceBytes");
+static_assert(
+    traceviewer::kOpCategoryEdgeHairlineMinWidth == 4.0f,
+    "WGSL hairline threshold 4.0 must match kOpCategoryEdgeHairlineMinWidth");
 
 // Main backend data structure.
 struct ImGui_ImplWGPU_Data {
@@ -187,6 +191,8 @@ struct InstanceInput {
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) dist_from_right: f32,
+    @location(2) @interpolate(flat) edge_params: vec2<f32>,
 };
 struct Uniforms {
     mvp: mat4x4<f32>,
@@ -204,6 +210,7 @@ struct FlameBatchUniforms {
     padding_right_px: f32,
     alpha_multiplier: f32,
     zero_mask: u32,
+    edge_darken_factor: f32,
 };
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(1) @binding(0) var<uniform> batch: FlameBatchUniforms;
@@ -234,6 +241,8 @@ fn main(@builtin(vertex_index) vid: u32, in: InstanceInput) -> VertexOutput {
     if (dt_end < 0.0 || right <= left || in.color.a == 0.0) {
         out.position = vec4<f32>(-2.0, -2.0, 0.0, 1.0);
         out.color = vec4<f32>(0.0);
+        out.dist_from_right = 0.0;
+        out.edge_params = vec2<f32>(0.0);
         return out;
     }
     var x = left;
@@ -246,6 +255,8 @@ fn main(@builtin(vertex_index) vid: u32, in: InstanceInput) -> VertexOutput {
     }
     out.position = uniforms.mvp * vec4<f32>(x, y, 0.0, 1.0);
     out.color = vec4<f32>(in.color.rgb, in.color.a * batch.alpha_multiplier);
+    out.dist_from_right = raw_right - x;
+    out.edge_params = vec2<f32>(right - left, batch.edge_darken_factor);
     return out;
 }
 )";
@@ -254,6 +265,8 @@ static const char kFlameShaderFragWgsl[] = R"(
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) dist_from_right: f32,
+    @location(2) @interpolate(flat) edge_params: vec2<f32>,
 };
 struct Uniforms {
     mvp: mat4x4<f32>,
@@ -262,7 +275,14 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @fragment
 fn main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let corrected_color = pow(in.color.rgb, vec3<f32>(uniforms.gamma));
+    var rgb = in.color.rgb;
+    let visible_width_px = in.edge_params.x;
+    let edge_scale = in.edge_params.y;
+    if (edge_scale > 0.0 && visible_width_px >= 4.0 &&
+        in.dist_from_right <= 1.0) {
+        rgb = rgb * edge_scale;
+    }
+    let corrected_color = pow(rgb, vec3<f32>(uniforms.gamma));
     return vec4<f32>(corrected_color, in.color.a);
 }
 )";
@@ -450,6 +470,7 @@ void ImGui_ImplWGPU_RenderDrawData(ImDrawData* draw_data,
       dst.padding_right_px = src.padding_right_px;
       dst.alpha_multiplier = src.alpha_multiplier;
       dst.zero_mask = 0;
+      dst.edge_darken_factor = src.edge_darken_factor;
     }
     bd->default_queue.WriteBuffer(frame->flame_batch_uniform_buffer, 0,
                                   frame->flame_batch_host.data(),

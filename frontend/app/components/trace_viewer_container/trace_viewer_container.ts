@@ -1734,7 +1734,20 @@ export class TraceViewerContainer
   protected locateOutcome?: LocateOutcome;
 
   private locateEvent(event: CommentAnchorEvent): LocateOutcome {
-    if (this.revealEvent(event)) return 'exact';
+    // The process and track tell apart events with the same name and time.
+    const status = this.traceViewerModule?.RevealEventByIdentity?.(
+      event.name,
+      event.startUs,
+      event.durationUs,
+      event.pid ?? -1,
+      event.trackName ?? '',
+    );
+    // Fall back to the legacy 4-arg reveal only when an older or stubbed module
+    // omits `RevealEventByIdentity`; live WASM always binds it and never falls
+    // back to name/time-only matching on `'ambiguous'` or `'not_found'`.
+    const found =
+      status === undefined ? this.revealEvent(event) : status === 'found';
+    if (found) return 'exact';
     // An instant event can have no duration (`NaN`).
     const durationUs =
       Number.isFinite(event.durationUs) && event.durationUs > 0

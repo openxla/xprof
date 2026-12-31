@@ -1571,7 +1571,7 @@ export class CommentsPanel implements OnInit {
   protected readonly locateMessage = computed(() => {
     switch (this.locateOutcome()) {
       case 'time_fallback':
-        return 'Not found in the loaded trace data. Showing its time instead.';
+        return 'Could not be identified in the loaded trace data. Showing its time instead.';
       case 'not_found':
         return 'Not found in the loaded trace data.';
       default:

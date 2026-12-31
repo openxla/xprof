@@ -187,6 +187,8 @@ export type CommentAnchor =
   | {
       /** Name shown on the annotation, e.g. the HLO op name of the event. */
       readonly label: string;
+      /** Immutable selection identity (e.g. `eventIndex:uid`) across async detail enrichment. */
+      readonly selectionId?: string;
       readonly event: CommentAnchorEvent;
       readonly annotation?: never;
     }
@@ -195,6 +197,7 @@ export type CommentAnchor =
       readonly label: string;
       readonly annotation: AnnotationAnchor;
       readonly event?: never;
+      readonly selectionId?: never;
     };
 
 /**
@@ -1221,6 +1224,122 @@ export function formatTimeAgo(timeMs: number, nowMs: number): string {
   return `${Math.floor(elapsedMs / DAY_MS)}d ago`;
 }
 
+function numbersEqual(a: number | undefined, b: number | undefined): boolean {
+  return Object.is(a, b);
+}
+
+/** Returns whether two event anchor identities are equal field-by-field. */
+export function anchorEventEqual(
+  a: CommentAnchorEvent | undefined,
+  b: CommentAnchorEvent | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.name === b.name &&
+    numbersEqual(a.startUs, b.startUs) &&
+    numbersEqual(a.durationUs, b.durationUs) &&
+    numbersEqual(a.pid, b.pid) &&
+    a.trackName === b.trackName
+  );
+}
+
+function assertNeverAnchor(value: never): never {
+  throw new Error(`Unexpected annotation anchor kind: ${String(value)}`);
+}
+
+/** Returns whether two typed annotation anchors are deeply equal. */
+export function anchorEqual(
+  a: AnnotationAnchor | undefined,
+  b: AnnotationAnchor | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  switch (a.kind) {
+    case 'event':
+      return b.kind === 'event' && anchorEventEqual(a.event, b.event);
+    case 'time_range':
+      return (
+        b.kind === 'time_range' &&
+        numbersEqual(a.startUs, b.startUs) &&
+        numbersEqual(a.endUs, b.endUs)
+      );
+    case 'view':
+      return (
+        b.kind === 'view' &&
+        numbersEqual(a.startUs, b.startUs) &&
+        numbersEqual(a.endUs, b.endUs)
+      );
+    case 'bookmark':
+      return b.kind === 'bookmark' && numbersEqual(a.timeUs, b.timeUs);
+    case 'flow':
+      return (
+        b.kind === 'flow' &&
+        a.direction === b.direction &&
+        anchorEventEqual(a.fromEvent, b.fromEvent) &&
+        anchorEventEqual(a.toEvent, b.toEvent)
+      );
+    case 'detail_field':
+      return (
+        b.kind === 'detail_field' &&
+        a.field === b.field &&
+        a.snippet === b.snippet &&
+        anchorEventEqual(a.event, b.event)
+      );
+    case 'region':
+      return (
+        b.kind === 'region' &&
+        numbersEqual(a.startUs, b.startUs) &&
+        numbersEqual(a.endUs, b.endUs) &&
+        numbersEqual(a.eventCount, b.eventCount)
+      );
+    case 'counter':
+      return (
+        b.kind === 'counter' &&
+        a.name === b.name &&
+        numbersEqual(a.timeUs, b.timeUs) &&
+        numbersEqual(a.value, b.value) &&
+        a.valueFormatted === b.valueFormatted &&
+        numbersEqual(a.pid, b.pid)
+      );
+    default:
+      return assertNeverAnchor(a);
+  }
+}
+
+/** Normalizes a composer `CommentAnchor` into a typed `AnnotationAnchor`. */
+function toAnnotationAnchor(
+  anchor: CommentAnchor | null,
+): AnnotationAnchor | undefined {
+  if (!anchor) return undefined;
+  return (
+    anchor.annotation ??
+    (anchor.event ? {kind: 'event', event: anchor.event} : undefined)
+  );
+}
+
+/**
+ * Returns whether two composer anchors have the same target. Labels are not
+ * compared, because one can change once the event details are fetched.
+ */
+function hasSameTarget(
+  a: CommentAnchor | null,
+  b: CommentAnchor | null,
+): boolean {
+  if (
+    a?.event &&
+    b?.event &&
+    a.selectionId !== undefined &&
+    a.selectionId === b.selectionId &&
+    a.event.startUs === b.event.startUs &&
+    a.event.durationUs === b.event.durationUs &&
+    a.event.trackName === b.event.trackName
+  ) {
+    return true;
+  }
+  return anchorEqual(toAnnotationAnchor(a), toAnnotationAnchor(b));
+}
+
 let lastAllocatedThreadId = 0;
 
 function observeThreadIds(comments: readonly CommentThread[]): void {
@@ -1328,6 +1447,53 @@ export class CommentsPanel {
     source: this.sessionId,
     computation: () => '',
   });
+  /**
+   * What the draft was anchored to when it was started. It is kept until the
+   * draft is posted or cleared, so that selecting another event while typing
+   * does not silently move the annotation there. Same-target updates refresh
+   * the stored anchor (e.g. when async event details enrich the label), and
+   * explicit `focusComposerRequest` signals re-anchor to the new target.
+   */
+  private readonly draftAnchor = linkedSignal<
+    {
+      readonly sessionId: string;
+      readonly focusRequest: number;
+      readonly anchor: CommentAnchor | null;
+    },
+    {readonly anchor: CommentAnchor | null} | undefined
+  >({
+    source: () => ({
+      sessionId: this.sessionId(),
+      focusRequest: this.focusComposerRequest(),
+      anchor: this.anchor(),
+    }),
+    computation: (source, previous) => {
+      if (!previous || source.sessionId !== previous.source.sessionId) {
+        return undefined;
+      }
+      const draft = previous.value;
+      if (!draft) return undefined;
+      if (
+        source.focusRequest !== previous.source.focusRequest &&
+        source.focusRequest > 0
+      ) {
+        return {anchor: source.anchor};
+      }
+      if (hasSameTarget(draft.anchor, source.anchor)) {
+        return {anchor: source.anchor};
+      }
+      return draft;
+    },
+  });
+  /** What the composer posts to: the anchor of the draft, if there is one. */
+  protected readonly composerAnchor = computed(() => {
+    const draft = this.draftAnchor();
+    return draft ? draft.anchor : this.anchor();
+  });
+  /** Whether the selection moved away from the anchor of the draft. */
+  protected readonly canReanchorDraft = computed(
+    () => this.composerAnchor() !== this.anchor(),
+  );
   /** Whether the last change could not be stored. */
   protected readonly saveFailed = linkedSignal<boolean>(() => {
     this.sessionId();
@@ -1371,7 +1537,7 @@ export class CommentsPanel {
   );
 
   protected readonly anchorLabel = computed(
-    () => this.anchor()?.label || 'Current trace view',
+    () => this.composerAnchor()?.label || 'Current trace view',
   );
 
   protected readonly sortOptions = SORT_OPTIONS;
@@ -1656,6 +1822,22 @@ export class CommentsPanel {
       event.currentTarget.blur();
     }
   }
+
+  protected onDraftTextChange(text: string): void {
+    this.draftText.set(text);
+    if (!text.trim()) {
+      this.draftAnchor.set(undefined);
+    } else if (!this.draftAnchor()) {
+      this.draftAnchor.set({anchor: this.anchor()});
+    }
+  }
+
+  /** Moves the draft to what is selected now. */
+  protected reanchorDraft(): void {
+    this.draftAnchor.set({anchor: this.anchor()});
+    // The button that had the focus goes away.
+    this.composerInput()?.nativeElement.focus();
+  }
   protected onComposerEnter(event: Event): void {
     // Enter that confirms an IME candidate (e.g. CJK input) must not post.
     if (event instanceof KeyboardEvent && event.isComposing) return;
@@ -1686,16 +1868,13 @@ export class CommentsPanel {
     this.setFilter('open');
     this.searchText.set('');
     this.searchRetained.set(false);
-    const anchorInput = this.anchor();
-    const rawAnchor: AnnotationAnchor | undefined =
-      anchorInput?.annotation ??
-      (anchorInput?.event
-        ? {kind: 'event', event: anchorInput.event}
-        : undefined);
+    const anchorInput = this.composerAnchor();
+    const rawAnchor = toAnnotationAnchor(anchorInput);
     let typedAnchor = rawAnchor
       ? normalizeAnnotationAnchor(rawAnchor)
       : undefined;
     let anchorOp = this.anchorLabel();
+    this.draftAnchor.set(undefined);
     if (!anchorInput && !typedAnchor) {
       const viewRange = this.getCurrentViewRange()?.();
       if (

@@ -254,8 +254,13 @@ function toCommentAnchor(
   ) {
     return null;
   }
+  const selectionId =
+    event.eventIndex !== undefined || Boolean(event.uid)
+      ? getSelectedEventId(event)
+      : undefined;
   return {
     label: event.hloOpName || event.name,
+    ...(selectionId !== undefined ? {selectionId} : {}),
     event: {
       name: event.name,
       startUs: event.startUs,

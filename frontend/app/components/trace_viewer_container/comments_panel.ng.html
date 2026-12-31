@@ -60,13 +60,23 @@
   } @else {
     <div class="comments-composer">
       <div class="comments-anchor">Anchor: <code>{{anchorLabel()}}</code></div>
+      @if (canReanchorDraft()) {
+        <button
+          mat-button
+          class="comments-cancel-btn comments-reanchor-btn"
+          type="button"
+          [matTooltip]="anchor()?.label ?? ''"
+          (click)="reanchorDraft()">
+          {{anchor() ? 'Use current selection' : 'Use current view'}}
+        </button>
+      }
       <textarea
         #composerInput
         class="comments-input"
         rows="2"
         placeholder="Add an annotation..."
         [ngModel]="draftText()"
-        (ngModelChange)="draftText.set($event)"
+        (ngModelChange)="onDraftTextChange($event)"
         (keydown.enter)="onComposerEnter($event)"
         (keydown.escape)="onComposerEscape($event)"
         aria-label="Add an annotation"></textarea>

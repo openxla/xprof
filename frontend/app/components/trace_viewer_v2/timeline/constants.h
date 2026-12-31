@@ -120,6 +120,9 @@ inline constexpr ImU32 kTemporaryHighlightColumnEdgeColor =
 // A dark line around the ring keeps it visible on a light background.
 inline constexpr ImU32 kTemporaryHighlightOutlineColor = IM_COL32(0, 0, 0, 140);
 inline constexpr Pixel kCounterHoverThickness = 3.5f;
+// The filled arrowhead that marks the target end of a flow line.
+inline constexpr Pixel kFlowArrowHeadHalfWidth = 3.5f;
+inline constexpr Pixel kFlowArrowHeadLength = 7.0f;
 // The arrows between the selected HLO op and its operands and consumers run
 // up or down from a bar, along a lane outside the rows involved, and up or
 // down again to the other bar (see RouteDependencyArrow).

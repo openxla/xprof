@@ -196,6 +196,119 @@ TEST(TimelineTest, BezierControlPointCalculation) {
   EXPECT_FLOAT_EQ(cp1.y, 150.0f);
 }
 
+TEST(TimelineTest, FlowArrowHeadPointsAlongIncomingTangent) {
+  // The horizontal curve approaches (100, 50) from the left.
+  const std::optional<std::array<ImVec2, 3>> head =
+      Timeline::CalculateFlowArrowHead(/*p0=*/ImVec2(0.0f, 50.0f),
+                                       /*cp0=*/ImVec2(50.0f, 50.0f),
+                                       /*cp1=*/ImVec2(50.0f, 50.0f),
+                                       /*p1=*/ImVec2(100.0f, 50.0f));
+
+  ASSERT_TRUE(head.has_value());
+  const auto& [tip, corner1, corner2] = *head;
+  EXPECT_FLOAT_EQ(tip.x, 100.0f);
+  EXPECT_FLOAT_EQ(tip.y, 50.0f);
+  EXPECT_FLOAT_EQ(corner1.x, 100.0f - kFlowArrowHeadLength);
+  EXPECT_FLOAT_EQ(corner2.x, 100.0f - kFlowArrowHeadLength);
+  // Clockwise on screen, as anti-aliased fills require.
+  EXPECT_FLOAT_EQ(corner1.y, 50.0f + kFlowArrowHeadHalfWidth);
+  EXPECT_FLOAT_EQ(corner2.y, 50.0f - kFlowArrowHeadHalfWidth);
+}
+
+TEST(TimelineTest, FlowArrowHeadFollowsSteepCrossTrackCurveSmoothly) {
+  // Steep cross-track flow with `|dx| >= 2 * kFlowArrowHeadLength` should align
+  // with the steep Bezier curve (~70 deg) rather than snapping horizontal.
+  const ImVec2 p0(0.0f, 0.0f);
+  const ImVec2 p1(16.0f, 200.0f);
+  ImVec2 cp0, cp1;
+  Timeline::CalculateBezierControlPoints(p0.x, p0.y, p1.x, p1.y, cp0, cp1);
+  const std::optional<std::array<ImVec2, 3>> head =
+      Timeline::CalculateFlowArrowHead(p0, cp0, cp1, p1);
+
+  ASSERT_TRUE(head.has_value());
+  const ImVec2 base_mid(0.5f * ((*head)[1].x + (*head)[2].x),
+                        0.5f * ((*head)[1].y + (*head)[2].y));
+  const float dir_x = (*head)[0].x - base_mid.x;
+  const float dir_y = (*head)[0].y - base_mid.y;
+  EXPECT_GT(dir_x, 0.0f);
+  EXPECT_GT(dir_y, dir_x * 2.0f);
+}
+
+TEST(TimelineTest, FlowArrowHeadDoesNotFlipOnShortRightToLeftFlow) {
+  // Short same-level right-to-left flow whose tiny leftward loop stays within
+  // `kFlowArrowHeadLength` of `p1` should point left along the chord.
+  const ImVec2 p0(114.0f, 50.0f);
+  const ImVec2 p1(100.0f, 50.0f);
+  ImVec2 cp0, cp1;
+  Timeline::CalculateBezierControlPoints(p0.x, p0.y, p1.x, p1.y, cp0, cp1);
+  const std::optional<std::array<ImVec2, 3>> head =
+      Timeline::CalculateFlowArrowHead(p0, cp0, cp1, p1);
+
+  ASSERT_TRUE(head.has_value());
+  EXPECT_FLOAT_EQ((*head)[1].x, 100.0f + kFlowArrowHeadLength);
+  EXPECT_FLOAT_EQ((*head)[2].x, 100.0f + kFlowArrowHeadLength);
+}
+
+TEST(TimelineTest, FlowArrowHeadFollowsChordOnWideSameLevelRightToLeftFlow) {
+  // The curve would loop around `p1` by more than `kFlowArrowHeadLength`, but
+  // ImGui draws a horizontal curve as a straight segment from `p0` to `p1`.
+  const ImVec2 p0(500.0f, 50.0f);
+  const ImVec2 p1(100.0f, 50.0f);
+  ImVec2 cp0, cp1;
+  Timeline::CalculateBezierControlPoints(p0.x, p0.y, p1.x, p1.y, cp0, cp1);
+  const std::optional<std::array<ImVec2, 3>> head =
+      Timeline::CalculateFlowArrowHead(p0, cp0, cp1, p1);
+
+  ASSERT_TRUE(head.has_value());
+  EXPECT_FLOAT_EQ((*head)[0].x, 100.0f);
+  EXPECT_FLOAT_EQ((*head)[1].x, 100.0f + kFlowArrowHeadLength);
+  EXPECT_FLOAT_EQ((*head)[2].x, 100.0f + kFlowArrowHeadLength);
+}
+
+TEST(TimelineTest, FlowArrowHeadDoesNotFlipOnShortCrossLevelRightToLeftFlow) {
+  // The leftward loop at `p1` stays within `kFlowArrowHeadLength`, so the
+  // arrowhead points left and down, like the visible part of the curve.
+  const ImVec2 p0(114.0f, 30.0f);
+  const ImVec2 p1(100.0f, 50.0f);
+  ImVec2 cp0, cp1;
+  Timeline::CalculateBezierControlPoints(p0.x, p0.y, p1.x, p1.y, cp0, cp1);
+  const std::optional<std::array<ImVec2, 3>> head =
+      Timeline::CalculateFlowArrowHead(p0, cp0, cp1, p1);
+
+  ASSERT_TRUE(head.has_value());
+  const ImVec2 base_mid(0.5f * ((*head)[1].x + (*head)[2].x),
+                        0.5f * ((*head)[1].y + (*head)[2].y));
+  EXPECT_LT((*head)[0].x, base_mid.x);
+  EXPECT_GT((*head)[0].y, base_mid.y);
+}
+
+TEST(TimelineTest, FlowArrowHeadUsesChordForNearVerticalFlow) {
+  for (const float handle : {0.0f, kFlowArrowHeadLength - 1.0f}) {
+    SCOPED_TRACE(handle);
+    const std::optional<std::array<ImVec2, 3>> head =
+        Timeline::CalculateFlowArrowHead(/*p0=*/ImVec2(100.0f, 200.0f),
+                                         /*cp0=*/ImVec2(100.0f + handle, 200.0f),
+                                         /*cp1=*/ImVec2(100.0f - handle, 50.0f),
+                                         /*p1=*/ImVec2(100.0f, 50.0f));
+
+    ASSERT_TRUE(head.has_value());
+    // The source is below the target, so the arrowhead points up.
+    const ImVec2 base_mid(0.5f * ((*head)[1].x + (*head)[2].x),
+                          0.5f * ((*head)[1].y + (*head)[2].y));
+    EXPECT_GT(base_mid.y, 50.0f + kFlowArrowHeadLength * 0.8f);
+  }
+}
+
+TEST(TimelineTest, FlowArrowHeadSkipsDegenerateCurves) {
+  const ImVec2 point(100.0f, 50.0f);
+  EXPECT_FALSE(
+      Timeline::CalculateFlowArrowHead(point, point, point, point).has_value());
+  const ImVec2 invalid(std::numeric_limits<float>::quiet_NaN(), 50.0f);
+  EXPECT_FALSE(
+      Timeline::CalculateFlowArrowHead(invalid, invalid, invalid, point)
+          .has_value());
+}
+
 TEST(TimelineTest, GetNextGroupStartLevelOutOfBounds) {
   FlameChartTimelineData data;
   data.level_offsets.assign(6, 0);
@@ -8034,6 +8147,98 @@ TEST_F(RealTimelineImGuiFixture, DrawFlameGroupPreview) {
   ImGui::EndFrame();
 }
 
+// Returns the arrowhead of the flow drawn last into `draw_list`, or nullopt if
+// the flow has none. The arrowhead is a flow's last primitive: one interior
+// triangle, followed by the two triangles of anti-aliasing fringe of each side.
+std::optional<std::array<ImVec2, 3>> FindFlowArrowHead(
+    const ImDrawList& draw_list, ImU32 color) {
+  constexpr int kIndexCount = 3 + 3 * 6;
+  const int first_index = draw_list.IdxBuffer.Size - kIndexCount;
+  if (first_index < 0) return std::nullopt;
+  std::array<ImVec2, 3> corners;
+  for (int i = 0; i < 3; ++i) {
+    const ImDrawVert& vtx =
+        draw_list.VtxBuffer[draw_list.IdxBuffer[first_index + i]];
+    if (vtx.col != color) return std::nullopt;
+    corners[i] = vtx.pos;
+  }
+  // Circles and lines are tessellated into slivers instead.
+  for (int i = 0; i < 3; ++i) {
+    const ImVec2& p = corners[i];
+    const ImVec2& q = corners[(i + 1) % 3];
+    const float side = std::hypot(p.x - q.x, p.y - q.y);
+    if (side < 4.0f || side > 10.0f) return std::nullopt;
+  }
+  return corners;
+}
+
+// Draws a single flow between two levels of `timeline` and returns its
+// arrowhead.
+std::optional<std::array<ImVec2, 3>> DrawFlowAndFindArrowHead(
+    Timeline& timeline, Microseconds source_ts, int source_level,
+    Microseconds target_ts, int target_level) {
+  constexpr ImU32 kFlowColor = 0xFFFF0000;
+  FlameChartTimelineData data = GetTestFlowData();
+  data.level_offsets = {0, 1, 2};
+  data.entry_levels = {0, 1};
+  data.flow_lines = {{.source_ts = source_ts,
+                      .target_ts = target_ts,
+                      .source_level = source_level,
+                      .target_level = target_level,
+                      .color = kFlowColor,
+                      .category = tsl::profiler::ContextType::kGeneric}};
+  timeline.SetTimelineData(std::move(data));
+  timeline.SetVisibleRange({20.0, 80.0});
+  timeline.SetVisibleFlowCategories(
+      {static_cast<int>(tsl::profiler::ContextType::kGeneric)});
+  ImGui::NewFrame();
+  timeline.Draw();
+  std::optional<std::array<ImVec2, 3>> head =
+      FindFlowArrowHead(*ImGui::GetForegroundDrawList(), kFlowColor);
+  ImGui::EndFrame();
+  return head;
+}
+
+TEST_F(RealTimelineImGuiFixture, FlowArrowHeadPointsIntoTarget) {
+  // The first corner is the tip. The curve enters the target from the left for
+  // both left-to-right and right-to-left flows.
+  std::optional<std::array<ImVec2, 3>> head =
+      DrawFlowAndFindArrowHead(timeline_, 30.0, 0, 60.0, 1);
+  ASSERT_TRUE(head.has_value());
+  EXPECT_GT((*head)[0].x, (*head)[1].x + 4.0f);
+  EXPECT_NEAR((*head)[1].x, (*head)[2].x, 0.1f);
+
+  head = DrawFlowAndFindArrowHead(timeline_, 60.0, 0, 30.0, 1);
+  ASSERT_TRUE(head.has_value());
+  EXPECT_GT((*head)[0].x, (*head)[1].x + 4.0f);
+  EXPECT_NEAR((*head)[1].x, (*head)[2].x, 0.1f);
+
+  // Vertical flows, down and then up.
+  head = DrawFlowAndFindArrowHead(timeline_, 50.0, 0, 50.0, 1);
+  ASSERT_TRUE(head.has_value());
+  EXPECT_GT((*head)[0].y, (*head)[1].y + 4.0f);
+  EXPECT_NEAR((*head)[1].y, (*head)[2].y, 0.1f);
+
+  head = DrawFlowAndFindArrowHead(timeline_, 50.0, 1, 50.0, 0);
+  ASSERT_TRUE(head.has_value());
+  EXPECT_LT((*head)[0].y, (*head)[1].y - 4.0f);
+  EXPECT_NEAR((*head)[1].y, (*head)[2].y, 0.1f);
+}
+
+TEST_F(RealTimelineImGuiFixture, FlowArrowHeadKeepsDirectionOfOffscreenSource) {
+  // The source is off-screen and the target is on the edge it is clamped to, so
+  // the drawn curve is vertical; the arrowhead still points right.
+  const std::optional<std::array<ImVec2, 3>> head =
+      DrawFlowAndFindArrowHead(timeline_, 0.0, 0, 20.0, 1);
+  ASSERT_TRUE(head.has_value());
+  EXPECT_GT((*head)[0].x, (*head)[1].x + 4.0f);
+  EXPECT_NEAR((*head)[1].x, (*head)[2].x, 0.1f);
+}
+
+TEST_F(RealTimelineImGuiFixture, FlowArrowHeadHiddenForOffscreenTarget) {
+  EXPECT_FALSE(DrawFlowAndFindArrowHead(timeline_, 30.0, 0, 100.0, 1));
+}
+
 TEST_F(RealTimelineImGuiFixture, DrawFlowsForSelectedEvent) {
   timeline_.SetTimelineData(GetTestFlowData());
   timeline_.SetVisibleRange({0.0, 100.0});
@@ -8432,7 +8637,8 @@ TEST_F(RealTimelineImGuiFixture,
 TEST_F(RealTimelineImGuiFixture, DrawFlowsWithEndpointsOnViewportBoundaries) {
   timeline_.SetTimelineData(GetTestFlowData());
   // Visible range [12.0, 52.0]: flow1 source (12.0) is on timeline_x_start and
-  // target (52.0) is on timeline_x_end. Both endpoint circles should be drawn.
+  // target (52.0) is on timeline_x_end. The source circle and the target
+  // arrowhead, whose tip is at the target, should be drawn.
   timeline_.SetVisibleRange({12.0, 52.0});
   timeline_.SetVisibleFlowCategories(
       {static_cast<int>(tsl::profiler::ContextType::kGeneric)});
@@ -8455,7 +8661,8 @@ TEST_F(RealTimelineImGuiFixture, DrawFlowsWithEndpointsOnViewportBoundaries) {
     }
   }
   EXPECT_LT(min_x, timeline_x_start - 2.0f);
-  EXPECT_GT(max_x, timeline_x_end + 2.0f);
+  EXPECT_NEAR(max_x, timeline_x_end, 2.0f);
+  EXPECT_TRUE(FindFlowArrowHead(*draw_list, 0xFFFF0000).has_value());
   ImGui::EndFrame();
 
   // Visible range [52.0, 100.0]: flow1 target (52.0) touches timeline_x_start.

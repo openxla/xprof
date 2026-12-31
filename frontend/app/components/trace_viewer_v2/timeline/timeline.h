@@ -2079,6 +2079,16 @@ class Timeline {
                                            float end_x, float end_y,
                                            ImVec2& cp0, ImVec2& cp1);
 
+  // Returns the triangle {tip, base corner, base corner} of the arrowhead at
+  // the end `p1` of a cubic Bezier flow curve `(p0, cp0, cp1, p1)`.
+  // It points along `p1 - B(1 - u)` at the first point moving back from `p1`
+  // roughly `kFlowArrowHeadLength` away (falling back to the chord `p1 - p0`
+  // when the curve stays within `kFlowArrowHeadLength`). A horizontal curve,
+  // which ImGui draws as a straight segment, always uses the chord. Returns
+  // nullopt when the curve is degenerate or non-finite.
+  static std::optional<std::array<ImVec2, 3>> CalculateFlowArrowHead(
+      const ImVec2& p0, const ImVec2& cp0, const ImVec2& cp1, const ImVec2& p1);
+
   // Gets the starting level index of the group immediately following the group
   // at the given index. If the given group is the last one, returns the total
   // number of levels.

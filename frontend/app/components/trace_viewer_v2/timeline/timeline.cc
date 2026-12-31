@@ -7471,6 +7471,123 @@ void Timeline::CalculateBezierControlPoints(float start_x, float start_y,
   cp1 = ImVec2(end_x - dist, end_y);
 }
 
+namespace {
+
+// Returns the arrowhead triangle with its tip at `tip` that points along
+// `(dir_x, dir_y)`, or nullopt if that direction has no usable length.
+std::optional<std::array<ImVec2, 3>> MakeFlowArrowHead(const ImVec2& tip,
+                                                       double dir_x,
+                                                       double dir_y) {
+  const double length = std::sqrt(dir_x * dir_x + dir_y * dir_y);
+  // Also rejects NaN and infinite lengths.
+  if (!(length >= static_cast<double>(kEpsilon)) || !std::isfinite(length)) {
+    return std::nullopt;
+  }
+  const ImVec2 unit(static_cast<float>(dir_x / length),
+                    static_cast<float>(dir_y / length));
+  const ImVec2 base(tip.x - unit.x * kFlowArrowHeadLength,
+                    tip.y - unit.y * kFlowArrowHeadLength);
+  const ImVec2 half_width(-unit.y * kFlowArrowHeadHalfWidth,
+                          unit.x * kFlowArrowHeadHalfWidth);
+  return std::array<ImVec2, 3>{
+      tip, ImVec2(base.x + half_width.x, base.y + half_width.y),
+      ImVec2(base.x - half_width.x, base.y - half_width.y)};
+}
+
+}  // namespace
+
+std::optional<std::array<ImVec2, 3>> Timeline::CalculateFlowArrowHead(
+    const ImVec2& p0, const ImVec2& cp0, const ImVec2& cp1, const ImVec2& p1) {
+  if (!std::isfinite(p0.x) || !std::isfinite(p0.y) || !std::isfinite(cp0.x) ||
+      !std::isfinite(cp0.y) || !std::isfinite(cp1.x) || !std::isfinite(cp1.y) ||
+      !std::isfinite(p1.x) || !std::isfinite(p1.y)) {
+    return std::nullopt;
+  }
+  // Evaluate offsets `p1 - B(1 - u)` relative to `p1` in double precision so
+  // far off-screen unclamped sources do not overflow or lose precision.
+  const double d0x = static_cast<double>(p1.x) - static_cast<double>(p0.x);
+  const double d0y = static_cast<double>(p1.y) - static_cast<double>(p0.y);
+  const double dc0x = static_cast<double>(p1.x) - static_cast<double>(cp0.x);
+  const double dc0y = static_cast<double>(p1.y) - static_cast<double>(cp0.y);
+  const double dc1x = static_cast<double>(p1.x) - static_cast<double>(cp1.x);
+  const double dc1y = static_cast<double>(p1.y) - static_cast<double>(cp1.y);
+  // ImGui draws a horizontal curve as one straight segment from `p0` to `p1`,
+  // without the loop that a right-to-left flow makes around its target.
+  if (d0y == 0.0 && dc0y == 0.0 && dc1y == 0.0 && d0x != 0.0) {
+    return MakeFlowArrowHead(p1, d0x, 0.0);
+  }
+  const double target_len = static_cast<double>(kFlowArrowHeadLength);
+  const double target_len_sq = target_len * target_len;
+
+  auto eval_delta = [&](double u) -> std::pair<double, double> {
+    const double om = 1.0 - u;
+    const double c0 = u * u * u;
+    const double c1 = 3.0 * u * u * om;
+    const double c2 = 3.0 * u * om * om;
+    return {c0 * d0x + c1 * dc0x + c2 * dc1x, c0 * d0y + c1 * dc0y + c2 * dc1y};
+  };
+  // Offsets of finite floats cannot overflow a double when squared.
+  auto reaches_target_len = [&](double u) {
+    const auto [x, y] = eval_delta(u);
+    return x * x + y * y >= target_len_sq;
+  };
+
+  // Isolate the first interval where `|p1 - B(1 - u)|` reaches `target_len`,
+  // checking any horizontal turning points so a short right-to-left loop that
+  // stays within `target_len` of `p1` does not flip the arrowhead 180 degrees.
+  double lo = 0.0;
+  double hi = 1.0;
+  const double a = d0x - 3.0 * dc0x + 3.0 * dc1x;
+  const double b = 3.0 * dc0x - 6.0 * dc1x;
+  const double c = 3.0 * dc1x;
+  if (std::abs(3.0 * a) > 1e-12) {
+    const double disc = 4.0 * b * b - 12.0 * a * c;
+    if (disc >= 0.0) {
+      const double sq = std::sqrt(disc);
+      double r0 = (-2.0 * b - sq) / (6.0 * a);
+      double r1 = (-2.0 * b + sq) / (6.0 * a);
+      if (r0 > r1) std::swap(r0, r1);
+      for (const double r : {r0, r1}) {
+        if (r <= 0.0 || r >= 1.0) continue;
+        if (reaches_target_len(r)) {
+          hi = r;
+          break;
+        }
+        lo = r;
+      }
+    }
+  }
+
+  // Tight upper bracket near `u = 0` so far off-screen curves converge in O(1).
+  if (lo == 0.0) {
+    const double dc1_len = std::sqrt(dc1x * dc1x + dc1y * dc1y);
+    if (dc1_len > 0.0) {
+      const double u_upper =
+          std::min(hi, 2.0 * target_len / (3.0 * dc1_len));
+      if (reaches_target_len(u_upper)) {
+        hi = u_upper;
+      }
+    }
+  }
+
+  double dir_x = d0x;
+  double dir_y = d0y;
+  if (reaches_target_len(hi)) {
+    for (int iter = 0; iter < 20; ++iter) {
+      const double mid = 0.5 * (lo + hi);
+      if (reaches_target_len(mid)) {
+        hi = mid;
+      } else {
+        lo = mid;
+      }
+    }
+    const auto [fx, fy] = eval_delta(hi);
+    dir_x = fx;
+    dir_y = fy;
+  }
+  return MakeFlowArrowHead(p1, dir_x, dir_y);
+}
+
 // Pans the visible time range by pixel_amount.
 // `warn_at_boundary` controls whether attempting to pan past the trace boundary
 // triggers a navigation warning toast notification. It is set to true for
@@ -9315,7 +9432,17 @@ void Timeline::DrawSingleFlow(const FlowLine& flow, Pixel timeline_x_start,
     draw_list->AddCircleFilled(p0, kPointRadius, flow.color);
   }
   if (target_visible) {
-    draw_list->AddCircleFilled(p1, kPointRadius, flow.color);
+    // Take the direction from the unclamped source: clamping an off-screen
+    // source to the timeline edge can collapse the curve to a vertical line.
+    ImVec2 unclamped_cp0, unclamped_cp1;
+    CalculateBezierControlPoints(start_x, start_y, end_x, end_y, unclamped_cp0,
+                                 unclamped_cp1);
+    if (const std::optional<std::array<ImVec2, 3>> head =
+            CalculateFlowArrowHead(ImVec2(start_x, start_y), unclamped_cp0,
+                                   unclamped_cp1, p1)) {
+      const auto& [tip, left, right] = *head;
+      draw_list->AddTriangleFilled(tip, left, right, flow.color);
+    }
   }
 }
 

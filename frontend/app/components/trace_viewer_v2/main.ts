@@ -549,6 +549,23 @@ declare global {
   SetTemporaryHighlightSelectedEvent?(): boolean;
   /** Removes the highlight that the three functions above set. */
   ClearTemporaryHighlight?(): void;
+  /**
+   * Enables or disables semantic op-category coloring on `XLA Ops` tracks.
+   */
+  SetOpCategoryColoringEnabled?(enabled: boolean): void;
+  /**
+   * Sets the op-name to semantic category ID (`0..4`) mapping used on
+   * `XLA Ops` tracks when op-category coloring is enabled.
+   */
+  SetOpNameCategories?(
+    opNames: readonly string[],
+    categoryIds: readonly number[],
+  ): void;
+  /**
+   * Returns the five `#rrggbb` base hex colors (`Compute`, `Collectives`,
+   * `Data movement`, `Waiting`, `Other`) for the active Light or Dark palette.
+   */
+  GetOpCategoryLegendColors?(): string[];
   canvas: HTMLCanvasElement;
   callMain(args: string[]): void;
   preinitializedWebGPUDevice: GPUDevice | null;

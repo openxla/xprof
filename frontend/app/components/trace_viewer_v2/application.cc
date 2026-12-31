@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -32,6 +33,7 @@
 #include "frontend/app/components/trace_viewer_v2/animation.h"
 #include "frontend/app/components/trace_viewer_v2/canvas_state.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/color/op_category_colors.h"
 #include "frontend/app/components/trace_viewer_v2/color/palettes.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/event_manager.h"
@@ -524,6 +526,57 @@ EMSCRIPTEN_KEEPALIVE std::string RevealEventByIdentity(
   return status == EventLookupStatus::kAmbiguous ? "ambiguous" : "not_found";
 }
 
+EMSCRIPTEN_KEEPALIVE void SetOpCategoryColoringEnabled(bool enabled) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().SetOpCategoryColoringEnabled(enabled);
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE void SetOpNameCategories(
+    const emscripten::val& op_names, const emscripten::val& category_ids) {
+  if (!op_names.isArray() || !category_ids.isArray()) {
+    LOG(ERROR)
+        << "Failed to set op name categories: inputs are not JS arrays";
+    return;
+  }
+  const uint32_t names_length = op_names["length"].as<uint32_t>();
+  const uint32_t ids_length = category_ids["length"].as<uint32_t>();
+  if (names_length != ids_length) {
+    LOG(ERROR) << "Failed to set op name categories: length mismatch ("
+               << names_length << " vs " << ids_length << ")";
+    return;
+  }
+  auto& app = Application::Instance();
+  if (!app.IsInitialized()) {
+    return;
+  }
+  absl::flat_hash_map<std::string, OpCategory> mapping;
+  mapping.reserve(names_length);
+  for (uint32_t i = 0; i < names_length; ++i) {
+    const int raw_id = category_ids[i].as<int>();
+    const OpCategory category =
+        raw_id >= 0 && raw_id < static_cast<int>(kNumOpCategories)
+            ? static_cast<OpCategory>(raw_id)
+            : OpCategory::kOther;
+    mapping.insert_or_assign(op_names[i].as<std::string>(), category);
+  }
+  app.timeline().SetOpNameCategories(std::move(mapping));
+}
+
+EMSCRIPTEN_KEEPALIVE emscripten::val GetOpCategoryLegendColors() {
+  const ColorPalette& palette = Application::Instance().GetPalette();
+  emscripten::val colors = emscripten::val::array();
+  for (size_t i = 0; i < kNumOpCategories; ++i) {
+    const ImU32 c = palette.GetOpCategoryBaseColor(static_cast<OpCategory>(i));
+    const uint32_t r = (c >> IM_COL32_R_SHIFT) & 0xFFu;
+    const uint32_t g = (c >> IM_COL32_G_SHIFT) & 0xFFu;
+    const uint32_t b = (c >> IM_COL32_B_SHIFT) & 0xFFu;
+    colors.call<void>("push", absl::StrFormat("#%02x%02x%02x", r, g, b));
+  }
+  return colors;
+}
+
 EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetPalette", &SetPalette);
   emscripten::function("SetColor", &SetColor);
@@ -570,6 +623,11 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
                        &SetTemporaryHighlightSelectedEvent);
   emscripten::function("ClearTemporaryHighlight", &ClearTemporaryHighlight);
   emscripten::function("RevealEventByIdentity", &RevealEventByIdentity);
+  emscripten::function("SetOpCategoryColoringEnabled",
+                       &SetOpCategoryColoringEnabled);
+  emscripten::function("SetOpNameCategories", &SetOpNameCategories);
+  emscripten::function("GetOpCategoryLegendColors",
+                       &GetOpCategoryLegendColors);
 }
 
 EMSCRIPTEN_BINDINGS(colors) {
@@ -680,6 +738,8 @@ void Application::Initialize() {
   timeline_->set_minimap_enabled(IsFeatureEnabled("enable_minimap"));
   timeline_->set_hlo_dependency_arrows_enabled(
       IsFeatureEnabled("enable_hlo_dependency_arrows"));
+  timeline_->SetOpCategoryColoringEnabled(
+      IsFeatureEnabled("enable_op_category_coloring"));
   // Smooth expand / collapse, chevron, hover, and viewport navigation motion,
   // unless the user prefers reduced motion.
   const bool animations_enabled = !PrefersReducedMotion();

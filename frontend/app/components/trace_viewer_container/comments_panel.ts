@@ -24,9 +24,11 @@ import {
   effect,
   ElementRef,
   inject,
+  Injectable,
   Injector,
   input,
   linkedSignal,
+  OnInit,
   output,
   untracked,
   viewChild,
@@ -1375,6 +1377,50 @@ export interface CommentsChangeEvent {
   readonly resolvedAnchor?: ResolveAnnotationEvent;
 }
 
+/** Anchor that a draft keeps while the selection changes. */
+interface DraftAnchor {
+  readonly anchor: CommentAnchor | null;
+}
+
+/** Text of a panel that was closed before the text was sent. */
+interface CommentDrafts {
+  readonly sessionId: string;
+  readonly text: string;
+  readonly anchor?: DraftAnchor;
+  readonly reply?: {readonly threadId: number; readonly text: string};
+  readonly edit?: {
+    readonly threadId: number;
+    readonly text: string;
+    readonly originalText: string;
+    readonly originalResolved: boolean;
+  };
+}
+
+/**
+ * Keeps the unsent text of `CommentsPanel` in memory while the panel is closed.
+ * The host of the panel provides it, because the panel is destroyed on close.
+ */
+@Injectable()
+export class CommentDraftStore {
+  private drafts?: CommentDrafts;
+
+  save(drafts: CommentDrafts): void {
+    this.drafts = drafts;
+  }
+
+  /** Removes the drafts and returns them if they belong to `sessionId`. */
+  take(sessionId: string): CommentDrafts | undefined {
+    const drafts = this.drafts;
+    this.drafts = undefined;
+    return drafts?.sessionId === sessionId ? drafts : undefined;
+  }
+
+  /** Discards any saved drafts immediately. */
+  clear(): void {
+    this.drafts = undefined;
+  }
+}
+
 /** Comments tab of the right side panel of `TraceViewerContainer`. */
 @Component({
   standalone: true,
@@ -1392,7 +1438,7 @@ export interface CommentsChangeEvent {
     MatTooltipModule,
   ],
 })
-export class CommentsPanel {
+export class CommentsPanel implements OnInit {
   private static readonly EXPORT_STATUS_DURATION_MS = 2000;
   /** ID of the trace session. A trace without one cannot have comments. */
   readonly sessionId = input('');
@@ -1460,7 +1506,7 @@ export class CommentsPanel {
       readonly focusRequest: number;
       readonly anchor: CommentAnchor | null;
     },
-    {readonly anchor: CommentAnchor | null} | undefined
+    DraftAnchor | undefined
   >({
     source: () => ({
       sessionId: this.sessionId(),
@@ -1597,16 +1643,13 @@ export class CommentsPanel {
     viewChild<ElementRef<HTMLInputElement>>('replyInput');
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly injector = inject(Injector);
+  private readonly draftStore = inject(CommentDraftStore, {optional: true});
 
   constructor() {
     inject(DestroyRef).onDestroy(() => {
       this.isDestroyed = true;
       this.clearExportStatusTimer();
-    });
-    // Typing right after opening the reply box must go into it, not to the
-    // timeline keyboard shortcuts.
-    effect(() => {
-      this.replyInput()?.nativeElement.focus();
+      this.saveDrafts();
     });
     // Move focus into the composer whenever the host opens Annotations for a
     // specific anchor (flow, detail field, or JSON selection).
@@ -1662,6 +1705,73 @@ export class CommentsPanel {
           this.cancelEditNote();
         }
       }
+    });
+  }
+
+  ngOnInit(): void {
+    const drafts = this.draftStore?.take(this.sessionId());
+    if (!drafts) return;
+    this.draftText.set(drafts.text);
+    if (drafts.anchor) {
+      const currentAnchor = this.anchor();
+      this.draftAnchor.set(
+        this.focusComposerRequest() > 0 ||
+          hasSameTarget(drafts.anchor.anchor, currentAnchor)
+          ? {anchor: currentAnchor}
+          : drafts.anchor,
+      );
+    }
+    const current = this.comments();
+    let restoredThread: CommentThread | undefined;
+    if (drafts.reply) {
+      const target = current.find((c) => c.id === drafts.reply?.threadId);
+      if (target) {
+        this.replyingId.set(drafts.reply.threadId);
+        this.replyText.set(drafts.reply.text);
+        restoredThread = target;
+      }
+    }
+    if (drafts.edit) {
+      const target = current.find((c) => c.id === drafts.edit?.threadId);
+      if (
+        target &&
+        target.text === drafts.edit.originalText &&
+        target.resolved === drafts.edit.originalResolved
+      ) {
+        this.editingId.set(drafts.edit.threadId);
+        this.editText.set(drafts.edit.text);
+        this.editOriginalText = drafts.edit.originalText;
+        this.editOriginalResolved = drafts.edit.originalResolved;
+        restoredThread = target;
+      }
+    }
+    this.filter.set(restoredThread?.resolved ? 'resolved' : 'open');
+  }
+
+  private saveDrafts(): void {
+    const replyingId = this.replyingId();
+    const editingId = this.editingId();
+    const reply =
+      replyingId !== undefined && this.replyText().trim()
+        ? {threadId: replyingId, text: this.replyText()}
+        : undefined;
+    const edit =
+      editingId !== undefined && this.editText() !== this.editOriginalText
+        ? {
+            threadId: editingId,
+            text: this.editText(),
+            originalText: this.editOriginalText,
+            originalResolved: this.editOriginalResolved,
+          }
+        : undefined;
+    const text = this.draftText();
+    if (!text && !reply && !edit) return;
+    this.draftStore?.save({
+      sessionId: this.sessionId(),
+      text,
+      anchor: this.draftAnchor(),
+      reply,
+      edit,
     });
   }
 
@@ -2009,6 +2119,16 @@ export class CommentsPanel {
     this.cancelEditNote();
     this.replyingId.set(threadId);
     this.replyText.set('');
+    // Typing right after opening the reply box must go into it, not to the
+    // timeline keyboard shortcuts. Focus here rather than in a reactive effect
+    // so restoring a reply draft on drawer reopen does not steal focus or
+    // scroll the off-screen drawer horizontally.
+    afterNextRender(
+      () => {
+        this.replyInput()?.nativeElement.focus();
+      },
+      {injector: this.injector},
+    );
   }
 
   protected canClearNote(thread: CommentThread): boolean {

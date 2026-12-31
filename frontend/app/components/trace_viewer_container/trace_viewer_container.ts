@@ -58,6 +58,7 @@ import {
   type CanvasSyncResult,
   type CommentAnchor,
   type CommentAnchorEvent,
+  CommentDraftStore,
   type CommentsChangeEvent,
   CommentsPanel,
   type CommentThread,
@@ -919,6 +920,7 @@ declare interface TfTraceViewer {
   templateUrl: './trace_viewer_container.ng.html',
   styleUrls: ['./trace_viewer_container.scss'],
   providers: [
+    CommentDraftStore,
     {
       // Let the pointer pass through Material tooltips. Otherwise moving onto
       // a tooltip shown from inside the pinned source code tooltip counts as
@@ -2415,6 +2417,7 @@ export class TraceViewerContainer
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly ngZone = inject(NgZone);
   private readonly el: ElementRef = inject(ElementRef);
+  private readonly commentDraftStore = inject(CommentDraftStore);
 
   constructor() {
     this.search$
@@ -2786,6 +2789,7 @@ export class TraceViewerContainer
         this.awaitingLoadAfterDatasetReset = false;
         this.selectedRegionAnchor = null;
         this.resetTraceUndoState();
+        this.commentDraftStore.clear();
       }
       if (
         changes['commentsSessionId'] ||

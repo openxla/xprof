@@ -72,13 +72,21 @@ import {
   type UpdateThreadInput,
   type ViewAnnotationAnchor,
 } from './comments_store';
+import {
+  asPlainRecord,
+  parseValidatedAnchor,
+  parseValidatedCommentThread,
+} from './comments_validation';
 import {formatTimeUs} from './time_utils';
 
 export {CANVAS_MATCH_TOLERANCE_US, normalizeCanvasTimeRange};
 
 export {
+  asPlainRecord,
   COMMENTS_STORE_TOKEN,
   CommentsStoreError,
+  parseValidatedAnchor,
+  parseValidatedCommentThread,
   type AnnotationAnchor,
   type AnnotationAnchorKind,
   type BookmarkAnnotationAnchor,

@@ -18,6 +18,7 @@ xprof_ng_module(
         "button_keyboard_activation.ts",
         "comments_panel.ts",
         "comments_store.ts",
+        "comments_validation.ts",
     ],
     assets = [
         ":comments_panel_css",

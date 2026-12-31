@@ -3909,6 +3909,8 @@ void Timeline::UpdateTimelineData(
     absl::FunctionRef<FlameChartTimelineData()> builder) {
   // A track drag refers to tracks by their indices in the current data.
   CancelTrackDrag();
+  // The next click can be on another event with the same index.
+  last_event_click_.reset();
 
   // Finish any active accordion transition before capturing the scroll anchor
   // so group offsets are monotonic, and snap the incoming reload.
@@ -5042,6 +5044,7 @@ void Timeline::ResetForNewDataset(TrackStateReset track_state) {
   is_dragging_ = false;
   is_selecting_ = false;
   cleared_multi_selection_on_press_ = false;
+  last_event_click_.reset();
 
   // Timeline player.
   is_playing_ = false;
@@ -5162,6 +5165,7 @@ void Timeline::Draw() {
     is_resizing_label_column_ = false;
   }
   if (ImGui::IsMouseClicked(0)) {
+    mouse_press_time_ = clock_();
     close_button_pressed_ = false;
     overlay_pill_pressed_ = false;
     label_resizer_pressed_ = false;
@@ -5363,6 +5367,7 @@ void Timeline::Draw() {
   if (toggled_event_index_ != -1) {
     ToggleEventInMultiSelection(std::exchange(toggled_event_index_, -1));
   }
+  HandlePlainEventClick();
   absl::erase_if(chevron_openness_, [this](const auto& kv) {
     return !active_chevrons_.contains(kv.first);
   });
@@ -8454,6 +8459,11 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
               EmitEventSelected(event_index);
             }
+            if (ImGui::GetIO().KeyMods == ImGuiMod_None) {
+              // Also handled after all rows are drawn, so that the topmost one
+              // of overlapping events wins.
+              plain_clicked_event_index_ = event_index;
+            }
           }
         }  // close if (is_click)
       }  // close if (IsMouseReleased)
@@ -11034,6 +11044,158 @@ void Timeline::ToggleEventInMultiSelection(int event_index) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::HandlePlainEventClick() {
+  const int event_index = std::exchange(plain_clicked_event_index_, -1);
+  const ImGuiIO& io = ImGui::GetIO();
+  if (io.AppFocusLost) last_event_click_.reset();
+  if (!ImGui::IsMouseReleased(0)) return;
+  // Any other release, such as the end of a drag or of a click with a modifier
+  // key, on an empty space or on an overlay button, separates two clicks.
+  const std::optional<EventClick> previous_click =
+      std::exchange(last_event_click_, std::nullopt);
+  if (event_index == -1) return;
+
+  const EventClick click = {.event_index = event_index,
+                            .press_time = mouse_press_time_,
+                            .press_pos = io.MouseClickedPos[0]};
+  if (previous_click.has_value() &&
+      previous_click->event_index == event_index &&
+      click.press_time - previous_click->press_time <
+          absl::Seconds(io.MouseDoubleClickTime)) {
+    const float dx = click.press_pos.x - previous_click->press_pos.x;
+    const float dy = click.press_pos.y - previous_click->press_pos.y;
+    if (dx * dx + dy * dy <
+        io.MouseDoubleClickMaxDist * io.MouseDoubleClickMaxDist) {
+      SelectSameNamedEventsInView(event_index);
+      return;
+    }
+  }
+  last_event_click_ = click;
+}
+
+size_t Timeline::FindFirstEventInView(int level, LevelEventsView events) const {
+  const Microseconds view_start = visible_range().start();
+  // Returns 0 for a level with overlapping events that was not drawn yet,
+  // because the index of its event ends is not built. Do not build it here, as
+  // it is large. No event that starts earlier than the longest duration before
+  // the view reaches into the view.
+  const size_t first = FindFirstVisibleEventIndex(level, events, view_start,
+                                                  /*include_equal=*/true);
+  if (static_cast<size_t>(level) >= timeline_data_.level_stats.size()) {
+    return first;
+  }
+  const FlameChartTimelineData::LevelStats& stats =
+      timeline_data_.level_stats[level];
+  if (stats.count != events.size()) return first;
+  constexpr Microseconds kRoundingSlack = 0.001;
+  const Microseconds min_start =
+      view_start - static_cast<double>(stats.max_dur_ps) / 1e6 - kRoundingSlack;
+  return std::max(first, events.PartitionPoint([&](int index) {
+    return timeline_data_.EntryStartUs(index) < min_start;
+  }));
+}
+
+void Timeline::ResetForMultiSelection() {
+  selected_event_indices_.clear();
+  selected_event_indices_.reserve(timeline_data_.total_events());
+  selected_counter_points_.clear();
+  pending_counter_reveal_.reset();
+  has_reported_single_selection_ = false;
+  SetSelectedEventIndex(-1);
+  ClearCounterSelection();
+}
+
+void Timeline::ForEachEventOverlapping(
+    LevelEventsView events, size_t first, const TimeRange& range,
+    bool include_touching_end,
+    absl::FunctionRef<void(int, Microseconds, Microseconds)> on_event) const {
+  const size_t total_events = timeline_data_.total_events();
+  for (size_t k = first; k < events.size(); ++k) {
+    const int index = events[k];
+    if (index < 0 || static_cast<size_t>(index) >= total_events) continue;
+    const Microseconds start = timeline_data_.EntryStartUs(index);
+    if (start > range.end()) break;
+    const Microseconds end =
+        start + ClampNonNegativeDuration(timeline_data_.EntryTotalUs(index));
+    if (include_touching_end ? (end < range.start())
+                             : (end <= range.start())) {
+      continue;
+    }
+    on_event(index, start, end);
+  }
+}
+
+void Timeline::SelectSameNamedEventsInView(int event_index) {
+  const Group* const group = timeline_data_.FindGroupForLevel(
+      timeline_data_.GetEntryLevelSafe(event_index));
+  if (group == nullptr) return;
+  const absl::string_view name = GetEventName(group, event_index);
+  const TimeRange& view = visible_range();
+
+  // Pre-resolve matching interned string IDs before scanning levels so each
+  // candidate check on packed traces is an integer comparison instead of a
+  // string-pool decode + string comparison.
+  const bool use_interned_ids =
+      !timeline_data_.interned_string_pool.empty() &&
+      timeline_data_.entry_names.empty() && !name.empty();
+  absl::InlinedVector<uint32_t, 4> matching_name_ids;
+  if (use_interned_ids) {
+    const std::vector<std::string>& pool = timeline_data_.interned_string_pool;
+    if (!group->local_name_ids.empty() &&
+        timeline_data_.entry_name_indices.empty()) {
+      for (const uint32_t global_id : group->local_name_ids) {
+        if (global_id < pool.size() && pool[global_id] == name) {
+          matching_name_ids.push_back(global_id);
+        }
+      }
+    } else {
+      for (size_t global_id = 0; global_id < pool.size(); ++global_id) {
+        if (pool[global_id] == name) {
+          matching_name_ids.push_back(static_cast<uint32_t>(global_id));
+        }
+      }
+    }
+  }
+  const auto matches_target_name = [&](int index) -> bool {
+    if (!use_interned_ids) {
+      return GetEventName(group, index) == name;
+    }
+    const uint32_t id =
+        timeline_data_.EntryNameId(*group, static_cast<size_t>(index));
+    if (matching_name_ids.size() == 1) {
+      return id == matching_name_ids[0];
+    }
+    return absl::c_linear_search(matching_name_ids, id);
+  };
+
+  ResetForMultiSelection();
+  // The clicked event is always selected, even if it is only in view because of
+  // its minimum drawn width.
+  selected_event_indices_.insert(event_index);
+
+  // Note: on `raw_events_compacted` overview levels, `LevelEvents(level)` only
+  // holds MIP representatives rather than every raw event.
+  const int end_level =
+      std::min(GetNextGroupStartLevel(timeline_data_, GetGroupIndex(group)),
+               timeline_data_.total_levels());
+  for (int level = std::max(0, group->start_level); level < end_level;
+       ++level) {
+    const LevelEventsView events = timeline_data_.LevelEvents(level);
+    if (events.empty()) continue;
+    ForEachEventOverlapping(
+        events, FindFirstEventInView(level, events), view,
+        /*include_touching_end=*/true,
+        [&](int index, Microseconds /*start*/, Microseconds /*end*/) {
+          if (matches_target_name(index)) {
+            selected_event_indices_.insert(index);
+          }
+        });
+  }
+  CalculateAndEmitMetrics(GetSelectionMetricsTimeRange());
+  // The rows were already drawn with the previous outlines.
+  if (redraw_callback_) redraw_callback_();
+}
+
 void Timeline::HandleEventDeselection() {
   const bool has_single_selection = has_reported_single_selection_ ||
                                     selected_event_index_ != -1 ||
@@ -12808,14 +12970,7 @@ std::optional<ImRect> Timeline::VisibleSelectionRect(
 }
 
 void Timeline::FindSelectedEvents(const ImRect& full_selection_rect) {
-  const size_t total_events = timeline_data_.total_events();
-  selected_event_indices_.clear();
-  selected_event_indices_.reserve(total_events);
-  selected_counter_points_.clear();
-  pending_counter_reveal_.reset();
-  has_reported_single_selection_ = false;
-  SetSelectedEventIndex(-1);
-  ClearCounterSelection();
+  ResetForMultiSelection();
 
   const ImRect timeline_area = GetTimelineArea();
   const Pixel screen_x_offset = timeline_area.Min.x;
@@ -12863,35 +13018,20 @@ void Timeline::FindSelectedEvents(const ImRect& full_selection_rect) {
         EnsureLevelMipPyramid(level);
         const size_t first = FindFirstVisibleEventIndex(
             level, events, selection_start_time, /*include_equal=*/false);
-
-        for (size_t k = first; k < events.size(); ++k) {
-          const int event_index = events[k];
-          if (event_index < 0 ||
-              static_cast<size_t>(event_index) >= total_events) {
-            continue;
-          }
-          const Microseconds start = timeline_data_.EntryStartUs(event_index);
-          if (start > selection_end_time) {
-            break;
-          }
-
-          const Microseconds end =
-              start + ClampNonNegativeDuration(
-                          timeline_data_.EntryTotalUs(event_index));
-          if (end <= selection_start_time) {
-            continue;
-          }
-
-          const Pixel left = TimeToScreenX(start, screen_x_offset, px_per_time);
-          Pixel right = TimeToScreenX(end, screen_x_offset, px_per_time);
-          right = std::max(right, left + kEventMinimumDrawWidth);
-
-          if (right < selection_rect.Min.x || left > selection_rect.Max.x) {
-            continue;
-          }
-
-          selected_event_indices_.insert(event_index);
-        }
+        ForEachEventOverlapping(
+            events, first,
+            TimeRange(selection_start_time, selection_end_time),
+            /*include_touching_end=*/false,
+            [&](int event_index, Microseconds start, Microseconds end) {
+              const Pixel left =
+                  TimeToScreenX(start, screen_x_offset, px_per_time);
+              Pixel right = TimeToScreenX(end, screen_x_offset, px_per_time);
+              right = std::max(right, left + kEventMinimumDrawWidth);
+              if (right < selection_rect.Min.x || left > selection_rect.Max.x) {
+                return;
+              }
+              selected_event_indices_.insert(event_index);
+            });
       }
     } else if (group.type == Group::Type::kCounter) {
       Pixel y_top = tracks_start_screen_pos_.y + group_offsets_[group_index] +

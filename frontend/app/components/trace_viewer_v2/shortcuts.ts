@@ -272,10 +272,6 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
       {
         description: 'Zoom to fit selection',
         keys: [ShortcutKey.F],
-        mouseControl: {
-          label: 'Double Click',
-          icon: 'double_click',
-        },
       },
       {
         description: 'Reset zoom and pan',
@@ -348,6 +344,22 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
         },
       },
       {
+        description: 'Add / remove event in selection',
+        keys: [],
+        mouseControl: {
+          label: 'Ctrl/Cmd + Click',
+          icon: 'click',
+        },
+      },
+      {
+        description: 'Select same-named events in track',
+        keys: [],
+        mouseControl: {
+          label: 'Double Click event',
+          icon: 'double_click',
+        },
+      },
+      {
         description: 'Box select events',
         keys: [],
         mouseControl: {
@@ -360,6 +372,14 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
         keys: [],
         mouseControl: {
           label: 'Drag (Mode 2)',
+          icon: 'pan',
+        },
+      },
+      {
+        description: 'Pan in any mode while held',
+        keys: [ShortcutKey.SPACE],
+        mouseControl: {
+          label: 'Space + Drag',
           icon: 'pan',
         },
       },

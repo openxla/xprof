@@ -16009,7 +16009,7 @@ class TimelineMultiSelectClickTest : public TimelineBoxSelectionTest {
   void SetUp() override {
     TimelineBoxSelectionTest::SetUp();
     // Keeps clicks in quick succession.
-    ImGui::GetIO().DeltaTime = 0.01f;
+    timeline_.set_clock_for_test([this] { return now_; });
     timeline_.SetTimelineData(CreateTimelineData(
         {
             {.name = "op", .start_time = 0.0, .total_time = 10.0, .level = 0},
@@ -16028,6 +16028,13 @@ class TimelineMultiSelectClickTest : public TimelineBoxSelectionTest {
                          /*level_count=*/1)}));
     timeline_.set_data_time_range({0.0, 1000.0});
     timeline_.SetVisibleRange({0.0, 165.5});
+    SimulateFrame();
+  }
+
+  // Waits for longer than the time between the clicks of a double click. Like
+  // in the app, ImGui's own clock does not advance that far.
+  void Pause() {
+    now_ += absl::Seconds(1);
     SimulateFrame();
   }
 
@@ -16090,6 +16097,8 @@ class TimelineMultiSelectClickTest : public TimelineBoxSelectionTest {
     if (it == data.end()) return {};
     return nlohmann::json::parse(std::any_cast<std::string>(it->second));
   }
+
+  absl::Time now_ = absl::FromUnixSeconds(1'000'000'000);
 };
 
 TEST_F(TimelineMultiSelectClickTest, CtrlClickExtendsSingleSelection) {
@@ -16521,6 +16530,230 @@ TEST_F(TimelineMultiSelectClickTest,
   }
 }
 
+TEST_F(TimelineMultiSelectClickTest, DoubleClickSelectsSameNamedEventsInView) {
+  for (const MouseMode mode : {MouseMode::kSelect, MouseMode::kPan}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    timeline_.set_mouse_mode(mode);
+    // A pause, so that the presses of both iterations are not combined.
+    Pause();
+
+    ClickEvent(1);
+    ASSERT_EQ(timeline_.selected_event_index(), 1);
+    box_selections_.clear();
+    ClickEvent(1);
+
+    // Not the event with another name (2), the event out of view (3) and the
+    // event on another track (5).
+    EXPECT_EQ(timeline_.selected_event_index(), -1);
+    EXPECT_THAT(SelectedEvents(), ElementsAre(0, 1, 4));
+    ASSERT_EQ(box_selections_.size(), 1);
+    const nlohmann::json payload = LastPayload();
+    ASSERT_EQ(payload["metrics"].size(), 1);
+    EXPECT_EQ(payload["metrics"][0]["name"], "op");
+    EXPECT_EQ(payload["metrics"][0]["count"], 3);
+    EXPECT_DOUBLE_EQ(payload["selectionExtentUs"].get<double>(), 70.0);
+  }
+}
+
+TEST_F(TimelineMultiSelectClickTest, DoubleClickIncludesPartlyVisibleEvents) {
+  // Shows the end of event 0 and the start of event 3.
+  timeline_.SetVisibleRange({5.0, 205.0});
+  SimulateFrame();
+
+  ClickEvent(1);
+  ClickEvent(1);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(0, 1, 3, 4));
+}
+
+TEST_F(TimelineMultiSelectClickTest, DoubleClickDoesNotIndexLevelsOutOfView) {
+  constexpr int kLevels = 8;
+  constexpr int kEventsPerLevel = 4000;
+  // One event every 10 us. Event 10 of each level is long and ends at 20050 us,
+  // so the levels have overlapping events.
+  FlameChartTimelineData data =
+      MakePackedProcessTimeline({.num_levels = kLevels,
+                                 .events_per_level = kEventsPerLevel,
+                                 .override_dur_index = 10,
+                                 .override_dur_ps = 19'950'000'000ULL,
+                                 .populate_level_stats = true});
+  Group track = data.groups[1];
+  track.parent_index = -1;
+  track.level_count = kLevels;
+  data.groups = {std::move(track)};
+  // Only the first levels are in the viewport.
+  ImGui::GetIO().DisplaySize.y = kRulerHeight + 3.0f * kEventHeight;
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 40000.0});
+  timeline_.SetVisibleRange({20000.0, 20165.5});
+  SimulateFrame();
+  ASSERT_FALSE(timeline_.level_mip_pyramids_for_test()[kLevels - 1].is_built);
+
+  const ImVec2 pos = PointInFirstRow(20012.5);
+  Click(pos);
+  Click(pos);
+
+  // Of each level the 17 events that start in view and the long event.
+  EXPECT_EQ(SelectedEvents().size(), kLevels * 18);
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().contains(
+      (kLevels - 1) * kEventsPerLevel + 10));
+  EXPECT_FALSE(timeline_.level_mip_pyramids_for_test()[kLevels - 1].is_built);
+}
+
+TEST_F(TimelineMultiSelectClickTest, DoubleClickSelectsOnlyMatch) {
+  ClickEvent(2);
+  ClickEvent(2);
+
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(2));
+  EXPECT_EQ(LastPayload()["metrics"][0]["count"], 1);
+}
+
+TEST_F(TimelineMultiSelectClickTest, SlowClicksDoNotSelectSameNamedEvents) {
+  ClickEvent(1);
+  Pause();
+  ClickEvent(1);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+
+  // The click after the pause can start a double click.
+  ClickEvent(1);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(0, 1, 4));
+}
+
+TEST_F(TimelineMultiSelectClickTest, TripleClickIsDoubleClickAndClick) {
+  ClickEvent(1);
+  ClickEvent(1);
+  ASSERT_THAT(SelectedEvents(), ElementsAre(0, 1, 4));
+
+  ClickEvent(1);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest, OtherGesturesDoNotStartDoubleClick) {
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  const ImVec2 pos = PointInFirstRow(25.0);
+
+  ClickEvent(1);
+  ClickEventWithKey(1, ImGuiMod_Shift);
+  ClickEvent(1);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+
+  // A drag that ends where it started.
+  Pause();
+  ClickEvent(1);
+  PressMoveRelease({pos, ImVec2(pos.x - 20.0f, pos.y), pos});
+  Click(pos);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest, CloseButtonDoesNotStartDoubleClick) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  timeline_.set_selected_event_index_for_test(0);
+
+  Click(button_center);
+  ASSERT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  // On the event that was under the button.
+  Click(button_center);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest, ReloadSeparatesClicks) {
+  FlameChartTimelineData reloaded_data = timeline_.timeline_data();
+  ClickEvent(1);
+  timeline_.SetTimelineData(std::move(reloaded_data));
+  SimulateFrame();
+  ClickEvent(1);
+
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest, ModifiedDoubleClickIsTwoClicks) {
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+  ClickEvent(1);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(1));
+  ClickEvent(1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest,
+       QuickClicksOnDifferentEventsOrAfterEmptyOrCtrlDoNotDoubleClick) {
+  // Place two narrow adjacent events within ImGui's 6 px
+  // MouseDoubleClickMaxDist so that only the clicked events tell rapid clicks
+  // from a double click.
+  timeline_.SetTimelineData(CreateTimelineData(
+      {{.name = "A", .start_time = 10.0, .total_time = 0.4, .level = 0},
+       {.name = "B", .start_time = 10.5, .total_time = 0.4, .level = 0},
+       {.name = "B", .start_time = 50.0, .total_time = 5.0, .level = 0}},
+      {MakeThreadGroup("Thread 1", /*parent_index=*/-1, /*start_level=*/0,
+                       /*level_count=*/1)}));
+  timeline_.SetVisibleRange({0.0, 200.0});
+  SimulateFrame();
+  const float max_distance = ImGui::GetIO().MouseDoubleClickMaxDist;
+  const float a_x = PointInFirstRow(10.2).x;
+  const float b_x = PointInFirstRow(10.7).x;
+  const ImVec2 empty_point = PointInFirstRow(11.1);
+  ASSERT_LT(b_x - a_x, max_distance);
+  ASSERT_LT(empty_point.x - b_x, max_distance);
+
+  // 1. Clicking A then quickly clicking adjacent B (<6 px away) must
+  // single-select B rather than triggering double-click selection on B.
+  ClickEvent(0);
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+  ClickEvent(1);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+
+  // 2. Clicking empty space right next to B then quickly clicking B must
+  // single-select B rather than triggering double-click selection.
+  Pause();
+  Click(empty_point);
+  ASSERT_EQ(timeline_.selected_event_index(), -1);
+  ClickEvent(1);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+
+  // 3. Ctrl+Click on B (extending selection {1} to {1, 2}) followed immediately
+  // by a plain click on B must single-select B rather than promoting to
+  // same-name multi-selection.
+  Pause();
+  ClickEventWithKey(2, ImGuiMod_Ctrl);
+  ASSERT_THAT(SelectedEvents(), ElementsAre(1, 2));
+  ClickEvent(2);
+  EXPECT_EQ(timeline_.selected_event_index(), 2);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest,
+       DoubleClickPackedTraceFiltersByInternedNameId) {
+  FlameChartTimelineData data =
+      MakePackedProcessTimeline({.num_levels = 2,
+                                 .events_per_level = 6,
+                                 .populate_level_stats = true,
+                                 .string_pool = {"", "op_a", "op_b"}});
+  Group track = data.groups[1];
+  track.parent_index = -1;
+  track.level_count = 2;
+  data.groups = {std::move(track)};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  SimulateFrame();
+
+  // Event 0 on level 0 has name "op_a" (even indices are "op_a", odd are
+  // "op_b").
+  const ImVec2 pos = PointInFirstRow(2.5);
+  Click(pos);
+  Click(pos);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(0, 2, 4, 6, 8, 10));
+}
 TEST_F(TimelineBoxSelectionTest, EscapeCancelsDragAndClearsMetricsOnce) {
   StartBoxDrag();
   ImGuiIO& io = ImGui::GetIO();

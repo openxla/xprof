@@ -3412,6 +3412,21 @@ class Timeline {
   // Adds an event to the multi-selection or removes it. An event that is
   // selected on its own becomes a part of the multi-selection first.
   void ToggleEventInMultiSelection(int event_index);
+  // A completed click on an event without modifier keys.
+  struct EventClick {
+    int event_index = -1;
+    absl::Time press_time;
+    ImVec2 press_pos;
+  };
+  // Handles the end of the click on `plain_clicked_event_index_`, if any:
+  // selects the same-named events if it completes a double click.
+  void HandlePlainEventClick();
+  // Selects the events of an event's track that have the same name and
+  // intersect the visible range.
+  void SelectSameNamedEventsInView(int event_index);
+  // Returns the position in a level's `events` from which on events can reach
+  // into the visible range, without building the level's MIP pyramid.
+  size_t FindFirstEventInView(int level, LevelEventsView events) const;
   // Notifies the listener that there is no single selected event anymore.
   void EmitEventDeselected();
 
@@ -3503,6 +3518,16 @@ class Timeline {
            ((is_instant || width >= kMinMultiSelectionOutlineWidth) &&
             selected_event_indices_.contains(event_index));
   }
+
+  // Clears single/counter selections and prepares multi-selection containers
+  // for a fresh multi-selection pass.
+  void ResetForMultiSelection();
+  // Invokes `on_event(event_index, start_us, end_us)` for every valid event in
+  // `events` starting at `first` whose time span overlaps `range`.
+  void ForEachEventOverlapping(
+      LevelEventsView events, size_t first, const TimeRange& range,
+      bool include_touching_end,
+      absl::FunctionRef<void(int, Microseconds, Microseconds)> on_event) const;
 
   // Helper to calculate the timeline area.
   ImRect GetTimelineArea() const;
@@ -4466,6 +4491,13 @@ class Timeline {
   EntryBitset selected_event_indices_;
   // Event that was clicked with Ctrl/Cmd this frame, or -1.
   int toggled_event_index_ = -1;
+  // Event that was clicked without modifier keys this frame, or -1.
+  int plain_clicked_event_index_ = -1;
+  // The last click, if another one on the same event makes it a double click.
+  std::optional<EventClick> last_event_click_;
+  // When the left mouse button was last pressed. ImGui's click times are not
+  // used, because they fall behind while no frames are drawn.
+  absl::Time mouse_press_time_ = absl::InfinitePast();
   std::vector<std::pair<int, int>> selected_counter_points_;
 
   Microseconds drag_start_time_ = 0.0;

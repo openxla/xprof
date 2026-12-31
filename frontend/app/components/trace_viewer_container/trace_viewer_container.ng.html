@@ -307,9 +307,13 @@
           <ng-content select="[canvasTopBar]"></ng-content>
           <kernel-minimap
             *ngIf="enableMinimap && !disableMinimap && !projectedMinimap"
+            [showFitButton]="false"
+            [annotationMarkers]="minimapAnnotationMarkers"
+            [selectedIndicator]="minimapSelectedIndicator"
             (visibleRangeChange)="onMinimapVisibleRangeChange($event)"
             (draggingChange)="onMinimapDraggingChange($event)"
-            (selectEvent)="onMinimapSelectEvent($event)">
+            (selectEvent)="onMinimapSelectEvent($event)"
+            (annotationMarkerClick)="onMinimapAnnotationMarkerClick($event)">
           </kernel-minimap>
           <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" (mousedown)="blurActiveElement($event)"></canvas>
           <div

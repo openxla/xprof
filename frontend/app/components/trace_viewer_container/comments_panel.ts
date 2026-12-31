@@ -1382,6 +1382,7 @@ export interface CommentsChangeEvent {
   readonly current: readonly CommentThread[];
   readonly deletedAnchor?: AnnotationAnchor;
   readonly resolvedAnchor?: ResolveAnnotationEvent;
+  readonly saveFailed?: boolean;
 }
 
 /** Anchor that a draft keeps while the selection changes. */
@@ -2441,12 +2442,14 @@ export class CommentsPanel implements OnInit {
     // that the panel never shows a thread that is not stored.
     const kept = trimStoredThreads(updated);
     this.comments.set(kept);
-    this.saveFailed.set(!saveStoredComments(this.sessionId(), kept));
+    const saveFailed = !saveStoredComments(this.sessionId(), kept);
+    this.saveFailed.set(saveFailed);
     this.openCountChange.emit(this.openCount());
     this.commentsChanged.emit({
       previous,
       current: kept,
       ...meta,
+      saveFailed,
     });
   }
 }

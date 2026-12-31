@@ -41,7 +41,12 @@ import {ActivatedRoute} from '@angular/router';
 import {AngularSplitModule} from 'angular-split';
 
 import {NgxJsonViewerModule} from 'ngx-json-viewer';
-import {KernelMinimap} from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_minimap';
+import {
+  KernelMinimap,
+  combineMinimapAnnotationMarkers,
+  type MinimapAnnotationMarker,
+  type MinimapSelectedIndicator,
+} from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_minimap';
 import {TimelinePlayer} from 'org_xprof/frontend/app/components/timeline_player/timeline_player';
 import {getDefaultFeatureFlag} from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
 import {
@@ -214,6 +219,93 @@ const COMMENTS_TAB: RightSidePanelTab = {
   badgeCount: 0,
   badgeTone: 'info',
 };
+
+/** Returns a lightweight selected-event indicator for the overview minimap. */
+function toMinimapSelectedIndicator(
+  event: SelectedEvent | null | undefined,
+): MinimapSelectedIndicator | undefined {
+  if (
+    !event ||
+    typeof event.startUs !== 'number' ||
+    !Number.isFinite(event.startUs)
+  ) {
+    return undefined;
+  }
+  const durationUs =
+    typeof event.durationUs === 'number' && Number.isFinite(event.durationUs)
+      ? Math.max(0, event.durationUs)
+      : 0;
+  return {
+    startUs: event.startUs,
+    endUs: event.startUs + durationUs,
+  };
+}
+
+/** Projects an open `CommentThread` onto a minimap marker, or `undefined`. */
+function toMinimapAnnotationMarker(thread: CommentThread):
+  | {
+      readonly marker: MinimapAnnotationMarker;
+      readonly anchor: AnnotationAnchor;
+    }
+  | undefined {
+  if (thread.resolved) return undefined;
+  const anchor = getThreadAnchor(thread);
+  if (!anchor) return undefined;
+  let startUs: number;
+  let endUs: number;
+  let isRange = false;
+  switch (anchor.kind) {
+    case 'bookmark':
+      startUs = anchor.timeUs;
+      endUs = anchor.timeUs;
+      break;
+    case 'time_range':
+    case 'region':
+    case 'view':
+      startUs = Math.min(anchor.startUs, anchor.endUs);
+      endUs = Math.max(anchor.startUs, anchor.endUs);
+      isRange = true;
+      break;
+    case 'event':
+    case 'detail_field':
+      startUs = anchor.event.startUs;
+      endUs = anchor.event.startUs + Math.max(0, anchor.event.durationUs);
+      break;
+    case 'flow': {
+      const target =
+        anchor.direction === 'incoming' ? anchor.fromEvent : anchor.toEvent;
+      startUs = target.startUs;
+      endUs = target.startUs + Math.max(0, target.durationUs);
+      break;
+    }
+    case 'counter':
+      startUs = anchor.timeUs;
+      endUs = anchor.timeUs;
+      break;
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+  if (!Number.isFinite(startUs) || !Number.isFinite(endUs)) {
+    return undefined;
+  }
+  const rawPreview = thread.text.trim() || thread.replies[0]?.text.trim() || '';
+  return {
+    anchor,
+    marker: {
+      id: `thread:${thread.id}`,
+      kind: anchor.kind,
+      isRange,
+      startUs,
+      endUs,
+      label: thread.anchorOp || formatAnnotationLabel(anchor),
+      previewText: rawPreview ? truncateAnnotationSnippet(rawPreview) : '',
+      replyCount: thread.replies.length,
+      threadId: thread.id,
+    },
+  };
+}
 
 /**
  * Returns what a comment on the selected event is anchored to, or null if no
@@ -1043,6 +1135,28 @@ export class TraceViewerContainer
   /** Projected minimap from hosts like StaticKernelViewer (avoids rendering a duplicate). */
   @ContentChild(KernelMinimap) projectedMinimap?: KernelMinimap;
 
+  /** Cached annotation/bookmark markers bound to the overview minimap. */
+  protected minimapAnnotationMarkers: readonly MinimapAnnotationMarker[] = [];
+
+  /** Cached selected-event indicator bound to the overview minimap. */
+  protected minimapSelectedIndicator?: MinimapSelectedIndicator;
+
+  private readonly minimapMarkerAnchorById = new Map<
+    string,
+    AnnotationAnchor
+  >();
+
+  private cachedStoredThreads?: readonly CommentThread[];
+
+  private get isBuiltInMinimapActive(): boolean {
+    return (
+      this.useTraceViewerV2 &&
+      this.enableMinimap &&
+      !this.disableMinimap &&
+      !this.projectedMinimap
+    );
+  }
+
   onMinimapVisibleRangeChange(range: {startUs: number; endUs: number}): void {
     this.commitCanvasLabelEdit();
     const app = this.traceViewerModule?.application?.instance();
@@ -1059,6 +1173,75 @@ export class TraceViewerContainer
 
   onMinimapSelectEvent(eventIndex: number): void {
     this.traceViewerModule?.application?.instance()?.selectEvent?.(eventIndex);
+  }
+
+  onMinimapAnnotationMarkerClick(marker: MinimapAnnotationMarker): void {
+    this.commitCanvasLabelEdit();
+    const anchor = this.minimapMarkerAnchorById.get(marker.id);
+    if (anchor) {
+      this.locateAnnotation(anchor);
+      return;
+    }
+    if (marker.kind === 'bookmark') {
+      this.locateAnnotation({kind: 'bookmark', timeUs: marker.startUs});
+    } else if (marker.kind === 'time_range') {
+      this.locateAnnotation({
+        kind: 'time_range',
+        startUs: marker.startUs,
+        endUs: marker.endUs,
+      });
+    }
+  }
+
+  private syncMinimapSelectedIndicator(): void {
+    this.minimapSelectedIndicator = this.isBuiltInMinimapActive
+      ? toMinimapSelectedIndicator(this.selectedEvent)
+      : undefined;
+  }
+
+  private getCurrentAnnotationThreads(): readonly CommentThread[] {
+    if (!this.isAnnotationsStorageActive) return [];
+    if (this.commentsPanel?.sessionId() === this.commentsSessionId) {
+      return this.commentsPanel.currentThreads();
+    }
+    return (this.cachedStoredThreads ??= loadStoredComments(
+      this.commentsSessionId,
+    ));
+  }
+
+  private refreshMinimapAnnotationMarkers(
+    threads?: readonly CommentThread[],
+    persisted = true,
+  ): void {
+    if (threads !== undefined && persisted && this.isAnnotationsStorageActive) {
+      this.cachedStoredThreads = threads;
+    }
+    // The minimap still shows the outgoing trace until the next session's data
+    // arrives, so markers of the next session would be on the wrong trace.
+    if (!this.isBuiltInMinimapActive || this.canvasShowsPreviousSession) {
+      if (this.minimapAnnotationMarkers.length > 0) {
+        this.minimapAnnotationMarkers = [];
+      }
+      this.minimapMarkerAnchorById.clear();
+      return;
+    }
+    const activeThreads = threads ?? this.getCurrentAnnotationThreads();
+    this.minimapMarkerAnchorById.clear();
+    const openMarkers: MinimapAnnotationMarker[] = [];
+    for (const thread of activeThreads) {
+      const projected = toMinimapAnnotationMarker(thread);
+      if (!projected) continue;
+      openMarkers.push(projected.marker);
+      this.minimapMarkerAnchorById.set(projected.marker.id, projected.anchor);
+    }
+    this.minimapAnnotationMarkers = combineMinimapAnnotationMarkers(
+      openMarkers,
+      this.currentCanvasBookmarks,
+      this.currentCanvasRanges,
+      (timeUs) => formatAnnotationLabel({kind: 'bookmark', timeUs}),
+      (startUs, endUs) =>
+        formatAnnotationLabel({kind: 'time_range', startUs, endUs}),
+    );
   }
 
   private handleTimelineRedrawRequest = () => {
@@ -2031,6 +2214,7 @@ export class TraceViewerContainer
     this.traceUndoStack.clear();
     this.currentCanvasRanges = [];
     this.currentCanvasBookmarks = [];
+    this.refreshMinimapAnnotationMarkers();
   }
 
   private applySavedAnnotationThreads(
@@ -2044,6 +2228,7 @@ export class TraceViewerContainer
     }
     this.setOpenCommentCount(threads.filter((c) => !c.resolved).length);
     this.syncCanvasAnnotationLabels(threads);
+    this.refreshMinimapAnnotationMarkers(threads, /* persisted= */ !saveFailed);
     this.cdRef.markForCheck();
   }
 
@@ -2084,7 +2269,13 @@ export class TraceViewerContainer
   /** Records user-initiated Annotations panel edits in the unified undo stack. */
   onCommentsChanged(event: CommentsChangeEvent): void {
     this.cancelCanvasLabelEdit();
-    if (!this.useTraceViewerV2 || !this.canSyncAnnotationsWithCanvas) return;
+    if (!this.useTraceViewerV2) return;
+    if (!this.canSyncAnnotationsWithCanvas) {
+      if (this.isAnnotationsStorageActive && !this.canvasShowsPreviousSession) {
+        this.refreshMinimapAnnotationMarkers(event.current, !event.saveFailed);
+      }
+      return;
+    }
     const before = {
       ranges: this.currentCanvasRanges,
       bookmarks: this.currentCanvasBookmarks,
@@ -2097,6 +2288,7 @@ export class TraceViewerContainer
       {...after, threads: event.current},
     );
     this.syncCanvasAnnotationLabels(event.current);
+    this.refreshMinimapAnnotationMarkers(event.current, !event.saveFailed);
   }
 
   private applyTraceUndoRedo(isRedo: boolean): void {
@@ -2111,10 +2303,7 @@ export class TraceViewerContainer
     if (isRedo ? !this.traceUndoStack.canRedo : !this.traceUndoStack.canUndo) {
       return;
     }
-    const currentThreads = this.isAnnotationsStorageActive
-      ? (this.commentsPanel?.currentThreads() ??
-        loadStoredComments(this.commentsSessionId))
-      : [];
+    const currentThreads = this.getCurrentAnnotationThreads();
     const currentSnapshot: TraceUndoSnapshot = {
       ranges: this.currentCanvasRanges,
       bookmarks: this.currentCanvasBookmarks,
@@ -2133,6 +2322,10 @@ export class TraceViewerContainer
       // Restoring canvas primitives can reset their labels without changing
       // any annotation threads or the panel's unsaved state.
       this.syncCanvasAnnotationLabels(currentThreads);
+      this.refreshMinimapAnnotationMarkers(
+        currentThreads,
+        /* persisted= */ false,
+      );
     } else {
       this.applySavedAnnotationThreads(
         snapshot.threads,
@@ -2257,6 +2450,10 @@ export class TraceViewerContainer
     this.currentCanvasBookmarks = normalizeUndoBookmarks(restoredBookmarks);
     this.traceUndoStack.clear();
     this.syncCanvasAnnotationLabels(stored);
+    this.cachedStoredThreads = stored;
+    // Without `stored`, so that an open panel keeps the markers of edits that it
+    // could not save.
+    this.refreshMinimapAnnotationMarkers();
     return true;
   }
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
@@ -2578,6 +2775,10 @@ export class TraceViewerContainer
     this.enableTimelinePlayer = this.readFeatureFlag('enable_timeline_player');
     this.enableMinimap = this.readFeatureFlag('enable_minimap');
     this.bookmarksEnabled = this.readFeatureFlag('bookmarks');
+    if (this.isBuiltInMinimapActive) {
+      this.refreshMinimapAnnotationMarkers();
+      this.syncMinimapSelectedIndicator();
+    }
 
     this.handleTimelineRedrawRequest =
       this.handleTimelineRedrawRequest.bind(this);
@@ -2892,6 +3093,18 @@ export class TraceViewerContainer
     if (
       changes['commentsSessionId'] ||
       changes['rightSidePanelEnabled'] ||
+      (changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
+        this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
+    ) {
+      this.cachedStoredThreads = undefined;
+    }
+    if (changes['useTraceViewerV2'] || changes['disableMinimap']) {
+      this.refreshMinimapAnnotationMarkers();
+      this.syncMinimapSelectedIndicator();
+    }
+    if (
+      changes['commentsSessionId'] ||
+      changes['rightSidePanelEnabled'] ||
       // While the Comments tab is open, CommentsPanel reports the count,
       // which includes comments that it could not store.
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
@@ -2938,6 +3151,10 @@ export class TraceViewerContainer
         changes['commentsSessionId']
       ) {
         this.syncCanvasAnnotationLabels([]);
+        // `changes['commentsSessionId']` already refreshed via resetTraceUndoState().
+        if (!changes['commentsSessionId']) {
+          this.refreshMinimapAnnotationMarkers();
+        }
       } else if (
         changes['rightSidePanelEnabled'] &&
         this.rightSidePanelEnabled
@@ -2946,16 +3163,25 @@ export class TraceViewerContainer
         if (!restored && this.datasetReadyForAnnotationRestore) {
           this.syncCanvasAnnotationLabels();
         }
+        if (!restored) {
+          this.refreshMinimapAnnotationMarkers();
+        }
       } else if (
         changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
         this.activeRightSidePanelTab !== COMMENTS_TAB_ID &&
-        this.rightSidePanelEnabled &&
-        this.datasetReadyForAnnotationRestore
+        this.rightSidePanelEnabled
       ) {
-        this.syncCanvasAnnotationLabels();
+        // Reload storage explicitly because `commentsPanel` is still mounted
+        // during `ngOnChanges` until Angular destroys the `@if` branch.
+        const storedThreads = loadStoredComments(this.commentsSessionId);
+        if (this.datasetReadyForAnnotationRestore) {
+          this.syncCanvasAnnotationLabels(storedThreads);
+        }
+        this.refreshMinimapAnnotationMarkers(storedThreads);
       }
     }
     if (changes['selectedEvent']) {
+      this.syncMinimapSelectedIndicator();
       this.selectedJsonSnippet = '';
       const eventAnchor = toCommentAnchor(this.selectedEvent);
       if (!this.selectedEvent || eventAnchor) {
@@ -3277,6 +3503,8 @@ export class TraceViewerContainer
     }
 
     this.updateLoadingStatus(event.detail);
+    const showedPreviousSession = this.canvasShowsPreviousSession;
+    let restoredAnnotations = false;
     if (event.detail.status === TraceViewerV2LoadingStatus.IDLE) {
       this.canvasShowsPreviousSession = false;
       const app = this.traceViewerModule?.application?.instance?.();
@@ -3292,7 +3520,7 @@ export class TraceViewerContainer
       if (hasLoadedDataset && !this.awaitingLoadAfterDatasetReset) {
         this.datasetReadyForAnnotationRestore = true;
         this.syncCanvasUndoRedoMode();
-        this.restoreCanvasAnnotations();
+        restoredAnnotations = this.restoreCanvasAnnotations();
       } else {
         this.datasetReadyForAnnotationRestore = false;
         this.restoredAnnotationsSessionId = '';
@@ -3307,7 +3535,7 @@ export class TraceViewerContainer
       this.awaitingLoadAfterDatasetReset = false;
       this.datasetReadyForAnnotationRestore = true;
       this.syncCanvasUndoRedoMode();
-      this.restoreCanvasAnnotations();
+      restoredAnnotations = this.restoreCanvasAnnotations();
     } else {
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
@@ -3326,6 +3554,13 @@ export class TraceViewerContainer
       this.cancelCanvasLabelEdit();
       this.resumeTourAfterSettings = false;
       this.pendingReplayResumeSteps = null;
+    }
+    if (
+      showedPreviousSession &&
+      !this.canvasShowsPreviousSession &&
+      !restoredAnnotations
+    ) {
+      this.refreshMinimapAnnotationMarkers();
     }
     this.cdRef.markForCheck();
   };
@@ -3356,6 +3591,7 @@ export class TraceViewerContainer
     this.commentAnchor = null;
     this.selectedJsonSnippet = '';
     this.hoveredEvent = null;
+    this.minimapSelectedIndicator = undefined;
     this.updateMiniGraph();
     this.eventSelected.emit(null);
     if (this.hasSelectedEvents) {
@@ -3388,15 +3624,28 @@ export class TraceViewerContainer
         {...before, threads: []},
         {...after, threads: []},
       );
+      this.refreshMinimapAnnotationMarkers([]);
+      this.cdRef.markForCheck();
       return;
     }
-    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
+    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) {
+      this.refreshMinimapAnnotationMarkers();
+      this.cdRef.markForCheck();
+      return;
+    }
     const result = syncAnnotations(this.commentsPanel?.currentThreads());
     this.traceUndoStack.record(
       {...before, threads: result.previous},
       {...after, threads: result.threads},
     );
-    if (!result.saved) return;
+    if (!result.saved) {
+      this.refreshMinimapAnnotationMarkers(
+        result.threads,
+        /* persisted= */ false,
+      );
+      this.cdRef.markForCheck();
+      return;
+    }
     this.applySavedAnnotationThreads(result.threads);
   }
   private cancelCanvasLabelEditIfAnchorInactive(): void {
@@ -3947,7 +4196,7 @@ export class TraceViewerContainer
         eyebrow: 'Overview Minimap',
         isNew: true,
         title: 'Overview Minimap',
-        body: 'Drag the lens to pan, drag its edges to zoom, or click Fit to reset to the full timeline.',
+        body: 'Drag the lens to pan, drag its edges to zoom, or double-click the minimap (or press 0 when focused) to reset to the full timeline.',
         placement: 'bottom',
         targetSelector: 'kernel-minimap',
         illustration: 'minimap',

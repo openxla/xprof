@@ -45,13 +45,17 @@ from PIL import ImageDraw
 # otherwise identical renders, so smaller deltas are noise rather than signal.
 _MIN_CHANNEL_DELTA = 10
 
-# Share of pixels allowed to differ before a waypoint is called changed.
-# Requiring a byte-identical bitmap makes the verdict depend on the GPU and
-# font rasterisation of whichever machine happens to run the suite, which says
-# nothing about the build. A real rendering regression, such as a chart that
-# fails to draw, moves whole percentage points and is still caught.
+# Dual visual diff budget: a waypoint is called changed when differing pixels
+# exceed either the relative share of the canvas OR the absolute pixel count.
+# Requiring a byte-identical bitmap makes verdicts depend on minor GPU/font
+# rasterisation jitter, while a ratio-only cap (0.1% on 1280x900 = 1,152 px)
+# lets localized styling regressions (e.g. a 1px <mat-chip> border shift) slip
+# past silently. Capping both ratio and absolute pixels catches small localized
+# regressions while tolerating sparse anti-aliasing noise.
 _MAX_VISUAL_DIFF_RATIO = 0.001
 MAX_VISUAL_DIFF_RATIO = _MAX_VISUAL_DIFF_RATIO
+_MAX_VISUAL_DIFF_PIXELS = 50
+MAX_VISUAL_DIFF_PIXELS = _MAX_VISUAL_DIFF_PIXELS
 _IMAGE_DECODE_ERRORS = (
     OSError,
     ValueError,
@@ -134,6 +138,14 @@ class VisualDiff:
   decode_error: str | None = None
   mask_error: str | None = None
 
+  @property
+  def exceeds_pixel_budget(self) -> bool:
+    """Whether pixel divergence exceeds the absolute count or ratio budget."""
+    return (
+        self.diff_pixels > _MAX_VISUAL_DIFF_PIXELS
+        or self.diff_ratio > _MAX_VISUAL_DIFF_RATIO
+    )
+
 
 @dataclasses.dataclass
 class DomDiff:
@@ -171,9 +183,15 @@ class WaypointDiff:
 
   @property
   def verdict(self) -> str:
-    """Determines top-level A/B certification verdict."""
+    """Determines top-level A/B certification verdict.
+
+    A waypoint is SAME only when pixel divergence stays within both the
+    absolute pixel cap (_MAX_VISUAL_DIFF_PIXELS) and relative ratio cap
+    (_MAX_VISUAL_DIFF_RATIO), with no geometry, decode, mask, DOM, or network
+    divergence.
+    """
     if (
-        self.visual.diff_ratio <= _MAX_VISUAL_DIFF_RATIO
+        not self.visual.exceeds_pixel_budget
         and not self.visual.dimension_mismatch
         and not self.visual.decode_error
         and not self.visual.mask_error
@@ -709,7 +727,7 @@ class SxsDiffEngine:
     hasher = hashlib.sha256()
     hasher.update(f"{journey_name}:{waypoint_name}:".encode("utf-8"))
     hasher.update(dom.diff_digest.encode("utf-8"))
-    if visual.diff_ratio > _MAX_VISUAL_DIFF_RATIO:
+    if visual.exceeds_pixel_budget:
       spatial_sig = visual.spatial_digest or hashlib.sha256(
           visual.heatmap_png_bytes or b""
       ).hexdigest()

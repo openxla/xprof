@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -16754,6 +16755,376 @@ TEST_F(TimelineMultiSelectClickTest,
   Click(pos);
   EXPECT_THAT(SelectedEvents(), ElementsAre(0, 2, 4, 6, 8, 10));
 }
+
+// The metrics of a multi-selection of events that share a few names.
+class SelectionMetricsTest : public RealTimelineImGuiFixture {
+ protected:
+  // Selects one event per duration. Events start one per microsecond.
+  void SelectEvents(
+      absl::Span<const std::pair<std::string, Microseconds>> events,
+      absl::string_view track_name = "Track") {
+    FlameChartTimelineData data;
+    data.groups = {MakeThreadGroup(track_name, /*parent_index=*/-1)};
+    for (const auto& [name, duration] : events) {
+      const int index = static_cast<int>(data.entry_names.size());
+      data.entry_names.push_back(name);
+      data.entry_levels.push_back(0);
+      data.entry_start_times.push_back(index);
+      data.entry_total_times.push_back(duration);
+      data.entry_self_times.push_back(duration * 0.5);
+      data.level_event_indices.push_back(index);
+    }
+    data.level_offsets = {0, data.entry_names.size()};
+    timeline_.SetTimelineData(std::move(data));
+    EntryBitset& selected = timeline_.selected_event_indices_for_test();
+    for (size_t i = 0; i < events.size(); ++i) {
+      selected.insert(static_cast<int>(i));
+    }
+  }
+
+  // Returns the entries of the "metrics" array in the emitted payload.
+  nlohmann::json GetMetrics() {
+    nlohmann::json metrics;
+    timeline_.set_event_callback(
+        [&](absl::string_view type, const EventData& data) {
+          if (type != kEventsSelected) return;
+          metrics = nlohmann::json::parse(std::any_cast<std::string>(
+              data.at(std::string(kEventsSelectedData))))["metrics"];
+        });
+    timeline_.CalculateAndEmitMetrics_for_test();
+    ResetEventCallback();
+    return metrics;
+  }
+
+  // Drops the references to local variables that the event callback holds.
+  void ResetEventCallback() {
+    timeline_.set_event_callback([](absl::string_view, const EventData&) {});
+  }
+};
+
+TEST_F(SelectionMetricsTest, ReportsDurationStatistics) {
+  SelectEvents(
+      {{"op", 10.0}, {"op", 1.0}, {"op", 4.0}, {"op", 2.0}, {"op", 3.0}});
+
+  const nlohmann::json metrics = GetMetrics();
+
+  ASSERT_EQ(metrics.size(), 1);
+  const nlohmann::json& op = metrics[0];
+  EXPECT_EQ(op["count"], 5);
+  EXPECT_DOUBLE_EQ(op["wallTimeUs"].get<double>(), 20.0);
+  EXPECT_DOUBLE_EQ(op["selfTimeUs"].get<double>(), 10.0);
+  EXPECT_DOUBLE_EQ(op["avgWallDurationUs"].get<double>(), 4.0);
+  EXPECT_DOUBLE_EQ(op["minDurationUs"].get<double>(), 1.0);
+  EXPECT_DOUBLE_EQ(op["maxDurationUs"].get<double>(), 10.0);
+  EXPECT_NEAR(op["stdDurationUs"].get<double>(), std::sqrt(10.0), 1e-6);
+  EXPECT_DOUBLE_EQ(op["p50DurationUs"].get<double>(), 3.0);
+  // Rank 3.6 is between the durations 4 and 10.
+  EXPECT_DOUBLE_EQ(op["p90DurationUs"].get<double>(), 7.6);
+  std::vector<int> expected_bins(20, 0);
+  for (const int bin : {0, 2, 4, 6, 19}) expected_bins[bin] = 1;
+  EXPECT_EQ(op["histogramBins"].get<std::vector<int>>(), expected_bins);
+}
+
+TEST_F(SelectionMetricsTest, ListsInstancesByStartTime) {
+  SelectEvents({{"op", 10.0}, {"other", 1.0}, {"op", 4.0}});
+
+  const nlohmann::json metrics = GetMetrics();
+
+  // In order of decreasing total duration.
+  ASSERT_EQ(metrics.size(), 2);
+  EXPECT_EQ(metrics[0]["name"], "op");
+  EXPECT_EQ(metrics[0]["instances"], nlohmann::json::parse(R"([
+    {"eventIndex": 0, "startUs": 0.0, "durationUs": 10.0, "selfTimeUs": 5.0,
+     "track": "Track"},
+    {"eventIndex": 2, "startUs": 2.0, "durationUs": 4.0, "selfTimeUs": 2.0,
+     "track": "Track"}])"));
+  // A single event is described by the summary fields of its entry.
+  EXPECT_EQ(metrics[1], nlohmann::json::parse(R"(
+    {"name": "other", "eventIndex": 1, "startUs": 1, "durationUs": 1,
+     "count": 1, "wallTimeUs": 1, "selfTimeUs": 0.5,
+     "avgWallDurationUs": 1})"));
+}
+
+TEST_F(SelectionMetricsTest, EqualDurationsHaveNoHistogram) {
+  SelectEvents({{"op", 2.0}, {"op", 2.0}});
+
+  const nlohmann::json metrics = GetMetrics();
+
+  EXPECT_FALSE(metrics[0].contains("histogramBins"));
+  EXPECT_DOUBLE_EQ(metrics[0]["stdDurationUs"].get<double>(), 0.0);
+  EXPECT_DOUBLE_EQ(metrics[0]["p90DurationUs"].get<double>(), 2.0);
+  EXPECT_EQ(metrics[0]["instances"].size(), 2);
+}
+
+TEST_F(SelectionMetricsTest, RoundingErrorsHaveNoHistogram) {
+  // Both events are 0.1 us long.
+  SelectEvents({{"op", 100.2 - 100.1}, {"op", 200.2 - 200.1}});
+
+  const nlohmann::json metrics = GetMetrics();
+
+  EXPECT_DOUBLE_EQ(metrics[0]["minDurationUs"].get<double>(), 0.1);
+  EXPECT_DOUBLE_EQ(metrics[0]["maxDurationUs"].get<double>(), 0.1);
+  EXPECT_FALSE(metrics[0].contains("histogramBins"));
+}
+
+TEST_F(SelectionMetricsTest, CapsInstancesPerName) {
+  std::vector<std::pair<std::string, Microseconds>> events;
+  for (int i = 0; i < 250; ++i) events.push_back({"op", 1.0 + i % 7});
+  SelectEvents(events);
+
+  const nlohmann::json metrics = GetMetrics();
+
+  EXPECT_EQ(metrics[0]["count"], 250);
+  // The statistics cover all events.
+  const std::vector<int> bins =
+      metrics[0]["histogramBins"].get<std::vector<int>>();
+  EXPECT_EQ(std::accumulate(bins.begin(), bins.end(), 0), 250);
+  // The earliest events are listed.
+  const nlohmann::json& instances = metrics[0]["instances"];
+  ASSERT_EQ(instances.size(), kMaxSelectionInstancesPerName);
+  for (int i = 0; i < kMaxSelectionInstancesPerName; ++i) {
+    EXPECT_EQ(instances[i]["eventIndex"], i);
+  }
+}
+
+TEST_F(SelectionMetricsTest, SpendsInstanceBudgetOnLongestNames) {
+  constexpr int kNames = 12;
+  constexpr int kEventsPerName = 95;
+  std::vector<std::pair<std::string, Microseconds>> events;
+  for (int i = 0; i < kEventsPerName; ++i) {
+    for (int name = 0; name < kNames; ++name) {
+      // The odd events, less than half, are longer.
+      events.push_back({absl::StrCat("op", name), 10.0 * (name + 1) + i % 2});
+    }
+  }
+  SelectEvents(events);
+
+  const nlohmann::json metrics = GetMetrics();
+
+  ASSERT_EQ(metrics.size(), kNames);
+  for (int i = 0; i < kNames; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(metrics[i]["name"], absl::StrCat("op", kNames - 1 - i));
+    EXPECT_EQ(metrics[i]["count"], kEventsPerName);
+    // The durations of different names are not mixed up.
+    EXPECT_DOUBLE_EQ(metrics[i]["p50DurationUs"].get<double>(),
+                     10.0 * (kNames - i));
+    EXPECT_DOUBLE_EQ(metrics[i]["p90DurationUs"].get<double>(),
+                     10.0 * (kNames - i) + 1.0);
+    if (i < 10) {
+      EXPECT_EQ(metrics[i]["instances"].size(), kEventsPerName);
+    } else if (i == 10) {
+      EXPECT_EQ(metrics[i]["instances"].size(),
+                kMaxSelectionInstances - 10 * kEventsPerName);
+    } else {
+      EXPECT_FALSE(metrics[i].contains("instances"));
+    }
+  }
+}
+
+TEST_F(SelectionMetricsTest, LimitsDetailsToLongestRepeatedNames) {
+  constexpr int kSingleEvents = 3;
+  constexpr int kRepeatedNames = kMaxDetailedSelectionNames + 1;
+  std::vector<std::pair<std::string, Microseconds>> events;
+  for (int i = 0; i < kRepeatedNames; ++i) {
+    events.push_back({absl::StrCat("op", i), 1.0 + i});
+    events.push_back({absl::StrCat("op", i), 1.0 + i});
+  }
+  // The longest events occur once, and do not use up the limit.
+  for (int i = 0; i < kSingleEvents; ++i) {
+    events.push_back({absl::StrCat("single", i), 1e6});
+  }
+  SelectEvents(events);
+
+  const nlohmann::json metrics = GetMetrics();
+
+  constexpr int kNames = kSingleEvents + kRepeatedNames;
+  ASSERT_EQ(metrics.size(), kNames);
+  EXPECT_EQ(metrics[0]["name"], "single0");
+  EXPECT_FALSE(metrics[0].contains("p50DurationUs"));
+  EXPECT_TRUE(metrics[kNames - 2].contains("p50DurationUs"));
+  const nlohmann::json& shortest = metrics[kNames - 1];
+  EXPECT_EQ(shortest, nlohmann::json::parse(R"(
+    {"name": "op0", "eventIndex": 0, "startUs": 0, "durationUs": 1, "count": 2,
+     "wallTimeUs": 2, "selfTimeUs": 1, "avgWallDurationUs": 1})"));
+}
+
+TEST_F(SelectionMetricsTest, CountsEventsBeyondNameLimitTogether) {
+  constexpr int kExtraNames = 5;
+  std::vector<std::pair<std::string, Microseconds>> events;
+  // Include a real event literally named `kOtherSelectionNames` to ensure it
+  // does not collide with the synthetic overflow bucket.
+  events.push_back({std::string(kOtherSelectionNames), 4.0});
+  for (int i = 1; i < kMaxSelectionNames + kExtraNames; ++i) {
+    events.push_back({absl::StrCat("op", i), 2.0});
+  }
+  // Known names keep their own entry.
+  events.push_back({"op1", 3.0});
+  SelectEvents(events);
+
+  const nlohmann::json metrics = GetMetrics();
+
+  ASSERT_EQ(metrics.size(), kMaxSelectionNames + 1);
+  // Overflow bucket has the largest wall time (5 * 2.0 = 10.0) and acts
+  // strictly as a summary row without eventIndex, histogramBins, or instances.
+  EXPECT_EQ(metrics[0]["name"], kOtherSelectionNames);
+  EXPECT_EQ(metrics[0]["eventIndex"], -1);
+  EXPECT_DOUBLE_EQ(metrics[0]["startUs"].get<double>(), 0.0);
+  EXPECT_DOUBLE_EQ(metrics[0]["durationUs"].get<double>(), 0.0);
+  EXPECT_EQ(metrics[0]["count"], kExtraNames);
+  EXPECT_DOUBLE_EQ(metrics[0]["wallTimeUs"].get<double>(), 10.0);
+  EXPECT_FALSE(metrics[0].contains("instances"));
+  EXPECT_FALSE(metrics[0].contains("histogramBins"));
+  EXPECT_FALSE(metrics[0].contains("p50DurationUs"));
+
+  EXPECT_EQ(metrics[1]["name"], "op1");
+  EXPECT_EQ(metrics[1]["count"], 2);
+  EXPECT_EQ(metrics[1]["instances"].size(), 2);
+
+  // Real event literally named `kOtherSelectionNames` stays separate.
+  EXPECT_EQ(metrics[2]["name"], kOtherSelectionNames);
+  EXPECT_EQ(metrics[2]["eventIndex"], 0);
+  EXPECT_EQ(metrics[2]["count"], 1);
+  EXPECT_DOUBLE_EQ(metrics[2]["wallTimeUs"].get<double>(), 4.0);
+}
+
+TEST_F(SelectionMetricsTest,
+       CapsInstancesKeepsEarliestWhenIndicesAreOutOfChronologicalOrder) {
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("Track", /*parent_index=*/-1)};
+  constexpr int kTotalEvents = 250;
+  for (int i = 0; i < kTotalEvents; ++i) {
+    data.entry_names.push_back("op");
+    data.entry_levels.push_back(0);
+    // Assign strictly descending start times so higher-index events are earlier
+    // and force AddInstance()'s max-heap eviction branch to execute.
+    data.entry_start_times.push_back(static_cast<Microseconds>(kTotalEvents - i));
+    data.entry_total_times.push_back(1.0 + i % 7);
+    data.entry_self_times.push_back(0.5);
+    data.level_event_indices.push_back(i);
+  }
+  data.level_offsets = {0, data.entry_names.size()};
+  timeline_.SetTimelineData(std::move(data));
+  EntryBitset& selected = timeline_.selected_event_indices_for_test();
+  for (int i = 0; i < kTotalEvents; ++i) {
+    selected.insert(i);
+  }
+
+  const nlohmann::json metrics = GetMetrics();
+  ASSERT_EQ(metrics.size(), 1);
+  const nlohmann::json& instances = metrics[0]["instances"];
+  ASSERT_EQ(instances.size(), kMaxSelectionInstancesPerName);
+  for (int i = 0; i < kMaxSelectionInstancesPerName; ++i) {
+    const int expected_index = kTotalEvents - 1 - i;
+    EXPECT_EQ(instances[i]["eventIndex"], expected_index);
+    EXPECT_DOUBLE_EQ(instances[i]["startUs"].get<double>(),
+                     static_cast<double>(i + 1));
+  }
+}
+
+TEST_F(SelectionMetricsTest, KeepsPicosecondsAndSkipsInvalidDurations) {
+  SelectEvents({{"op", 0.000002},
+                {"op", std::numeric_limits<double>::quiet_NaN()},
+                {"op", 0.000004}});
+
+  // Parsing fails if the payload contains NaN.
+  const nlohmann::json metrics = GetMetrics();
+
+  EXPECT_DOUBLE_EQ(metrics[0]["minDurationUs"].get<double>(), 0.0);
+  EXPECT_DOUBLE_EQ(metrics[0]["maxDurationUs"].get<double>(), 0.000004);
+  EXPECT_DOUBLE_EQ(metrics[0]["p50DurationUs"].get<double>(), 0.000002);
+  EXPECT_DOUBLE_EQ(metrics[0]["wallTimeUs"].get<double>(), 0.000006);
+  EXPECT_DOUBLE_EQ(metrics[0]["instances"][1]["durationUs"].get<double>(), 0.0);
+}
+
+TEST_F(SelectionMetricsTest, InstantEventCanBeRevealedByItsMetrics) {
+  SelectEvents(
+      {{"op", 5.0}, {"marker", std::numeric_limits<double>::quiet_NaN()}});
+  const nlohmann::json metrics = GetMetrics();
+  ASSERT_EQ(metrics.size(), 2);
+  const nlohmann::json& marker = metrics[1];
+
+  timeline_.RevealEvent(marker["eventIndex"].get<int>(), "marker",
+                        marker["startUs"].get<double>(),
+                        marker["durationUs"].get<double>());
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+}
+
+TEST_F(SelectionMetricsTest,
+       InstantEventExactMatchNotShadowedByNearbyShortSlice) {
+  timeline_.SetTimelineData(CreateTimelineData(
+      {{.name = "marker", .start_time = 100.0, .total_time = 0.2, .level = 0},
+       {.name = "marker",
+        .start_time = 100.5,
+        .total_time = std::numeric_limits<double>::quiet_NaN(),
+        .level = 0}}));
+
+  // Stale index triggers identity lookup; exact instant event at 100.5 must
+  // win over the nearby short slice at 100.0 within the 1 us tolerance.
+  timeline_.RevealEvent(/*index=*/-1, "marker", /*start_us=*/100.5,
+                        /*duration_us=*/0.0);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+}
+
+TEST_F(SelectionMetricsTest, NormalizesNonFiniteStartTimesAndNegativeZero) {
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("Track", /*parent_index=*/-1)};
+  const std::vector<Microseconds> starts = {
+      std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      -0.0,
+  };
+  for (size_t i = 0; i < starts.size(); ++i) {
+    data.entry_names.push_back("op");
+    data.entry_levels.push_back(0);
+    data.entry_start_times.push_back(starts[i]);
+    data.entry_total_times.push_back(1.0);
+    data.entry_self_times.push_back(0.5);
+    data.level_event_indices.push_back(static_cast<int>(i));
+  }
+  data.level_offsets = {0, data.entry_names.size()};
+  timeline_.SetTimelineData(std::move(data));
+  EntryBitset& selected = timeline_.selected_event_indices_for_test();
+  for (size_t i = 0; i < starts.size(); ++i) {
+    selected.insert(static_cast<int>(i));
+  }
+
+  std::string raw_json;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& ev_data) {
+        if (type != kEventsSelected) return;
+        raw_json = std::any_cast<std::string>(
+            ev_data.at(std::string(kEventsSelectedData)));
+      });
+  timeline_.CalculateAndEmitMetrics_for_test();
+  ResetEventCallback();
+
+  EXPECT_THAT(raw_json, Not(HasSubstr("-0")));
+  const nlohmann::json parsed = nlohmann::json::parse(raw_json);
+  ASSERT_EQ(parsed["metrics"].size(), 1);
+  EXPECT_DOUBLE_EQ(parsed["metrics"][0]["startUs"].get<double>(), 0.0);
+  ASSERT_EQ(parsed["metrics"][0]["instances"].size(), starts.size());
+  for (const auto& inst : parsed["metrics"][0]["instances"]) {
+    EXPECT_DOUBLE_EQ(inst["startUs"].get<double>(), 0.0);
+  }
+}
+
+TEST_F(SelectionMetricsTest, EscapesNamesAndOmitsEmptyTrack) {
+  constexpr absl::string_view kName = "a\"b\\c\n";
+  SelectEvents({{std::string(kName), 1.0}, {std::string(kName), 2.0}},
+               /*track_name=*/kName);
+  nlohmann::json metrics = GetMetrics();
+  EXPECT_EQ(metrics[0]["name"], kName);
+  EXPECT_EQ(metrics[0]["instances"][0]["track"], kName);
+
+  SelectEvents({{"op", 1.0}, {"op", 2.0}}, /*track_name=*/"");
+  metrics = GetMetrics();
+  EXPECT_FALSE(metrics[0]["instances"][0].contains("track"));
+}
+
 TEST_F(TimelineBoxSelectionTest, EscapeCancelsDragAndClearsMetricsOnce) {
   StartBoxDrag();
   ImGuiIO& io = ImGui::GetIO();
@@ -26210,11 +26581,11 @@ TEST(TimelineTest, CalculateAndEmitMetricsIncludesEventIndex) {
   EXPECT_THAT(
       json,
       ::testing::HasSubstr(
-          R"({"name":"op_a","eventIndex":0,"startUs":10.0,"durationUs":5.0,"count":2)"));
+          R"({"name":"op_a","eventIndex":0,"startUs":10,"durationUs":5,"count":2)"));
   EXPECT_THAT(
       json,
       ::testing::HasSubstr(
-          R"({"name":"op_b","eventIndex":1,"startUs":20.0,"durationUs":8.0,"count":1)"));
+          R"({"name":"op_b","eventIndex":1,"startUs":20,"durationUs":8,"count":1)"));
 }
 
 TEST(TimelineTest, CalculateAndEmitMetricsEscapesSpecialAndNonAsciiNames) {
@@ -35583,7 +35954,7 @@ TEST(TimelineTest, CalculateAndEmitMetricsUsesPackedColumnsWhenLegacyEmpty) {
   EXPECT_THAT(
       json,
       HasSubstr(
-          R"({"name":"op_p","eventIndex":0,"startUs":12.5,"durationUs":4.0,"count":1)"));
+          R"({"name":"op_p","eventIndex":0,"startUs":12.5,"durationUs":4,"count":1)"));
 }
 
 TEST(TimelineTest,

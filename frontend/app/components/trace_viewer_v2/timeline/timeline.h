@@ -3409,6 +3409,10 @@ class Timeline {
   // nothing is selected.
   std::optional<TimeRange> GetSelectionMetricsTimeRange() const;
 
+  // Returns a JSON array with the statistics of the selected events per event
+  // name, in order of decreasing total duration.
+  std::string BuildSelectionMetricsJson() const;
+
   // Adds an event to the multi-selection or removes it. An event that is
   // selected on its own becomes a part of the multi-selection first.
   void ToggleEventInMultiSelection(int event_index);
@@ -3528,6 +3532,10 @@ class Timeline {
       LevelEventsView events, size_t first, const TimeRange& range,
       bool include_touching_end,
       absl::FunctionRef<void(int, Microseconds, Microseconds)> on_event) const;
+
+  // Returns the name of the track group containing `event_index`, or empty
+  // if out of bounds or ungrouped.
+  absl::string_view TrackNameOf(int event_index) const;
 
   // Helper to calculate the timeline area.
   ImRect GetTimelineArea() const;

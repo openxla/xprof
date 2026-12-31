@@ -106,6 +106,22 @@ inline constexpr float kMaxStickyPinnedViewportRatio = 0.5f;
 inline constexpr float kRoleHeaderTintOpacity = 0.12f;
 // go/keep-sorted end
 
+// Multi-selection Metrics Constants
+// go/keep-sorted start
+inline constexpr absl::string_view kOtherSelectionNames = "(other events)";
+// The most event names with several selected events, by total duration, that
+// get duration statistics and occurrences in the selection metrics.
+inline constexpr int kMaxDetailedSelectionNames = 1000;
+// The most occurrences that the selection metrics list per event name and in
+// total.
+inline constexpr int kMaxSelectionInstances = 1000;
+inline constexpr int kMaxSelectionInstancesPerName = 100;
+// The most event names that get an entry of their own in the selection metrics.
+// The events of all other names share the entry `kOtherSelectionNames`.
+inline constexpr int kMaxSelectionNames = 100000;
+inline constexpr int kSelectionHistogramBinCount = 20;
+// go/keep-sorted end
+
 // Highlighting Constants
 // go/keep-sorted start
 inline constexpr ImU32 kCounterHoverColor = kBlue80;

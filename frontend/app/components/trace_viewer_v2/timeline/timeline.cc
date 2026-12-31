@@ -31,6 +31,7 @@
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -6975,37 +6976,69 @@ void Timeline::RevealEvent(int index, absl::string_view name,
 
   const EventIdentity identity = {
       .name = name, .start_us = start_us, .duration_us = duration_us};
+  // The selection metrics report the NaN duration of instant events as 0.
+  std::optional<EventIdentity> alternate_identity;
+  if (ClampNonNegativeDuration(duration_us) == 0.0) {
+    alternate_identity = EventIdentity{
+        .name = name,
+        .start_us = start_us,
+        .duration_us = std::isnan(duration_us)
+                           ? 0.0
+                           : std::numeric_limits<Microseconds>::quiet_NaN()};
+  }
 
-  int target_index = -1;
-  if (MatchesEventIdentity(timeline_data_, index, identity,
-                           kTimestampToleranceUs)) {
-    target_index = index;
-  } else {
-    // Try tight tolerance first so busy unrelated levels do not overflow the
-    // per-level candidate cap over a wide 1 us window.
-    EventLookupResult result = FindEventByIdentity(timeline_data_, identity);
-    if (result.status == EventLookupStatus::kNotFound) {
-      result =
-          FindEventByIdentity(timeline_data_, identity, kTimestampToleranceUs);
-    }
+  const auto matches_at = [&](int event_index, Microseconds tolerance_us) {
+    return MatchesEventIdentity(timeline_data_, event_index, identity,
+                                tolerance_us) ||
+           (alternate_identity.has_value() &&
+            MatchesEventIdentity(timeline_data_, event_index,
+                                 *alternate_identity, tolerance_us));
+  };
+
+  const auto find_by_identity = [&](const EventIdentity& candidate,
+                                    Microseconds tolerance_us) -> int {
+    EventLookupResult result =
+        FindEventByIdentity(timeline_data_, candidate, tolerance_us);
     // Look for an exact match first, so that a burst of earlier near events
     // cannot use up the cap before the events at `start_us` are inspected.
     if (result.exact_candidates_truncated &&
         !MatchesEventIdentity(timeline_data_, result.first_match_index,
-                              identity, /*tolerance_us=*/0.0)) {
+                              candidate, /*tolerance_us=*/0.0)) {
       const EventLookupResult exact_result =
-          FindEventByIdentity(timeline_data_, identity, /*tolerance_us=*/0.0,
+          FindEventByIdentity(timeline_data_, candidate, /*tolerance_us=*/0.0,
                               kMaxFallbackCandidatesPerLevel);
-      if (exact_result.first_match_index != -1) result = exact_result;
+      if (exact_result.first_match_index != -1) {
+        return exact_result.first_match_index;
+      }
     }
     if (result.first_match_index == -1 && result.near_candidates_truncated) {
-      result =
-          FindEventByIdentity(timeline_data_, identity, kTimestampToleranceUs,
-                              kMaxFallbackCandidatesPerLevel);
+      result = FindEventByIdentity(timeline_data_, candidate, tolerance_us,
+                                   kMaxFallbackCandidatesPerLevel);
     }
     // Preserve first-match tie-breaking for legacy 4-arg callers (e.g. flow
     // navigation on integer-us traces that omit pid/track).
-    target_index = result.first_match_index;
+    return result.first_match_index;
+  };
+
+  int target_index = -1;
+  if (matches_at(index, kTimestampToleranceUs)) {
+    target_index = index;
+  } else {
+    // Try tight tolerance across both primary and alternate instant-event
+    // identities first so a nearby short slice cannot shadow an exact instant
+    // event at `start_us` and busy levels do not overflow the candidate cap.
+    target_index = find_by_identity(identity, kEventIdentityToleranceUs);
+    if (target_index == -1 && alternate_identity.has_value()) {
+      target_index =
+          find_by_identity(*alternate_identity, kEventIdentityToleranceUs);
+    }
+    if (target_index == -1) {
+      target_index = find_by_identity(identity, kTimestampToleranceUs);
+    }
+    if (target_index == -1 && alternate_identity.has_value()) {
+      target_index =
+          find_by_identity(*alternate_identity, kTimestampToleranceUs);
+    }
 
     const bool has_level_index =
         timeline_data_.total_levels() > 0 &&
@@ -7021,12 +7054,10 @@ void Timeline::RevealEvent(int index, absl::string_view name,
       const int timed_event_count =
           static_cast<int>(timeline_data_.TimedEventCount());
       for (int i = 0; i < timed_event_count; ++i) {
-        if (!MatchesEventIdentity(timeline_data_, i, identity,
-                                  kTimestampToleranceUs)) {
+        if (!matches_at(i, kTimestampToleranceUs)) {
           continue;
         }
-        if (MatchesEventIdentity(timeline_data_, i, identity,
-                                 /*tolerance_us=*/0.0)) {
+        if (matches_at(i, /*tolerance_us=*/0.0)) {
           target_index = i;
           break;
         }
@@ -13109,6 +13140,339 @@ void Timeline::FindSelectedEvents(const ImRect& full_selection_rect) {
   }
 }
 
+namespace {
+
+constexpr uint32_t kNoSelectionDetails = std::numeric_limits<uint32_t>::max();
+
+// Totals of the selected events that share a name. Kept small, because every
+// selected event can have a different name.
+struct SelectionTotals {
+  absl::string_view name;
+  // The first event with the name, or -1 for the synthetic overflow bucket.
+  int event_index = -1;
+  int count = 0;
+  Microseconds wall_time = 0.0;
+  Microseconds self_time = 0.0;
+  Microseconds min_duration = 0.0;
+  Microseconds max_duration = 0.0;
+  // Position of the `SelectionDetails` of the name, or `kNoSelectionDetails`.
+  uint32_t details_index = kNoSelectionDetails;
+  bool is_overflow = false;
+};
+
+// Further statistics of the repeated names with the largest total duration.
+struct SelectionDetails {
+  // Position of the `SelectionTotals` of the name.
+  uint32_t totals_index = 0;
+  Microseconds p50_duration = 0.0;
+  Microseconds p90_duration = 0.0;
+  // Sum of the squared deviations from the mean duration.
+  double squared_deviations = 0.0;
+  std::array<int, kSelectionHistogramBinCount> histogram_bins = {};
+  // Immutable start offset of this name's slice in the scratch buffer, plus
+  // the number of durations written into it during pass 2.
+  size_t durations_begin = 0;
+  size_t durations_written = 0;
+  // The earliest events by (start, index), as a max-heap of limited size.
+  std::vector<std::pair<Microseconds, int>> instances;
+  size_t max_instances = 0;
+};
+
+struct SelectionDetailsAllocation {
+  // Positions of the `SelectionTotals` by descending wall time.
+  std::vector<uint32_t> order;
+  std::vector<SelectionDetails> all_details;
+  // Number of durations that pass 2 has to keep for the quantiles.
+  size_t total_duration_count = 0;
+};
+
+// Returns the `fraction` quantile of `values`, which must not be empty. A rank
+// between two values is interpolated linearly. Reorders `values`.
+Microseconds Quantile(absl::Span<Microseconds> values, double fraction) {
+  const double rank = fraction * static_cast<double>(values.size() - 1);
+  const size_t lower_rank = static_cast<size_t>(rank);
+  const auto lower = values.begin() + lower_rank;
+  std::nth_element(values.begin(), lower, values.end());
+  if (lower + 1 == values.end()) return *lower;
+  const Microseconds upper = *std::min_element(lower + 1, values.end());
+  return *lower + (upper - *lower) * (rank - static_cast<double>(lower_rank));
+}
+
+// Keeps the `max_instances` earliest events.
+void AddInstance(Microseconds start, int event_index,
+                 SelectionDetails& details) {
+  std::vector<std::pair<Microseconds, int>>& heap = details.instances;
+  const std::pair<Microseconds, int> instance(start, event_index);
+  if (heap.size() == details.max_instances) {
+    if (heap.empty() || heap.front() <= instance) return;
+    std::pop_heap(heap.begin(), heap.end());
+    heap.pop_back();
+  }
+  heap.push_back(instance);
+  std::push_heap(heap.begin(), heap.end());
+}
+
+// Formats `value` with picosecond precision and without trailing zeros.
+// Non-finite values and negative zero are normalized to "0" so emitted JSON is
+// always valid.
+std::string JsonNumber(double value) {
+  if (!std::isfinite(value)) return "0";
+  std::string text = absl::StrFormat("%.6f", value);
+  const size_t last = text.find_last_not_of('0');
+  text.erase(text[last] == '.' ? last : last + 1);
+  if (text == "-0") return "0";
+  return text;
+}
+
+void AppendTrackJsonField(absl::string_view track_name, std::string& json) {
+  if (!track_name.empty()) {
+    absl::StrAppend(&json, R"(,"track":")", JsonEscapeString(track_name), "\"");
+  }
+}
+
+// Pass 1: accumulates per-name totals.
+std::vector<SelectionTotals> AggregateSelectionTotals(
+    const EntryBitset& selected_events,
+    absl::FunctionRef<absl::string_view(int)> name_of,
+    absl::FunctionRef<Microseconds(int)> duration_of,
+    absl::FunctionRef<Microseconds(int)> self_time_of) {
+  std::vector<SelectionTotals> all_totals;
+  absl::flat_hash_map<absl::string_view, uint32_t> index_by_name;
+  std::optional<uint32_t> overflow_index;
+  selected_events.ForEachSetBit([&](int event_index) {
+    const absl::string_view name = name_of(event_index);
+    const Microseconds duration = duration_of(event_index);
+    uint32_t totals_idx = 0;
+    auto it = index_by_name.find(name);
+    if (it != index_by_name.end()) {
+      totals_idx = it->second;
+    } else if (index_by_name.size() >= kMaxSelectionNames) {
+      // Count events of all further names together in a dedicated summary-only
+      // overflow bucket tracked outside `index_by_name` so it never collides
+      // with a real event literally named `(other events)`.
+      if (!overflow_index.has_value()) {
+        overflow_index = static_cast<uint32_t>(all_totals.size());
+        all_totals.push_back({.name = kOtherSelectionNames,
+                              .event_index = -1,
+                              .min_duration = duration,
+                              .max_duration = duration,
+                              .is_overflow = true});
+      }
+      totals_idx = *overflow_index;
+    } else {
+      totals_idx = static_cast<uint32_t>(all_totals.size());
+      index_by_name.emplace(name, totals_idx);
+      all_totals.push_back({.name = name,
+                            .event_index = event_index,
+                            .min_duration = duration,
+                            .max_duration = duration});
+    }
+    SelectionTotals& totals = all_totals[totals_idx];
+    ++totals.count;
+    totals.wall_time += duration;
+    totals.self_time += self_time_of(event_index);
+    totals.min_duration = std::min(totals.min_duration, duration);
+    totals.max_duration = std::max(totals.max_duration, duration);
+  });
+  return all_totals;
+}
+
+// Orders names by descending wall time and assigns detail/instance/duration
+// budgets to the top `kMaxDetailedSelectionNames` non-overflow entries with
+// several events. The statistics of a single event follow from its duration.
+SelectionDetailsAllocation AllocateSelectionDetails(
+    absl::Span<SelectionTotals> all_totals) {
+  SelectionDetailsAllocation alloc;
+  alloc.order.resize(all_totals.size());
+  absl::c_iota(alloc.order, 0);
+  absl::c_sort(alloc.order, [&](uint32_t a, uint32_t b) {
+    const SelectionTotals& x = all_totals[a];
+    const SelectionTotals& y = all_totals[b];
+    if (x.wall_time != y.wall_time) return x.wall_time > y.wall_time;
+    if (x.is_overflow != y.is_overflow) return !x.is_overflow;
+    return x.event_index < y.event_index;
+  });
+  size_t remaining_instances = kMaxSelectionInstances;
+  for (const uint32_t totals_index : alloc.order) {
+    if (alloc.all_details.size() >= kMaxDetailedSelectionNames) break;
+    SelectionTotals& totals = all_totals[totals_index];
+    if (totals.is_overflow || totals.count <= 1) continue;
+    totals.details_index = static_cast<uint32_t>(alloc.all_details.size());
+    const size_t count = totals.count;
+    SelectionDetails details = {.totals_index = totals_index};
+    details.max_instances =
+        std::min({count, remaining_instances,
+                  static_cast<size_t>(kMaxSelectionInstancesPerName)});
+    remaining_instances -= details.max_instances;
+    // The quantiles of equal durations are known without a list of them.
+    if (totals.max_duration > totals.min_duration) {
+      details.durations_begin = alloc.total_duration_count;
+      alloc.total_duration_count += count;
+    }
+    alloc.all_details.push_back(std::move(details));
+  }
+  return alloc;
+}
+
+// Pass 2: collects per-name quantiles, variance, histograms, and earliest
+// instances. The durations, which take up the most memory of a large
+// selection, are released before the caller builds the JSON.
+void AccumulateSelectionDetails(
+    const EntryBitset& selected_events,
+    absl::Span<const SelectionTotals> all_totals,
+    SelectionDetailsAllocation& alloc,
+    absl::FunctionRef<absl::string_view(int)> name_of,
+    absl::FunctionRef<Microseconds(int)> start_of,
+    absl::FunctionRef<Microseconds(int)> duration_of) {
+  if (alloc.all_details.empty()) return;
+  // Looking up the names again takes less memory than keeping an index for
+  // every selected event.
+  absl::flat_hash_map<absl::string_view, uint32_t> details_index_by_name;
+  details_index_by_name.reserve(alloc.all_details.size());
+  for (size_t i = 0; i < alloc.all_details.size(); ++i) {
+    details_index_by_name.emplace(
+        all_totals[alloc.all_details[i].totals_index].name,
+        static_cast<uint32_t>(i));
+  }
+
+  std::vector<Microseconds> durations(alloc.total_duration_count);
+  selected_events.ForEachSetBit([&](int event_index) {
+    const auto it = details_index_by_name.find(name_of(event_index));
+    if (it == details_index_by_name.end()) return;
+    SelectionDetails& details = alloc.all_details[it->second];
+    const SelectionTotals& totals = all_totals[details.totals_index];
+    const Microseconds duration = duration_of(event_index);
+    const double deviation = duration - totals.wall_time / totals.count;
+    details.squared_deviations += deviation * deviation;
+    if (totals.max_duration > totals.min_duration) {
+      durations[details.durations_begin + details.durations_written++] =
+          duration;
+      const double position_in_range =
+          (duration - totals.min_duration) /
+          (totals.max_duration - totals.min_duration);
+      ++details.histogram_bins[internal::ClampBinIndex(
+          position_in_range * kSelectionHistogramBinCount,
+          kSelectionHistogramBinCount)];
+    }
+    AddInstance(start_of(event_index), event_index, details);
+  });
+
+  for (SelectionDetails& details : alloc.all_details) {
+    const SelectionTotals& totals = all_totals[details.totals_index];
+    if (totals.max_duration > totals.min_duration) {
+      const absl::Span<Microseconds> name_durations =
+          absl::MakeSpan(durations).subspan(details.durations_begin,
+                                            details.durations_written);
+      details.p50_duration = Quantile(name_durations, 0.5);
+      details.p90_duration = Quantile(name_durations, 0.9);
+    } else {
+      details.p50_duration = totals.min_duration;
+      details.p90_duration = totals.min_duration;
+    }
+  }
+}
+
+void AppendSelectionDetailsJson(
+    const SelectionTotals& totals, SelectionDetails& details,
+    absl::FunctionRef<Microseconds(int)> duration_of,
+    absl::FunctionRef<Microseconds(int)> self_time_of,
+    absl::FunctionRef<absl::string_view(int)> track_of, std::string& json) {
+  const std::string min_duration_json = JsonNumber(totals.min_duration);
+  const std::string max_duration_json = JsonNumber(totals.max_duration);
+  absl::StrAppend(
+      &json, R"(,"minDurationUs":)", min_duration_json, R"(,"maxDurationUs":)",
+      max_duration_json, R"(,"stdDurationUs":)",
+      JsonNumber(std::sqrt(details.squared_deviations / totals.count)),
+      R"(,"p50DurationUs":)", JsonNumber(details.p50_duration),
+      R"(,"p90DurationUs":)", JsonNumber(details.p90_duration));
+  // Durations that only differ by rounding errors have no distribution.
+  if (min_duration_json != max_duration_json) {
+    absl::StrAppend(&json, R"(,"histogramBins":[)",
+                    absl::StrJoin(details.histogram_bins, ","), "]");
+  }
+  if (!details.instances.empty()) {
+    absl::c_sort_heap(details.instances);
+    absl::string_view separator = R"(,"instances":[)";
+    for (const auto& [start, event_index] : details.instances) {
+      absl::StrAppend(
+          &json, separator, R"({"eventIndex":)", event_index, R"(,"startUs":)",
+          JsonNumber(start), R"(,"durationUs":)",
+          JsonNumber(duration_of(event_index)), R"(,"selfTimeUs":)",
+          JsonNumber(self_time_of(event_index)));
+      separator = ",";
+      AppendTrackJsonField(track_of(event_index), json);
+      absl::StrAppend(&json, "}");
+    }
+    absl::StrAppend(&json, "]");
+  }
+}
+
+}  // namespace
+
+absl::string_view Timeline::TrackNameOf(int event_index) const {
+  if (event_index < 0 ||
+      static_cast<size_t>(event_index) >= timeline_data_.total_events()) {
+    return {};
+  }
+  const Group* const group = timeline_data_.FindGroupForLevel(
+      timeline_data_.GetEntryLevelSafe(event_index));
+  return group != nullptr ? absl::string_view(group->name)
+                          : absl::string_view{};
+}
+
+std::string Timeline::BuildSelectionMetricsJson() const {
+  // Instant events can have a NaN duration, which JSON cannot represent.
+  const auto name_of = [this](int event_index) {
+    return GetEventName(event_index);
+  };
+  const auto start_of = [this](int event_index) {
+    const Microseconds start = timeline_data_.EntryStartUs(event_index);
+    return std::isfinite(start) ? start : 0.0;
+  };
+  const auto duration_of = [this](int event_index) {
+    return ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
+  };
+  const auto self_time_of = [this](int event_index) {
+    return ClampNonNegativeDuration(
+        timeline_data_.GetEntrySelfTime(event_index));
+  };
+  const auto track_of = [this](int event_index) {
+    return TrackNameOf(event_index);
+  };
+
+  std::vector<SelectionTotals> all_totals = AggregateSelectionTotals(
+      selected_event_indices_, name_of, duration_of, self_time_of);
+  SelectionDetailsAllocation alloc =
+      AllocateSelectionDetails(absl::MakeSpan(all_totals));
+  AccumulateSelectionDetails(selected_event_indices_, all_totals, alloc,
+                             name_of, start_of, duration_of);
+
+  std::string json = "[";
+  for (size_t i = 0; i < alloc.order.size(); ++i) {
+    const SelectionTotals& totals = all_totals[alloc.order[i]];
+    const Microseconds start_us =
+        totals.is_overflow ? 0.0 : start_of(totals.event_index);
+    const Microseconds duration_us =
+        totals.is_overflow ? 0.0 : duration_of(totals.event_index);
+    absl::StrAppend(
+        &json, i > 0 ? "," : "", R"({"name":")", JsonEscapeString(totals.name),
+        R"(","eventIndex":)", totals.event_index, R"(,"startUs":)",
+        JsonNumber(start_us), R"(,"durationUs":)", JsonNumber(duration_us),
+        R"(,"count":)", totals.count, R"(,"wallTimeUs":)",
+        JsonNumber(totals.wall_time), R"(,"selfTimeUs":)",
+        JsonNumber(totals.self_time), R"(,"avgWallDurationUs":)",
+        JsonNumber(totals.wall_time / totals.count));
+    if (totals.details_index != kNoSelectionDetails) {
+      AppendSelectionDetailsJson(totals,
+                                 alloc.all_details[totals.details_index],
+                                 duration_of, self_time_of, track_of, json);
+    }
+    absl::StrAppend(&json, "}");
+  }
+  absl::StrAppend(&json, "]");
+  return json;
+}
+
 void Timeline::CalculateAndEmitMetrics(
     const std::optional<TimeRange>& selection_range) {
   if (selected_event_indices_.empty() && selected_counter_points_.empty()) {
@@ -13144,47 +13508,7 @@ void Timeline::CalculateAndEmitMetrics(
   if (!selected_event_indices_.empty()) {
     bool include_metrics = true;
     if (include_metrics) {
-      struct Metrics {
-        int event_index = -1;
-        Microseconds start_us = 0;
-        Microseconds duration_us = 0;
-        int count = 0;
-        Microseconds wall_time = 0;
-        Microseconds self_time = 0;
-      };
-
-      absl::flat_hash_map<absl::string_view, Metrics> aggregated_metrics;
-
-      selected_event_indices_.ForEachSetBit([&](int event_index) {
-        const absl::string_view name = GetEventName(event_index);
-        const Microseconds wall = timeline_data_.EntryTotalUs(event_index);
-        const Microseconds self = timeline_data_.GetEntrySelfTime(event_index);
-        Metrics& m = aggregated_metrics[name];
-        if (m.count == 0) {
-          m.event_index = event_index;
-          m.start_us = timeline_data_.EntryStartUs(event_index);
-          m.duration_us = wall;
-        }
-        ++m.count;
-        m.wall_time += wall;
-        m.self_time += self;
-      });
-
-      std::string metrics_json = "[";
-      bool first = true;
-      for (const auto& [name, metrics] : aggregated_metrics) {
-        if (!first) absl::StrAppend(&metrics_json, ",");
-        first = false;
-        absl::StrAppendFormat(
-            &metrics_json,
-            R"({"name":"%s","eventIndex":%d,"startUs":%.1f,"durationUs":%.1f,"count":%d,"wallTimeUs":%.1f,"selfTimeUs":%.1f,"avgWallDurationUs":%.1f})",
-            JsonEscapeString(name), metrics.event_index, metrics.start_us,
-            metrics.duration_us, metrics.count, metrics.wall_time,
-            metrics.self_time, metrics.wall_time / metrics.count);
-      }
-      absl::StrAppend(&metrics_json, "]");
-
-      absl::StrAppend(&json, R"(,"metrics":)", metrics_json);
+      absl::StrAppend(&json, R"(,"metrics":)", BuildSelectionMetricsJson());
     }
   }
 

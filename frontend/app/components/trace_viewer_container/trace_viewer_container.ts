@@ -44,6 +44,8 @@ import {NgxJsonViewerModule} from 'ngx-json-viewer';
 import {
   KernelMinimap,
   combineMinimapAnnotationMarkers,
+  isDarkThemeBackground,
+  MINIMAP_UPDATED_EVENT_NAME,
   type MinimapAnnotationMarker,
   type MinimapSelectedIndicator,
 } from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_minimap';
@@ -257,6 +259,13 @@ const DEPRECATED_STORAGE_KEYS = [
   'trace_viewer_timing_prompted',
   'xprof_ff_enable_customization',
 ];
+
+const DARK_CANVAS_PALETTES: ReadonlySet<string> = new Set([
+  'Dracula',
+  'Monokai',
+  'Solarized Dark',
+  'Material',
+]);
 
 /** Default height percentage for the drawer (bottom panel). */
 export const DEFAULT_DRAWER_SIZE_PERCENT = 30;
@@ -1601,6 +1610,7 @@ export class TraceViewerContainer
   isHloTextCollapsed = true;
   isStackTraceCollapsed = true;
   miniGraph?: HloMiniGraph;
+  isMiniGraphDarkTheme = false;
   selectedEventIndex = -1;
   private selectedEventPresentInTimeline = true;
   private resolvedOperandNames?: ReadonlySet<string>;
@@ -3330,6 +3340,7 @@ export class TraceViewerContainer
     this.enableTimelinePlayer = this.readFeatureFlag('enable_timeline_player');
     this.enableMinimap = this.readFeatureFlag('enable_minimap');
     this.bookmarksEnabled = this.readFeatureFlag('bookmarks');
+    this.syncMiniGraphDarkThemeFromStorage();
     if (this.isBuiltInMinimapActive) {
       this.refreshMinimapAnnotationMarkers();
       this.syncMinimapSelectedIndicator();
@@ -3386,6 +3397,10 @@ export class TraceViewerContainer
       this.fullscreenChangeEventListener,
     );
     this.ngZone.runOutsideAngular(() => {
+      window.addEventListener(
+        MINIMAP_UPDATED_EVENT_NAME,
+        this.minimapThemeEventListener,
+      );
       fromEvent(document, 'selectionchange')
         .pipe(takeUntil(this.destroyed))
         .subscribe(() => {
@@ -3494,6 +3509,10 @@ export class TraceViewerContainer
     window.removeEventListener(
       DATASET_RESET_EVENT_NAME,
       this.datasetResetEventListener,
+    );
+    window.removeEventListener(
+      MINIMAP_UPDATED_EVENT_NAME,
+      this.minimapThemeEventListener,
     );
     window.removeEventListener(
       EDIT_ANNOTATION_LABEL_EVENT_NAME,
@@ -4139,6 +4158,59 @@ export class TraceViewerContainer
   private awaitingLoadAfterDatasetReset = false;
   private hasSelectedEvents = false;
 
+  private syncMiniGraphDarkThemeFromStorage(): void {
+    try {
+      const saved = window.localStorage?.getItem('trace_viewer_palette') ?? '';
+      if (saved === 'Custom') return;
+      this.applyMiniGraphTheme(saved, undefined);
+    } catch {
+      // Ignore storage access failures.
+    }
+  }
+
+  private applyMiniGraphTheme(
+    paletteName: string,
+    background: string | undefined,
+  ): void {
+    const isDark = background
+      ? isDarkThemeBackground(background)
+      : DARK_CANVAS_PALETTES.has(paletteName);
+    if (this.isMiniGraphDarkTheme !== isDark) {
+      this.ngZone.run(() => {
+        this.isMiniGraphDarkTheme = isDark;
+        this.cdRef.markForCheck();
+      });
+    }
+  }
+
+  private readonly minimapThemeEventListener = (e: Event) => {
+    if (!(e instanceof CustomEvent)) return;
+    const detail = e.detail;
+    if (
+      typeof detail !== 'object' ||
+      detail === null ||
+      Array.isArray(detail)
+    ) {
+      return;
+    }
+    const theme = (detail as Record<string, unknown>)['theme'];
+    if (typeof theme !== 'object' || theme === null || Array.isArray(theme)) {
+      return;
+    }
+    const themeObj = theme as Record<string, unknown>;
+    const paletteName =
+      typeof themeObj['paletteName'] === 'string'
+        ? themeObj['paletteName']
+        : '';
+    const background =
+      typeof themeObj['background'] === 'string'
+        ? themeObj['background']
+        : undefined;
+    if (paletteName || background) {
+      this.applyMiniGraphTheme(paletteName, background);
+    }
+  };
+
   private readonly datasetResetEventListener = () => {
     this.cancelCanvasLabelEdit();
     this.resetTraceUndoState();
@@ -4657,6 +4729,7 @@ export class TraceViewerContainer
    * replayed tours whose steps were already marked seen.
    */
   onSettingsDialogClosed(): void {
+    this.syncMiniGraphDarkThemeFromStorage();
     const shouldResume = this.resumeTourAfterSettings;
     this.resumeTourAfterSettings = false;
     // Re-arm when resuming mid-tour (including replayed tours); otherwise still

@@ -1977,6 +1977,14 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         user-select: none;
       }
 
+      .mini-graph-arrow-head {
+        fill: #999;
+      }
+
+      .mini-graph-arrow-head-muted {
+        fill: #b8bec4;
+      }
+
       .mini-graph-edge {
         stroke: #999;
         stroke-width: 1.5;
@@ -2087,6 +2095,61 @@ button.overflow-menu-btn.mat-mdc-icon-button {
           pointer-events: none;
           font-size: 9.6px;
           fill: #555;
+        }
+      }
+
+      // Dark canvas palette tokens (e.g. Dracula, Monokai, Solarized Dark);
+      // text/fill pairs maintain WCAG AA (>= 4.5:1) contrast.
+      &.dark-theme {
+        --mg-bg: #282a36;
+        --mg-border: #44475a;
+        --mg-header: #bd93f9;
+        --mg-edge: #9aa7d4;
+        --mg-edge-muted: #6272a4;
+        --mg-title: #f8f8f2;
+        --mg-subtitle: #d0d5e8;
+        --mg-disabled-title: #cdd3ea;
+        --mg-disabled-subtitle: #a6b0d6;
+
+        background-color: var(--mg-bg);
+        border-color: var(--mg-border);
+
+        .hlo-mini-graph-header { color: var(--mg-header); }
+        .hlo-mini-graph-nav-status { color: #ffb86c; }
+        .mini-graph-arrow-head { fill: var(--mg-edge); }
+        .mini-graph-arrow-head-muted { fill: var(--mg-edge-muted); }
+        .mini-graph-edge {
+          stroke: var(--mg-edge);
+          &.non-clickable-edge { stroke: var(--mg-edge-muted); }
+        }
+        .hlo-mini-graph-back-btn {
+          background: #343746;
+          border-color: var(--mg-edge-muted);
+          color: var(--mg-title);
+          &:hover { background: var(--mg-border); }
+        }
+
+        .mini-graph-node-group {
+          .diagram-node { fill: #343746; stroke: var(--mg-edge-muted); }
+          &:focus-visible .diagram-node { outline-color: #8be9fd; }
+          &.selected-node .diagram-node { fill: #1f3347; stroke: #8be9fd; }
+          &.diagram-operand .diagram-node { fill: #1f382d; stroke: #50fa7b; }
+          &.diagram-consumer .diagram-node { fill: #3d2230; stroke: #ff79c6; }
+          &.diagram-overflow .diagram-node { fill: #343746; stroke: var(--mg-edge); }
+          &.clickable:hover .diagram-node,
+          &.clickable:focus-visible .diagram-node {
+            stroke: #ffc107;
+          }
+          &.non-clickable {
+            .diagram-node { fill: #2d3240; stroke: var(--mg-edge-muted); }
+            &.selected-node .diagram-node { fill: #253342; stroke: #6a9fb5; }
+            &.diagram-operand .diagram-node { fill: #273332; stroke: #5a7a6e; }
+            &.diagram-consumer .diagram-node { fill: #352734; stroke: #8c6478; }
+            .mini-graph-node-title { fill: var(--mg-disabled-title); }
+            .mini-graph-node-subtitle { fill: var(--mg-disabled-subtitle); }
+          }
+          .mini-graph-node-title { fill: var(--mg-title); }
+          .mini-graph-node-subtitle { fill: var(--mg-subtitle); }
         }
       }
     }

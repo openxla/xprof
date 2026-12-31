@@ -23,8 +23,17 @@ limitations under the License.
 
 namespace tensorflow {
 namespace profiler {
+
+// Wraps `url` and `text` in an HTML anchor tag with `rel="noopener noreferrer"`
+// via `AnchorElementWithNoopener`. Returns `""` when `url` is empty so callers
+// passing an unavailable trace URL (such as from `GenerateTraceViewerUrl`) emit
+// a blank cell rather than plain unlinked text, whereas non-empty unsafe URLs
+// degrade to HTML-escaped `text`.
 std::string Linkify(absl::string_view url, absl::string_view text);
 
+// Generates a trace viewer URL for inference profile, or `""` when no URL can
+// be constructed (for example when `xprof_session_id` is empty or unsupported
+// in the current build).
 std::string GenerateTraceViewerUrl(
     absl::string_view xprof_session_id, int64_t main_id, int32_t host_index,
     const google::protobuf::RepeatedField<int64_t>& related_ids);

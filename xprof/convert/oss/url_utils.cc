@@ -12,6 +12,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include "xprof/convert/url_utils.h"
+
 #include <cstdint>
 #include <string>
 
@@ -21,14 +23,9 @@ limitations under the License.
 namespace tensorflow {
 namespace profiler {
 
-// TODO(sannidhya): Implement this function as when required. This is a
-// placeholder for now.
-std::string Linkify(absl::string_view url, absl::string_view text) {
-  return "";
-}
-// Generate a trace viewer URL for inference profile.
-// TODO(sannidhya): Implement this function as when required. This is a
-// placeholder for now.
+// OSS trace viewer links require the parent page origin (for embedded
+// TensorBoard iframes), `session_path`/`run_path`, and a host name rather than
+// `host_index`. Return `""` until that context is available here.
 std::string GenerateTraceViewerUrl(
     absl::string_view xprof_session_id, int64_t main_id, int32_t host_index,
     const google::protobuf::RepeatedField<int64_t>& related_ids) {

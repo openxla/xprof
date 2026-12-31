@@ -48,8 +48,10 @@ absl::Status InferenceStatsProcessor::ProcessSession(
   TF_RETURN_IF_ERROR(ConvertMultiXSpaceToInferenceStats(
       session_snapshot, request_column, batch_column, &inference_stats));
 
-  std::string inference_stats_json;
-  inference_stats_json = InferenceStatsToDataTableJson(inference_stats);
+  std::string session_id =
+      GetParamWithDefault<std::string>(options, "session_id", "");
+  std::string inference_stats_json =
+      InferenceStatsToDataTableJson(inference_stats, session_id);
   SetOutput(inference_stats_json, "application/json");
   return absl::OkStatus();
 }

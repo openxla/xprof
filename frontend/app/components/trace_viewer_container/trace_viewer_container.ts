@@ -2561,9 +2561,8 @@ export class TraceViewerContainer
     window.addEventListener('keydown', this.keyDownEventListener);
     if (this.useTraceViewerV2) {
       this.initializeWasm.emit();
-    } else {
-      window.addEventListener('mouseup', this.mouseUpEventListener);
     }
+    this.syncMouseUpListener();
   }
 
   ngOnDestroy() {
@@ -2629,9 +2628,8 @@ export class TraceViewerContainer
       this.selectedEventDependenciesEventListener,
     );
     window.removeEventListener('keydown', this.keyDownEventListener);
-    if (!this.useTraceViewerV2) {
-      window.removeEventListener('mouseup', this.mouseUpEventListener);
-    }
+    window.removeEventListener('mouseup', this.mouseUpEventListener);
+    this.isMouseUpListenerAttached = false;
     this.resetTemporaryHighlight();
     // Unsubscribes all pending subscriptions.
     this.destroyed.next();
@@ -2646,6 +2644,9 @@ export class TraceViewerContainer
       // While Trace Viewer v1 is shown, its mode keys also set
       // `currentMouseMode`.
       this.currentMouseMode = loadSavedMouseMode();
+    }
+    if (changes['useTraceViewerV2']) {
+      this.syncMouseUpListener();
     }
     if (changes['traceViewerModule']) {
       this.awaitingLoadAfterDatasetReset = false;
@@ -3109,6 +3110,20 @@ export class TraceViewerContainer
       this.timelinePlayer.currentTime(),
       speed,
     );
+  }
+
+  private isMouseUpListenerAttached = false;
+
+  private syncMouseUpListener(): void {
+    if (this.useTraceViewerV2) {
+      if (this.isMouseUpListenerAttached) {
+        window.removeEventListener('mouseup', this.mouseUpEventListener);
+        this.isMouseUpListenerAttached = false;
+      }
+    } else if (!this.isMouseUpListenerAttached) {
+      window.addEventListener('mouseup', this.mouseUpEventListener);
+      this.isMouseUpListenerAttached = true;
+    }
   }
 
   private readonly mouseUpEventListener = (event: Event) => {

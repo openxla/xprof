@@ -227,7 +227,10 @@
       </div>
     </div>
 
-    <mat-menu #toolbarOverflowMenu="matMenu" xPosition="before" class="trace-viewer-toolbar-menu">
+    <mat-menu
+      #toolbarOverflowMenu="matMenu"
+      xPosition="before"
+      [class]="isDarkTheme ? 'trace-viewer-toolbar-menu dark-theme' : 'trace-viewer-toolbar-menu'">
       <button mat-menu-item type="button" (click)="zoomIn()">
         <mat-icon fontSet="material-symbols-outlined">zoom_in</mat-icon>
         <span>Zoom in</span>
@@ -395,7 +398,7 @@
                     <ng-template #hloMiniGraphTemplate>
                       <div
                         class="hlo-mini-graph-section"
-                        [class.dark-theme]="isMiniGraphDarkTheme"
+                        [class.dark-theme]="isDarkTheme"
                         data-test-id="hlo-mini-graph">
                         @if (miniGraph) {
                           <div

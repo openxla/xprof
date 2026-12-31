@@ -14,6 +14,54 @@ $search-bar-height: 56px;
   background: var(--mat-sys-surface-container-low);
 }
 
+:host.dark-theme {
+  color: var(--mat-sys-on-surface);
+  color-scheme: dark;
+  // Re-bind legacy Material Web color aliases inside the dark host so child
+  // widgets like `timeline-player` inherit dark M3 tokens instead of `:root`.
+  --md-sys-color-on-primary: var(--mat-sys-on-primary);
+  --md-sys-color-on-secondary-container: var(--mat-sys-on-secondary-container);
+  --md-sys-color-on-surface-variant: var(--mat-sys-on-surface-variant);
+  --md-sys-color-on-surface: var(--mat-sys-on-surface);
+  --md-sys-color-outline-variant: var(--mat-sys-outline-variant);
+  --md-sys-color-primary-container: var(--mat-sys-primary-container);
+  --md-sys-color-primary: var(--mat-sys-primary);
+  --md-sys-color-secondary-container: var(--mat-sys-secondary-container);
+  --md-sys-color-surface-container-highest: var(--mat-sys-surface-container-highest);
+  --md-sys-color-surface-container-low: var(--mat-sys-surface-container-low);
+  --md-sys-color-surface-container: var(--mat-sys-surface-container);
+  --md-sys-color-surface: var(--mat-sys-surface);
+
+  .search-container {
+    border: 1px solid var(--mat-sys-outline-variant);
+  }
+
+  .search-container mat-form-field.search-form-field
+    ::ng-deep
+    [class*='mat-mdc-text-field-wrapper'],
+  .mouse-mode-container {
+    background-color: var(--mat-sys-surface-container-high);
+  }
+
+  .canvas-label-editor {
+    background: var(--mat-sys-surface-container-high);
+    border-color: var(--mat-sys-primary);
+    color: var(--mat-sys-on-surface);
+
+    &.bookmark {
+      border-color: #ff79c6;
+    }
+  }
+
+  .canvas-label-editor-input::placeholder {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  ::ng-deep as-split > .as-split-gutter .as-split-gutter-icon {
+    filter: invert(0.82);
+  }
+}
+
 :host:fullscreen {
   background: var(--mat-sys-surface-container-low);
   padding: 16px;
@@ -2295,6 +2343,6 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   font-size: 18px;
   width: 18px;
   height: 18px;
-  color: var(--md-sys-color-primary, #0b57d0);
+  color: var(--mat-sys-primary, #0b57d0);
   margin-right: 2px;
 }

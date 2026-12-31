@@ -14,6 +14,161 @@ html.dark,
   @include rack-theme.dark-theme-colors;
 }
 
+.mat-mdc-menu-panel.dark-theme {
+  @include mat.menu-overrides(
+    (
+      container-color: var(--mat-sys-surface-container-high),
+      item-label-text-color: var(--mat-sys-on-surface),
+      item-icon-color: var(--mat-sys-on-surface-variant),
+      item-hover-state-layer-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 8%,
+        transparent
+      ),
+      item-focus-state-layer-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 12%,
+        transparent
+      ),
+    )
+  );
+  border: 1px solid var(--mat-sys-outline-variant);
+  color: var(--mat-sys-on-surface);
+}
+
+trace-viewer-container.dark-theme {
+  @include mat.icon-button-overrides(
+    (
+      icon-color: var(--mat-sys-on-surface-variant),
+      disabled-icon-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 38%,
+        transparent
+      ),
+      state-layer-color: var(--mat-sys-on-surface),
+      ripple-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 12%,
+        transparent
+      ),
+    )
+  );
+  @include mat.form-field-overrides(
+    (
+      outlined-input-text-color: var(--mat-sys-on-surface),
+      outlined-input-text-placeholder-color: var(--mat-sys-on-surface-variant),
+    )
+  );
+  @include mat.progress-spinner-overrides(
+    (
+      active-indicator-color: var(--mat-sys-primary),
+    )
+  );
+  @include mat.table-overrides(
+    (
+      background-color: var(--mat-sys-surface),
+      header-headline-color: var(--mat-sys-on-surface),
+      row-item-label-text-color: var(--mat-sys-on-surface),
+      row-item-outline-color: var(--mat-sys-outline-variant),
+    )
+  );
+  @include mat.sort-overrides(
+    (
+      arrow-color: var(--mat-sys-on-surface),
+    )
+  );
+  @include mat.sidenav-overrides(
+    (
+      container-text-color: var(--mat-sys-on-surface),
+    )
+  );
+}
+
+trace-viewer-container.dark-theme .mat-mdc-progress-bar {
+  @include mat.progress-bar-overrides(
+    (
+      active-indicator-color: var(--mat-sys-primary),
+      track-color: var(--mat-sys-surface-container-highest),
+    )
+  );
+}
+
+trace-viewer-container.dark-theme .mat-mdc-button,
+trace-viewer-container.dark-theme .mat-mdc-unelevated-button,
+trace-viewer-container.dark-theme .mat-mdc-outlined-button {
+  @include mat.button-overrides(
+    (
+      text-label-text-color: var(--mat-sys-on-surface),
+      text-state-layer-color: var(--mat-sys-on-surface),
+      text-ripple-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 12%,
+        transparent
+      ),
+      text-disabled-label-text-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 38%,
+        transparent
+      ),
+      outlined-state-layer-color: var(--mat-sys-on-surface),
+      outlined-ripple-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 12%,
+        transparent
+      ),
+      filled-container-color: var(--mat-sys-primary),
+      filled-label-text-color: var(--mat-sys-on-primary),
+      filled-state-layer-color: var(--mat-sys-on-primary),
+      filled-ripple-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-primary) 12%,
+        transparent
+      ),
+      filled-disabled-container-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 12%,
+        transparent
+      ),
+      filled-disabled-label-text-color: color-mix(
+        in srgb,
+        var(--mat-sys-on-surface) 38%,
+        transparent
+      ),
+    )
+  );
+}
+
+trace-viewer-container.dark-theme .mat-mdc-button.mat-primary {
+  @include mat.button-overrides(
+    (
+      text-label-text-color: var(--mat-sys-primary),
+      text-state-layer-color: var(--mat-sys-primary),
+      text-ripple-color: color-mix(
+        in srgb,
+        var(--mat-sys-primary) 12%,
+        transparent
+      ),
+    )
+  );
+}
+
+trace-viewer-container.dark-theme .mat-mdc-tab-group {
+  @include mat.tabs-overrides(
+    (
+      active-label-text-color: var(--mat-sys-primary),
+      active-hover-label-text-color: var(--mat-sys-primary),
+      active-focus-label-text-color: var(--mat-sys-primary),
+      inactive-label-text-color: var(--mat-sys-on-surface-variant),
+      inactive-hover-label-text-color: var(--mat-sys-on-surface),
+      inactive-focus-label-text-color: var(--mat-sys-on-surface),
+      active-indicator-color: var(--mat-sys-primary),
+      active-hover-indicator-color: var(--mat-sys-primary),
+      active-focus-indicator-color: var(--mat-sys-primary),
+      pagination-icon-color: var(--mat-sys-on-surface),
+    )
+  );
+}
+
 $typography-config: mat.m2-define-typography-config();
 
 @include mat.all-component-typographies($typography-config);

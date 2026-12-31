@@ -1125,6 +1125,10 @@ declare interface TfTraceViewer {
   selector: 'trace-viewer-container',
   templateUrl: './trace_viewer_container.ng.html',
   styleUrls: ['./trace_viewer_container.scss'],
+  host: {
+    '[class.dark-theme]': 'useTraceViewerV2 && isDarkTheme',
+    '[attr.data-theme]': 'useTraceViewerV2 && isDarkTheme ? "dark" : null',
+  },
   providers: [
     CommentDraftStore,
     {
@@ -1610,7 +1614,7 @@ export class TraceViewerContainer
   isHloTextCollapsed = true;
   isStackTraceCollapsed = true;
   miniGraph?: HloMiniGraph;
-  isMiniGraphDarkTheme = false;
+  isDarkTheme = false;
   selectedEventIndex = -1;
   private selectedEventPresentInTimeline = true;
   private resolvedOperandNames?: ReadonlySet<string>;
@@ -3340,7 +3344,7 @@ export class TraceViewerContainer
     this.enableTimelinePlayer = this.readFeatureFlag('enable_timeline_player');
     this.enableMinimap = this.readFeatureFlag('enable_minimap');
     this.bookmarksEnabled = this.readFeatureFlag('bookmarks');
-    this.syncMiniGraphDarkThemeFromStorage();
+    this.syncDarkThemeFromStorage();
     if (this.isBuiltInMinimapActive) {
       this.refreshMinimapAnnotationMarkers();
       this.syncMinimapSelectedIndicator();
@@ -4158,26 +4162,26 @@ export class TraceViewerContainer
   private awaitingLoadAfterDatasetReset = false;
   private hasSelectedEvents = false;
 
-  private syncMiniGraphDarkThemeFromStorage(): void {
+  private syncDarkThemeFromStorage(): void {
     try {
       const saved = window.localStorage?.getItem('trace_viewer_palette') ?? '';
       if (saved === 'Custom') return;
-      this.applyMiniGraphTheme(saved, undefined);
+      this.applyCanvasTheme(saved, undefined);
     } catch {
       // Ignore storage access failures.
     }
   }
 
-  private applyMiniGraphTheme(
+  private applyCanvasTheme(
     paletteName: string,
     background: string | undefined,
   ): void {
     const isDark = background
       ? isDarkThemeBackground(background)
       : DARK_CANVAS_PALETTES.has(paletteName);
-    if (this.isMiniGraphDarkTheme !== isDark) {
+    if (this.isDarkTheme !== isDark) {
       this.ngZone.run(() => {
-        this.isMiniGraphDarkTheme = isDark;
+        this.isDarkTheme = isDark;
         this.cdRef.markForCheck();
       });
     }
@@ -4207,7 +4211,7 @@ export class TraceViewerContainer
         ? themeObj['background']
         : undefined;
     if (paletteName || background) {
-      this.applyMiniGraphTheme(paletteName, background);
+      this.applyCanvasTheme(paletteName, background);
     }
   };
 
@@ -4729,7 +4733,7 @@ export class TraceViewerContainer
    * replayed tours whose steps were already marked seen.
    */
   onSettingsDialogClosed(): void {
-    this.syncMiniGraphDarkThemeFromStorage();
+    this.syncDarkThemeFromStorage();
     const shouldResume = this.resumeTourAfterSettings;
     this.resumeTourAfterSettings = false;
     // Re-arm when resuming mid-tour (including replayed tours); otherwise still

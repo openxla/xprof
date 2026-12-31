@@ -287,6 +287,7 @@
               [isCanvasAnchorActive]="isCanvasAnchorActiveFn"
               [locateOutcome]="locateOutcome"
               (locateAnnotation)="locateOutcome = locateAnnotation($event)"
+              (previewAnnotation)="onPreviewAnnotation($event)"
               (deleteAnnotation)="onDeleteAnnotation($event)"
               (resolveAnnotation)="onResolveAnnotation($event)"
               (commentsChanged)="onCommentsChanged($event)"

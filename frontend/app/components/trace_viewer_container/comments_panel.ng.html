@@ -169,7 +169,13 @@
 
       @for (item of visibleCommentItems(); track item.thread.id) {
         @let thread = item.thread;
-        <div class="comments-card" [class.resolved]="thread.resolved">
+        <div
+          class="comments-card"
+          [class.resolved]="thread.resolved"
+          (mouseenter)="hoveredId.set(thread.id)"
+          (mouseleave)="hoveredId.set(undefined)"
+          (focusin)="onCardFocusIn(thread.id, $event)"
+          (focusout)="onCardFocusOut()">
           <div class="comments-card-head">
             <span class="comments-avatar" aria-hidden="true">{{thread.initials}}</span>
             <div class="comments-meta">

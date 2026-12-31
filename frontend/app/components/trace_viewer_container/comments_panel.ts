@@ -32,6 +32,7 @@ import {
   output,
   untracked,
   viewChild,
+  WritableSignal,
 } from '@angular/core';
 import {FormsModule} from '@angular/forms';
 import {MatButtonModule} from '@angular/material/button';
@@ -1472,6 +1473,12 @@ export class CommentsPanel implements OnInit {
   readonly locateOutcome = input<LocateOutcome | undefined>(undefined);
   /** Emits the typed anchor of an annotation when the user locates it. */
   readonly locateAnnotation = output<AnnotationAnchor>();
+  /**
+   * Emits the typed anchor of the annotation that the user points at or has the
+   * keyboard focus on, or undefined when there is none any more. Emits nothing
+   * when the panel is destroyed, so the host clears its preview then.
+   */
+  readonly previewAnnotation = output<AnnotationAnchor | undefined>();
   /** Emits the typed anchor of an annotation deleted from the panel. */
   readonly deleteAnnotation = output<AnnotationAnchor>();
   /**
@@ -1704,6 +1711,30 @@ export class CommentsPanel implements OnInit {
         {injector: this.injector},
       );
     });
+    let previewed: AnnotationAnchor | undefined;
+    effect(() => {
+      const anchor = this.previewAnchor();
+      if (anchorEqual(anchor, previewed)) return;
+      previewed = anchor;
+      this.previewAnnotation.emit(anchor);
+    });
+    // A focused control that leaves a card that stays listed (such as Edit note
+    // when an undo empties the note) reports no focusout either. Whether it is
+    // gone, and whether the focus was moved elsewhere in the card, is only known
+    // once the card is rendered again.
+    effect(() => {
+      this.visibleComments();
+      this.deletingId();
+      this.editingId();
+      this.replyingId();
+      if (this.focusedId() === undefined) return;
+      afterNextRender(
+        () => {
+          this.clearFocusIfControlRemoved();
+        },
+        {injector: this.injector},
+      );
+    });
     // Clear open delete/reply prompts if an external revision removed their
     // thread (preventing stale prompts from attaching to a reused thread ID).
     effect(() => {
@@ -1888,6 +1919,70 @@ export class CommentsPanel implements OnInit {
   /** Formats how long ago a comment or reply was written. */
   protected timeAgo(createdAtMs: number): string {
     return formatTimeAgo(createdAtMs, Date.now());
+  }
+
+  private readonly visibleIds = computed<ReadonlySet<number>>(
+    () => new Set(this.visibleComments().map((c) => c.id)),
+  );
+  protected readonly hoveredId = this.createVisibleIdSignal();
+  protected readonly focusedId = this.createVisibleIdSignal();
+
+  /** Anchor of the thread to preview on the timeline. */
+  private readonly previewAnchor = computed(() => {
+    const id = this.hoveredId() ?? this.focusedId();
+    if (id === undefined) return undefined;
+    const thread = this.visibleComments().find((c) => c.id === id);
+    return thread && getThreadAnchor(thread);
+  });
+
+  /**
+   * Holds the ID of a listed thread until the thread is not listed anymore. A
+   * card that is removed reports neither mouseleave nor focusout.
+   */
+  private createVisibleIdSignal(): WritableSignal<number | undefined> {
+    return linkedSignal<
+      {readonly sessionId: string; readonly ids: ReadonlySet<number>},
+      number | undefined
+    >({
+      source: () => ({sessionId: this.sessionId(), ids: this.visibleIds()}),
+      computation: ({sessionId, ids}, previous) =>
+        previous?.value !== undefined &&
+        previous.source.sessionId === sessionId &&
+        ids.has(previous.value)
+          ? previous.value
+          : undefined,
+    });
+  }
+
+  /** The control that set `focusedId` and its card, to notice its removal. */
+  private focusedControl?: {
+    readonly element: Element;
+    readonly card: Element | null;
+  };
+
+  /** Previews a thread on keyboard focus, but not when a click focuses it. */
+  protected onCardFocusIn(threadId: number, event: FocusEvent): void {
+    const target = event.target;
+    if (target instanceof Element && target.matches(':focus-visible')) {
+      this.focusedControl = {
+        element: target,
+        card: target.closest('.comments-card'),
+      };
+      this.focusedId.set(threadId);
+    }
+  }
+
+  protected onCardFocusOut(): void {
+    this.focusedControl = undefined;
+    this.focusedId.set(undefined);
+  }
+
+  /** Clears `focusedId` once its control is gone and its card lost the focus. */
+  private clearFocusIfControlRemoved(): void {
+    if (!this.focusedControl) return;
+    const {element, card} = this.focusedControl;
+    if (element.isConnected || card?.contains(document.activeElement)) return;
+    this.onCardFocusOut();
   }
 
   /** Returns whether the user is replying to, editing or deleting a thread. */

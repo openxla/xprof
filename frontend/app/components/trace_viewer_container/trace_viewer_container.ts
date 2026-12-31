@@ -273,6 +273,45 @@ function toCommentAnchor(
   };
 }
 
+/** Returns what to highlight on the timeline for an annotation. */
+function toHighlightTargets(
+  anchor: AnnotationAnchor,
+): readonly TemporaryHighlightTarget[] {
+  switch (anchor.kind) {
+    case 'event':
+    case 'detail_field':
+      return [{kind: 'event', ...anchor.event}];
+    case 'flow':
+      return [
+        {kind: 'event', ...anchor.fromEvent},
+        {kind: 'event', ...anchor.toEvent},
+      ];
+    case 'time_range':
+    case 'region':
+    case 'view':
+      return [
+        {kind: 'time_range', startUs: anchor.startUs, endUs: anchor.endUs},
+      ];
+    case 'bookmark':
+      return [
+        {kind: 'time_range', startUs: anchor.timeUs, endUs: anchor.timeUs},
+      ];
+    case 'counter':
+      return [
+        {
+          kind: 'counter',
+          name: anchor.name,
+          timeUs: anchor.timeUs,
+          pid: anchor.pid,
+        },
+      ];
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+}
+
 /** Returns whether the current browser platform is macOS or iOS. */
 function detectMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -1730,6 +1769,15 @@ export class TraceViewerContainer
     return selected;
   }
 
+  /** Highlights an annotation without moving the timeline to it. */
+  protected onPreviewAnnotation(anchor: AnnotationAnchor | undefined): void {
+    if (anchor) {
+      this.setTemporaryHighlight('annotation', toHighlightTargets(anchor));
+    } else {
+      this.clearTemporaryHighlight('annotation');
+    }
+  }
+
   /** How the last annotation located from the Annotations panel was handled. */
   protected locateOutcome?: LocateOutcome;
 
@@ -2872,6 +2920,7 @@ export class TraceViewerContainer
       ) {
         this.composerFocusRequest = 0;
         this.locateOutcome = undefined;
+        this.clearTemporaryHighlight('annotation');
         if (!this.rightSidePanelEnabled) {
           this.selectedRegionAnchor = null;
         }

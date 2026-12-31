@@ -1562,12 +1562,26 @@ export class CommentsPanel {
     // Enter that confirms an IME candidate (e.g. CJK input) must not post.
     if (event instanceof KeyboardEvent && event.isComposing) return;
     event.preventDefault();
-    this.addComment();
+    if (this.addComment()) {
+      this.blurComposer();
+    }
   }
 
-  protected addComment(): void {
+  protected onComposerEscape(event: Event): void {
+    // Escape that dismisses an IME candidate window must not leave the field.
+    if (event instanceof KeyboardEvent && event.isComposing) return;
+    event.stopPropagation();
+    this.blurComposer();
+  }
+
+  /** Gives the keyboard back to the timeline shortcuts. */
+  private blurComposer(): void {
+    this.composerInput()?.nativeElement.blur();
+  }
+
+  protected addComment(): boolean {
     const text = this.draftText().trim();
-    if (!text || !this.sessionId()) return;
+    if (!text || !this.sessionId()) return false;
     const current = this.comments();
     this.draftText.set('');
     // The new thread is open, so leave the resolved threads to show it.
@@ -1618,6 +1632,7 @@ export class CommentsPanel {
       ...current,
     ]);
     this.commentPosted.emit();
+    return true;
   }
 
   protected readonly visibleCommentItems = computed(() =>

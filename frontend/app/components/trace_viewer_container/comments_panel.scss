@@ -274,8 +274,7 @@ button.comments-edit-note-btn.mat-mdc-icon-button {
   height: 24px;
   padding: 0;
   color: var(--mat-sys-on-surface-variant, #5f6368);
-  opacity: 0;
-  pointer-events: none;
+  opacity: 0.6;
   transition: opacity 120ms ease;
 
   ::ng-deep .mat-mdc-button-touch-target {
@@ -293,7 +292,12 @@ button.comments-edit-note-btn.mat-mdc-icon-button {
 .comments-card:hover .comments-edit-note-btn,
 .comments-card:focus-within .comments-edit-note-btn {
   opacity: 1;
-  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button.comments-edit-note-btn.mat-mdc-icon-button {
+    transition: none;
+  }
 }
 
 .comments-add-note-btn {

@@ -32,6 +32,7 @@
         [ngModel]="draftText()"
         (ngModelChange)="draftText.set($event)"
         (keydown.enter)="onComposerEnter($event)"
+        (keydown.escape)="onComposerEscape($event)"
         aria-label="Add an annotation"></textarea>
       <div class="comments-composer-foot">
         <span class="comments-muted">Enter to post · saved in this browser</span>

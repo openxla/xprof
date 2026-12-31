@@ -3,15 +3,51 @@
     <div class="comments-title">Annotations</div>
     <div class="comments-sub">{{openCount()}} open</div>
   </div>
-  <button
-    mat-icon-button
-    class="comments-icon-btn"
-    type="button"
-    (click)="closePanel.emit()"
-    matTooltip="Close annotations"
-    aria-label="Close annotations">
-    <mat-icon aria-hidden="true">close</mat-icon>
-  </button>
+  <div class="comments-header-actions">
+    @if (exportStatus()) {
+      <span class="comments-export-status" role="status">{{exportStatus()}}</span>
+    }
+    @if (sessionId() && comments().length > 0) {
+      <button
+        mat-icon-button
+        class="comments-icon-btn comments-export-btn"
+        type="button"
+        [matMenuTriggerFor]="exportMenu"
+        matTooltip="Export annotations"
+        aria-label="Export annotations">
+        <mat-icon aria-hidden="true">download</mat-icon>
+      </button>
+      <mat-menu #exportMenu="matMenu">
+        @if (canCopy) {
+          <button
+            mat-menu-item
+            xprofButtonKeyboardActivation
+            type="button"
+            (click)="copyAsMarkdown()">
+            <mat-icon aria-hidden="true">content_copy</mat-icon>
+            <span>Copy as Markdown</span>
+          </button>
+        }
+        <button
+          mat-menu-item
+          xprofButtonKeyboardActivation
+          type="button"
+          (click)="downloadMarkdown()">
+          <mat-icon aria-hidden="true">description</mat-icon>
+          <span>Download .md</span>
+        </button>
+      </mat-menu>
+    }
+    <button
+      mat-icon-button
+      class="comments-icon-btn"
+      type="button"
+      (click)="closePanel.emit()"
+      matTooltip="Close annotations"
+      aria-label="Close annotations">
+      <mat-icon aria-hidden="true">close</mat-icon>
+    </button>
+  </div>
 </div>
 
 <div class="comments-body">

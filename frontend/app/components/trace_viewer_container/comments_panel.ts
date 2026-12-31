@@ -20,6 +20,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  DestroyRef,
   effect,
   ElementRef,
   inject,
@@ -35,6 +36,7 @@ import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
+import {objectUrlFromSafeSource, setAnchorHref} from 'safevalues/dom';
 import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 
 import {
@@ -1272,6 +1274,7 @@ export interface CommentsChangeEvent {
   ],
 })
 export class CommentsPanel {
+  private static readonly EXPORT_STATUS_DURATION_MS = 2000;
   /** ID of the trace session. A trace without one cannot have comments. */
   readonly sessionId = input('');
   /** Monotonic revision counter bumped when storage changes outside the panel. */
@@ -1355,6 +1358,14 @@ export class CommentsPanel {
   private editOriginalText = '';
   private editOriginalResolved = false;
 
+  /** Transient status shown in the header after copying annotations. */
+  protected readonly exportStatus = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
+  private exportStatusTimer: ReturnType<typeof setTimeout> | undefined;
+  private isDestroyed = false;
+
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
   );
@@ -1422,6 +1433,10 @@ export class CommentsPanel {
   private readonly injector = inject(Injector);
 
   constructor() {
+    inject(DestroyRef).onDestroy(() => {
+      this.isDestroyed = true;
+      this.clearExportStatusTimer();
+    });
     // Typing right after opening the reply box must go into it, not to the
     // timeline keyboard shortcuts.
     effect(() => {
@@ -1484,6 +1499,89 @@ export class CommentsPanel {
     });
   }
 
+  /** Whether the browser exposes the async Clipboard API in this context. */
+  protected get canCopy(): boolean {
+    return (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.clipboard?.writeText === 'function'
+    );
+  }
+
+  private buildExportMarkdown():
+    | {readonly sessionId: string; readonly markdown: string}
+    | undefined {
+    const sessionId = this.sessionId();
+    const threads = this.comments();
+    if (!sessionId || threads.length === 0) return undefined;
+    return {
+      sessionId,
+      markdown: formatAnnotationsMarkdown(sessionId, threads),
+    };
+  }
+
+  /** Copies the session's annotations as Markdown to the clipboard. */
+  protected async copyAsMarkdown(): Promise<void> {
+    const payload = this.buildExportMarkdown();
+    if (!payload) return;
+    const clipboard = navigator.clipboard;
+    if (!clipboard?.writeText) {
+      this.showExportStatus('Copy failed');
+      return;
+    }
+    try {
+      await clipboard.writeText(payload.markdown);
+      if (this.isDestroyed || this.sessionId() !== payload.sessionId) return;
+      this.showExportStatus('Copied');
+    } catch {
+      if (this.isDestroyed || this.sessionId() !== payload.sessionId) return;
+      this.showExportStatus('Copy failed');
+    }
+  }
+
+  /** Downloads the session's annotations as a `.md` file. */
+  protected downloadMarkdown(): void {
+    const payload = this.buildExportMarkdown();
+    if (!payload) return;
+    const blob = new Blob([payload.markdown], {
+      type: 'application/octet-stream',
+    });
+    const url = objectUrlFromSafeSource(blob);
+    let link: HTMLAnchorElement | undefined;
+    let clicked = false;
+    try {
+      link = document.createElement('a');
+      setAnchorHref(link, url);
+      link.download = formatAnnotationsFilename(payload.sessionId);
+      document.body.appendChild(link);
+      link.click();
+      clicked = true;
+    } finally {
+      link?.remove();
+      if (clicked) {
+        setTimeout(() => {
+          URL.revokeObjectURL(url);
+        }, 0);
+      } else {
+        URL.revokeObjectURL(url);
+      }
+    }
+  }
+
+  private showExportStatus(message: string): void {
+    this.clearExportStatusTimer();
+    this.exportStatus.set(message);
+    this.exportStatusTimer = setTimeout(() => {
+      this.exportStatusTimer = undefined;
+      this.exportStatus.set('');
+    }, CommentsPanel.EXPORT_STATUS_DURATION_MS);
+  }
+
+  private clearExportStatusTimer(): void {
+    if (this.exportStatusTimer !== undefined) {
+      clearTimeout(this.exportStatusTimer);
+      this.exportStatusTimer = undefined;
+    }
+  }
   /** Formats how long ago a comment or reply was written. */
   protected timeAgo(createdAtMs: number): string {
     return formatTimeAgo(createdAtMs, Date.now());

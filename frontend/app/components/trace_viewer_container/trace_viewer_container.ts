@@ -714,6 +714,7 @@ export declare interface EntrySelectedEventDetail {
   name: string;
   startUs: number;
   durationUs: number;
+  selfTimeUs?: number;
   startUsFormatted: string;
   durationUsFormatted: string;
   pid?: number;

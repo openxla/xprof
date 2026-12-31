@@ -941,6 +941,101 @@ TEST(TimelineTest, EventSelectedPopulatesTrackName) {
   EXPECT_EQ(selected_track_name, "Source code");
 }
 
+TEST(TimelineTest, EventSelectedEmitsSelfTimeOnlyWhenLessThanDuration) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  data.entry_names = {"parent_slice", "child_slice"};
+  data.entry_levels = {0, 1};
+  data.entry_start_times = {100.0, 120.0};
+  data.entry_total_times = {100.0, 60.0};
+  data.entry_self_times = {40.0, 60.0};
+  data.groups.push_back({.name = "Thread",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true,
+                         .level_count = 2});
+  timeline.SetTimelineData(std::move(data));
+
+  EventData last_selected;
+  timeline.set_event_callback(
+      [&](absl::string_view event_type, const EventData& ev_data) {
+        if (event_type == kEventSelected) {
+          last_selected = ev_data;
+        }
+      });
+
+  // Parent slice with child emits selfTimeUs matching GetEntrySelfTime (< dur).
+  timeline.RevealEvent(0);
+  ASSERT_TRUE(last_selected.contains(kEventSelectedSelfTime));
+  const double parent_self = std::any_cast<double>(
+      last_selected.at(std::string(kEventSelectedSelfTime)));
+  const double parent_dur = std::any_cast<double>(
+      last_selected.at(std::string(kEventSelectedDuration)));
+  EXPECT_DOUBLE_EQ(parent_self, timeline.timeline_data().GetEntrySelfTime(0));
+  EXPECT_DOUBLE_EQ(parent_self, 40.0);
+  EXPECT_LT(parent_self, parent_dur);
+
+  // Leaf slice with selfTime == duration omits selfTimeUs.
+  last_selected.clear();
+  timeline.RevealEvent(1);
+  EXPECT_FALSE(last_selected.contains(kEventSelectedSelfTime));
+
+  // Verify sparse_self_times (packed path) behaves identically.
+  FlameChartTimelineData packed_data;
+  packed_data.level_offsets = {0, 1, 2};
+  packed_data.level_event_indices = {0, 1};
+  packed_data.entry_names = {"packed_parent", "packed_leaf"};
+  packed_data.entry_levels = {0, 1};
+  packed_data.entry_start_times = {100.0, 120.0};
+  packed_data.entry_total_times = {100.0, 64.5};
+  packed_data.sparse_self_times.AppendPs(0, 35'500'000ULL);
+  packed_data.groups.push_back({.name = "Thread",
+                                .start_level = 0,
+                                .nesting_level = kThreadNestingLevel,
+                                .expanded = true,
+                                .level_count = 2});
+  timeline.SetTimelineData(std::move(packed_data));
+
+  last_selected.clear();
+  timeline.RevealEvent(0);
+  ASSERT_TRUE(last_selected.contains(kEventSelectedSelfTime));
+  const double packed_self = std::any_cast<double>(
+      last_selected.at(std::string(kEventSelectedSelfTime)));
+  EXPECT_DOUBLE_EQ(packed_self, timeline.timeline_data().GetEntrySelfTime(0));
+  EXPECT_DOUBLE_EQ(packed_self, 35.5);
+
+  last_selected.clear();
+  timeline.RevealEvent(1);
+  EXPECT_FALSE(last_selected.contains(kEventSelectedSelfTime));
+
+  // Zero self-time (parent fully covered by children) is still emitted on
+  // selection and omitted on hover.
+  FlameChartTimelineData zero_self_data;
+  zero_self_data.level_offsets = {0, 1, 2};
+  zero_self_data.level_event_indices = {0, 1};
+  zero_self_data.entry_names = {"zero_self_parent", "full_child"};
+  zero_self_data.entry_levels = {0, 1};
+  zero_self_data.entry_start_times = {100.0, 100.0};
+  zero_self_data.entry_total_times = {50.0, 50.0};
+  zero_self_data.entry_self_times = {0.0, 50.0};
+  zero_self_data.groups.push_back({.name = "Thread",
+                                   .start_level = 0,
+                                   .nesting_level = kThreadNestingLevel,
+                                   .expanded = true,
+                                   .level_count = 2});
+  timeline.SetTimelineData(std::move(zero_self_data));
+
+  last_selected.clear();
+  timeline.RevealEvent(0);
+  ASSERT_TRUE(last_selected.contains(kEventSelectedSelfTime));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(last_selected.at(std::string(kEventSelectedSelfTime))),
+      0.0);
+}
+
 TEST(TimelineTest, FormatRulerLabelUsesTimeByDefault) {
   ColorPalette palette = ColorPalette::Default();
   Timeline timeline(palette);
@@ -7841,6 +7936,44 @@ TEST_F(RealTimelineImGuiFixture,
     }
   }
   EXPECT_TRUE(saw_hover_zero_uid);
+}
+
+TEST_F(RealTimelineImGuiFixture, HoverEventOmitsSelfTime) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.name = "Group 1",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true,
+                         .level_count = 2});
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  data.entry_names = {"parent_slice", "child_slice"};
+  data.entry_levels = {0, 1};
+  data.entry_start_times = {0.0, 10.0};
+  data.entry_total_times = {100.0, 60.0};
+  data.entry_self_times = {40.0, 60.0};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+  // Lays out the timeline, so that the scale below is known.
+  SimulateFrame();
+
+  bool saw_hover = false;
+  bool hover_had_self_time = false;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventHovered) {
+          saw_hover = true;
+          hover_had_self_time = detail.contains(kEventSelectedSelfTime);
+        }
+      });
+
+  const float x0 = GetTimelineStartX() +
+                   timeline_.TimeToPixel(50.0, timeline_.px_per_time_unit());
+  ImGui::GetIO().MousePos = ImVec2(x0, kFirstEventY);
+  SimulateFrame();
+
+  EXPECT_TRUE(saw_hover);
+  EXPECT_FALSE(hover_had_self_time);
 }
 
 TEST_F(RealTimelineImGuiFixture, ClickEventSetsSelectionIndices) {

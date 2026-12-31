@@ -33,6 +33,7 @@ inline constexpr absl::string_view kEventSelectedIndex = "eventIndex";
 inline constexpr absl::string_view kEventSelectedName = "name";
 inline constexpr absl::string_view kEventSelectedStart = "startUs";
 inline constexpr absl::string_view kEventSelectedDuration = "durationUs";
+inline constexpr absl::string_view kEventSelectedSelfTime = "selfTimeUs";
 inline constexpr absl::string_view kEventSelectedStartFormatted =
     "startUsFormatted";
 inline constexpr absl::string_view kEventSelectedDurationFormatted =

@@ -6723,6 +6723,12 @@ EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
   event_data.try_emplace(kEventSelectedDuration, total_ts);
   event_data.try_emplace(kEventSelectedDurationFormatted,
                          FormatDuration(total_ts, time_axis_unit_));
+  if (!is_hover) {
+    if (const Microseconds self_ts = timeline_data_.GetEntrySelfTime(idx);
+        self_ts >= 0.0 && self_ts < total_ts) {
+      event_data.try_emplace(kEventSelectedSelfTime, self_ts);
+    }
+  }
   const int level = timeline_data_.GetEntryLevelSafe(idx);
   if (level >= 0) {
     ProcessId pid = 0;

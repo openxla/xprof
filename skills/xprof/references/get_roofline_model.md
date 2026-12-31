@@ -11,7 +11,7 @@ level and the per-operation level.
 
 You need the log directory path (`<logdir>`), a direct run directory, or a
 session ID for the run you are analyzing. See
-[Referring to Sessions & Inputs](../SKILL.md#referring-to-sessions--inputs) for
+[Referring to Sessions and Inputs](cli_usage.md#referring-to-sessions-and-inputs) for
 all accepted forms.
 
 ```bash
@@ -158,7 +158,9 @@ The single most common error with this tool is a units mismatch that no field
 name warns you about:
 
 -   `peak_hbm_bw`, `peak_vmem_*_bw`, `peak_cmem_*_bw` are in **GiB/s**
-    (binary, 2^30 bytes) — despite carrying no unit suffix.
+    (binary, 2^30 bytes). Current builds name them `peak_*_bw_gibs` and list
+    the units in `device_info.units`. Older builds use the names with no unit
+    suffix.
 -   `operational_intensity_flop_per_byte` is per **byte** (decimal).
 -   `*_gflops` rates are decimal (10^9 FLOP/s).
 -   `hbm_bw_gibs` and `measured_memory_bw_gibs` do carry the `_gibs` suffix.

@@ -45,6 +45,43 @@ xprof compute_utilization <logdir> [--kernel_name=<NAME>]
     (`steptime_ms_average`) or `xprof get_kpi_metrics <logdir>`
     (`step_time_ms`).
 
+## `get_kernel_stats` Totals and Device Selection
+
+`xprof get_kernel_stats <logdir_or_session_id>` provides kernel latency.
+`get_roofline_model` and `get_overview` report 0.0 GFLOP/s and 0% MXU for
+`tpu_custom_call` because XLA has no cost model for custom calls; use
+`get_kernel_stats` for latency and `get_llo_analysis` for instruction counts.
+
+-   `--limit` (default 10) keeps only the top kernels.
+-   With `--include_summary=True` the JSON has `total_device_duration_us`
+    (wall-clock device active time via disjoint interval union), `truncated`,
+    `total_records`, `top_level_records` (count of kernel records excluding
+    intra-kernel regions), `returned_records`, and
+    `total_duration_us_all_records` (sum of outermost kernel event durations
+    across the selected device planes before `--limit`, excluding nested ops
+    inside control-flow kernels such as `%while` and excluding intra-kernel
+    regions; `null` for pre-computed record inputs that lack event
+    timestamps).
+-   Without `--include_summary=True`, a truncated JSON list prints one
+    `xprof-note: truncated: ...` line to stderr and markdown output ends with
+    a "Showing N of M kernels" line.
+
+-   Pass `--include_summary=True` and read `total_device_duration_us` for
+    wall-clock device time or `total_duration_us_all_records` for the sum of
+    outermost kernel durations. Never sum the returned rows to get a total.
+-   By default only one device on the first host is aggregated: the first TPU
+    chip, or the first GPU on GPU profiles (`/device:GPU:0`); the summary
+    reports it in `device`, `device_planes`, `host` and `num_hosts`, and a
+    stderr note says which device and host were picked when there are
+    several. Pass `--device_to_use=GPU:3` (or `TPU:1`) for another device,
+    `--host=<name>` for another host, or `--device_to_use=all` to sum the
+    kernel rows over every device on every host. The summed fields then scale
+    with the device count, but `total_device_duration_us` does not. An unknown
+    device fails and lists the available ones.
+-   For GPU launch fields (registers, shared memory, grid/block, occupancy),
+    excluded memcpy/memset time and their caveats, read the GPU kernel stats
+    reference (`gpu_kernel_stats.md`).
+
 ## Hardware Counter & Fallback Behavior
 
 On TPU v7x and v6e, when hardware counter samples carry zero duration on the

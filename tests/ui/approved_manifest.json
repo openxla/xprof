@@ -326,9 +326,9 @@
     },
     "theme.gm3_light_and_dark:03_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "83a100111576446a",
-      "rationale": "Intentional Material 3 RackButton migration on ExportAsCsv control when enable_gm3=true (outlined compact pill button replacing stacked save_alt container, shifting page content up slightly; 87,360 px, 7.5833%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T21:08:00+00:00"
+      "diff_hash": "dfd050532b5a8c61",
+      "rationale": "Intentional dark-mode Material 3 styling on Framework Op Stats controls (Include IDLE button, section divider, search icons, and table borders) in theme.gm3_light_and_dark (5,608 px, 0.4868%); 0 DOM, network, or flag-off diff.",
+      "timestamp": "2026-12-31T01:30:50+00:00"
     },
     "theme.gm3_light_and_dark:06_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",

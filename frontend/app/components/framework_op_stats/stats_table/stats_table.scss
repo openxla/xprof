@@ -19,3 +19,18 @@ mat-icon {
 .table {
   border: 1px solid common.$border-color;
 }
+
+:host-context(.xprof-gm3) {
+  mat-icon {
+    color: var(--mat-sys-on-surface-variant);
+  }
+}
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .table {
+    border-color: var(--mat-sys-outline-variant);
+  }
+}

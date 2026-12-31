@@ -346,16 +346,18 @@ function formatDiffWithColor(
     dividend: number, divisor: number, hasColor: boolean,
     isLargeBetter: boolean): string {
   // If dividend is 0, return 0.
-  if (!dividend) return '<font color="grey">(0)</font>';
+  if (!dividend) return '<span class="xprof-diff-zero">(0)</span>';
 
-  let color;
+  let diffClass: string;
   if (hasColor) {
-    color = XNOR(dividend > 0, isLargeBetter) ? 'green' : 'red';
+    diffClass = XNOR(dividend > 0, isLargeBetter)
+      ? 'xprof-diff-better'
+      : 'xprof-diff-worse';
   } else {
-    color = 'black';
+    diffClass = 'xprof-diff-neutral';
   }
 
-  let str;
+  let str: string;
   if (!divisor) {  // If divisor is 0, return the original dividend value.
     str = '(+' + dividend.toFixed(1) + ')';
   } else {
@@ -363,7 +365,7 @@ function formatDiffWithColor(
     str += (dividend / divisor * 100).toFixed(0) + '%)';
   }
 
-  return str.fontcolor(color);
+  return `<span class="${diffClass}">${str}</span>`;
 }
 
 /**

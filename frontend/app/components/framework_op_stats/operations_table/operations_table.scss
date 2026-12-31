@@ -11,3 +11,12 @@
   border: 1px solid common.$border-color;
   width: fit-content;
 }
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  .table {
+    border-color: var(--mat-sys-outline-variant);
+  }
+}

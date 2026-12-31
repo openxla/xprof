@@ -753,6 +753,7 @@ export interface SelectedEvent {
   name: string;
   startUs?: number;
   durationUs?: number;
+  selfTimeUs?: number;
   startUsFormatted?: string;
   durationUsFormatted?: string;
   stackTraceLinkHtml?: string;
@@ -1353,10 +1354,6 @@ export class TraceViewerContainer
       // ignore
     }
     return getDefaultFeatureFlag(flagName);
-  }
-
-  get enableSourceCodeTooltip(): boolean {
-    return this.readFeatureFlag('enable_source_code_tooltip');
   }
 
   /** Whether the `bookmarks` feature flag is enabled for this session. */
@@ -3818,12 +3815,24 @@ export class TraceViewerContainer
     if (!event) {
       return undefined;
     }
+    const selfTimeUs =
+      !event.isCounter &&
+      typeof event.selfTimeUs === 'number' &&
+      Number.isFinite(event.selfTimeUs)
+        ? event.selfTimeUs
+        : undefined;
     if (event.rawEvent) {
       const json: Record<string, unknown> = {};
+      let insertedSelfTime = false;
       for (const [key, val] of Object.entries(event.rawEvent)) {
         if ((key === 'ts' || key === 'dur') && typeof val === 'number') {
           const {value, unit} = splitTimeUs(val);
           json[`${key} (${unit})`] = value;
+          if (key === 'dur' && selfTimeUs !== undefined) {
+            const selfTime = splitTimeUs(selfTimeUs);
+            json[`self_time (${selfTime.unit})`] = selfTime.value;
+            insertedSelfTime = true;
+          }
         } else {
           json[key] = val;
         }
@@ -3836,6 +3845,10 @@ export class TraceViewerContainer
       ) {
         const {value, unit} = splitTimeUs(event.dur);
         json[`dur (${unit})`] = value;
+      }
+      if (selfTimeUs !== undefined && !insertedSelfTime) {
+        const selfTime = splitTimeUs(selfTimeUs);
+        json[`self_time (${selfTime.unit})`] = selfTime.value;
       }
       return json;
     }
@@ -3857,6 +3870,10 @@ export class TraceViewerContainer
       fields.push([`dur (${unit})`, value]);
     } else if (event.dur !== undefined && !event.isCounter) {
       fields.push(['dur', event.dur]);
+    }
+    if (selfTimeUs !== undefined) {
+      const {value, unit} = splitTimeUs(selfTimeUs);
+      fields.push([`self_time (${unit})`, value]);
     }
     if (event.counterValueFormatted !== undefined) {
       const match = event.counterValueFormatted.match(

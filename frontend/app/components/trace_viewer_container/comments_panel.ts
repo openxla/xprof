@@ -50,6 +50,15 @@ import {
   normalizeCanvasTimeRange,
 } from './canvas_match';
 import {
+  checkAnnotationsExportPortability,
+  exportAnnotationsToJson,
+  formatAnnotationsJsonFilename,
+  type ImportAnnotationsMode,
+  MAX_IMPORT_FILE_BYTES,
+  mergeImportedThreads,
+  parseAnnotationsJson,
+} from './comments_json_codec';
+import {
   type AnnotationAnchor,
   type AnnotationAnchorKind,
   type BookmarkAnnotationAnchor,
@@ -1477,6 +1486,8 @@ export interface CommentsChangeEvent {
   readonly deletedAnchor?: AnnotationAnchor;
   readonly resolvedAnchor?: ResolveAnnotationEvent;
   readonly saveFailed?: boolean;
+  readonly syncCanvasOverlays?: boolean;
+  readonly mergeCanvasOverlays?: boolean;
 }
 
 /** Anchor that a draft keeps while the selection changes. */
@@ -2627,6 +2638,30 @@ export class CommentsPanel implements OnInit {
     source: this.sessionId,
     computation: () => '',
   });
+  /** Inline error message shown when a JSON import fails validation. */
+  protected readonly importError = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
+  /** Inline summary shown after a JSON import succeeds. */
+  protected readonly importSummary = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
+  /** Cross-session Replace import waiting for explicit user confirmation. */
+  protected readonly pendingReplaceImport = linkedSignal<
+    string,
+    | {
+        readonly sourceSessionId: string;
+        readonly threads: readonly CommentThread[];
+      }
+    | undefined
+  >({
+    source: this.sessionId,
+    computation: () => undefined,
+  });
+  private pendingImportMode: ImportAnnotationsMode = 'merge';
+  private importReadSeq = 0;
   private exportStatusTimer: ReturnType<typeof setTimeout> | undefined;
   private isDestroyed = false;
   /** Monotonic generation incremented on every session switch and destroy. */
@@ -2706,6 +2741,8 @@ export class CommentsPanel implements OnInit {
     viewChild<ElementRef<HTMLTextAreaElement>>('composerInput');
   private readonly replyInput =
     viewChild<ElementRef<HTMLInputElement>>('replyInput');
+  private readonly importJsonInput =
+    viewChild<ElementRef<HTMLInputElement>>('importJsonInput');
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly injector = inject(Injector);
   private readonly draftStore = inject(CommentDraftStore, {optional: true});
@@ -2995,20 +3032,268 @@ export class CommentsPanel implements OnInit {
     }
   }
 
+  protected readonly canImportJson = this.commentsStore.mode === 'local';
+
+  /** Downloads the session's annotations as a versioned `.json` file. */
+  protected downloadJson(): void {
+    const sessionId = this.sessionId();
+    const threads = this.comments();
+    if (!sessionId || threads.length === 0) return;
+    const portability = checkAnnotationsExportPortability(sessionId, threads);
+    if ('error' in portability) {
+      this.importSummary.set('');
+      this.importError.set(portability.error);
+      return;
+    }
+    this.importError.set('');
+    this.triggerFileDownload(
+      exportAnnotationsToJson(sessionId, threads),
+      formatAnnotationsJsonFilename(sessionId),
+    );
+  }
+
+  /** Opens the hidden file picker to import annotations JSON in `mode`. */
+  protected triggerImportJson(mode: ImportAnnotationsMode): void {
+    this.pendingImportMode = mode;
+    const inputEl = this.importJsonInput()?.nativeElement;
+    if (!inputEl) return;
+    inputEl.value = '';
+    inputEl.click();
+  }
+
+  /** Reads and imports the selected annotations JSON file. */
+  protected async onImportJsonFileSelected(event: Event): Promise<void> {
+    const inputEl = event.target as HTMLInputElement | null;
+    const file = inputEl?.files?.[0];
+    if (!file) return;
+    const sessionId = this.sessionId();
+    const mode = this.pendingImportMode;
+    const gen = this.sessionGeneration;
+    const readSeq = ++this.importReadSeq;
+    // Clear any stale Replace confirmation before awaiting the new file.
+    this.pendingReplaceImport.set(undefined);
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      this.importSummary.set('');
+      this.importError.set('Import file exceeds the 2 MiB size limit.');
+      return;
+    }
+    try {
+      const rawJson = await file.text();
+      if (
+        this.isDestroyed ||
+        this.sessionGeneration !== gen ||
+        this.importReadSeq !== readSeq ||
+        this.sessionId() !== sessionId
+      ) {
+        return;
+      }
+      this.importAnnotationsJsonText(rawJson, mode);
+    } catch {
+      if (
+        this.isDestroyed ||
+        this.sessionGeneration !== gen ||
+        this.importReadSeq !== readSeq ||
+        this.sessionId() !== sessionId
+      ) {
+        return;
+      }
+      this.pendingReplaceImport.set(undefined);
+      this.importSummary.set('');
+      this.importError.set('Could not read the selected JSON file.');
+    }
+  }
+
+  /** Confirms a staged cross-session or unknown-source Replace import. */
+  protected confirmPendingReplace(): void {
+    const pending = this.pendingReplaceImport();
+    const sessionId = this.sessionId();
+    if (!pending || !sessionId || !this.canImportJson) return;
+    this.pendingReplaceImport.set(undefined);
+    this.commitImportedThreads(sessionId, pending.threads, 'replace', {
+      skippedCount: 0,
+      capSkippedCount: 0,
+      crossSessionWarning:
+        Boolean(pending.sourceSessionId) &&
+        pending.sourceSessionId !== sessionId,
+      sourceSessionId: pending.sourceSessionId,
+    });
+  }
+
+  /** Cancels a staged cross-session Replace import without modifying threads. */
+  protected cancelPendingReplace(): void {
+    this.pendingReplaceImport.set(undefined);
+  }
+
+  /** Parses, merges or replaces, and persists an annotations JSON string. */
+  importAnnotationsJsonText(
+    rawJson: string,
+    mode: ImportAnnotationsMode,
+  ): void {
+    const sessionId = this.sessionId();
+    if (!sessionId || !this.canImportJson) return;
+    this.pendingReplaceImport.set(undefined);
+    const parsed = parseAnnotationsJson(rawJson, sessionId);
+    if ('error' in parsed) {
+      this.importSummary.set('');
+      this.importError.set(parsed.error);
+      return;
+    }
+    if (mode === 'replace') {
+      if (parsed.threads.length === 0) {
+        // Replacing with nothing would only delete what the session has.
+        this.importSummary.set('');
+        this.importError.set(
+          'The file has no valid annotations. The existing ones were kept.',
+        );
+        return;
+      }
+      const droppedCount = parsed.skippedCount + parsed.capSkippedCount;
+      if (droppedCount > 0) {
+        this.importSummary.set('');
+        this.importError.set(
+          `Cannot replace annotations: ${droppedCount} ${droppedCount === 1 ? 'entry was' : 'entries were'} invalid or exceeded limits. The existing annotations were kept.`,
+        );
+        return;
+      }
+      if (parsed.crossSessionWarning || !parsed.sourceSessionId) {
+        this.importError.set('');
+        this.importSummary.set('');
+        this.pendingReplaceImport.set({
+          sourceSessionId: parsed.sourceSessionId,
+          threads: parsed.threads,
+        });
+        return;
+      }
+    }
+    this.commitImportedThreads(sessionId, parsed.threads, mode, {
+      skippedCount: parsed.skippedCount,
+      capSkippedCount: parsed.capSkippedCount,
+      crossSessionWarning: parsed.crossSessionWarning,
+      sourceSessionId: parsed.sourceSessionId,
+    });
+  }
+
+  private commitImportedThreads(
+    sessionId: string,
+    importedThreads: readonly CommentThread[],
+    mode: ImportAnnotationsMode,
+    meta: {
+      readonly skippedCount: number;
+      readonly capSkippedCount: number;
+      readonly crossSessionWarning: boolean;
+      readonly sourceSessionId: string;
+    },
+  ): void {
+    const existingThreads = this.readCurrentLocalThreads(sessionId, () =>
+      this.comments(),
+    );
+    const merged = mergeImportedThreads(
+      existingThreads,
+      importedThreads,
+      mode,
+      MAX_STORED_THREADS,
+    );
+    if (mode === 'merge' && merged.addedCount === 0) {
+      // No-op merge: refresh displayed threads from latest storage without
+      // issuing a destructive write or rebuilding canvas-only overlays.
+      this.reloadAfterStaleLoad.update((n) => n + 1);
+      this.importError.set('');
+      this.importSummary.set(this.formatImportSummary(merged, meta));
+      return;
+    }
+    const result = this.commentsStore.replaceAll?.(
+      sessionId,
+      merged.threads,
+    ) ?? {status: 'rejected' as const};
+    if (result.status === 'rejected') {
+      this.importSummary.set('');
+      this.importError.set(
+        'The annotations were not imported, because too many sessions have unsaved annotations in this browser.',
+      );
+      return;
+    }
+    const saved = result.status === 'saved';
+    // Use the reconciled latest threads as the Undo baseline (`previous`).
+    this.comments.set(existingThreads);
+    if (mode === 'replace') {
+      // Reset all open thread prompts even if replacement reuses existing IDs.
+      this.deletingId.set(undefined);
+      this.cancelEditNote();
+      this.closeReplyBox();
+      this.resolvedId.set(undefined);
+      this.locatedId.set(undefined);
+    }
+    const committedThreads = this.threadsAfterWrite(() => result.threads);
+    this.applyCommittedComments(committedThreads, !saved, {
+      syncCanvasOverlays: true,
+      mergeCanvasOverlays: mode === 'merge',
+    });
+    if (!saved) {
+      this.importSummary.set('');
+      this.importError.set(
+        'Imported annotations could not be saved in this browser.',
+      );
+      return;
+    }
+    this.importError.set('');
+    this.importSummary.set(this.formatImportSummary(merged, meta));
+  }
+
+  private formatImportSummary(
+    merged: {
+      readonly addedCount: number;
+      readonly divergentCount: number;
+      readonly duplicateCount: number;
+      readonly capSkippedCount: number;
+    },
+    meta: {
+      readonly skippedCount: number;
+      readonly capSkippedCount: number;
+      readonly crossSessionWarning: boolean;
+      readonly sourceSessionId: string;
+    },
+  ): string {
+    const parts = [
+      `Imported ${merged.addedCount} ${merged.addedCount === 1 ? 'annotation' : 'annotations'}.`,
+    ];
+    if (merged.divergentCount > 0) {
+      parts.push(
+        `${merged.divergentCount} divergent ${merged.divergentCount === 1 ? 'thread' : 'threads'} added separately.`,
+      );
+    }
+    const skipped =
+      meta.skippedCount +
+      meta.capSkippedCount +
+      merged.duplicateCount +
+      merged.capSkippedCount;
+    if (skipped > 0) {
+      parts.push(`${skipped} skipped.`);
+    }
+    if (meta.crossSessionWarning) {
+      parts.push(`Source session (${meta.sourceSessionId}) differs.`);
+    }
+    return parts.join(' ');
+  }
+
   /** Downloads the session's annotations as a `.md` file. */
   protected downloadMarkdown(): void {
     const payload = this.buildExportMarkdown();
     if (!payload) return;
-    const blob = new Blob([payload.markdown], {
-      type: 'application/octet-stream',
-    });
+    this.triggerFileDownload(
+      payload.markdown,
+      formatAnnotationsFilename(payload.sessionId),
+    );
+  }
+
+  private triggerFileDownload(content: string, filename: string): void {
+    const blob = new Blob([content], {type: 'application/octet-stream'});
     const url = objectUrlFromSafeSource(blob);
     let link: HTMLAnchorElement | undefined;
     let clicked = false;
     try {
       link = document.createElement('a');
       setAnchorHref(link, url);
-      link.download = formatAnnotationsFilename(payload.sessionId);
+      link.download = filename;
       document.body.appendChild(link);
       link.click();
       clicked = true;
@@ -4002,7 +4287,13 @@ export class CommentsPanel implements OnInit {
   private applyCommittedComments(
     updated: readonly CommentThread[],
     saveFailed: boolean,
-    meta?: Pick<CommentsChangeEvent, 'deletedAnchor' | 'resolvedAnchor'>,
+    meta?: Pick<
+      CommentsChangeEvent,
+      | 'deletedAnchor'
+      | 'resolvedAnchor'
+      | 'syncCanvasOverlays'
+      | 'mergeCanvasOverlays'
+    >,
   ): void {
     this.writeRevision += 1;
     // Undo restores `previous`, so it must have the changes of other tabs.

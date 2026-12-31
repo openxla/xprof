@@ -7,36 +7,38 @@
     @if (exportStatus()) {
       <span class="comments-export-status" role="status">{{exportStatus()}}</span>
     }
-    @if (sessionId() && comments().length > 0) {
+    @if (sessionId() && (comments().length > 0 || canImportJson)) {
       <button
         mat-icon-button
         class="comments-icon-btn comments-export-btn"
         type="button"
         [matMenuTriggerFor]="exportMenu"
-        matTooltip="Export annotations"
-        aria-label="Export annotations">
+        [matTooltip]="canImportJson ? 'Export or import annotations' : 'Export annotations'"
+        [attr.aria-label]="canImportJson ? 'Export or import annotations' : 'Export annotations'">
         <mat-icon aria-hidden="true">download</mat-icon>
       </button>
       <mat-menu #exportMenu="matMenu" [class]="darkTheme() ? 'dark-theme' : ''">
         @if (canCopy) {
-          <button
-            mat-menu-item
-            xprofButtonKeyboardActivation
-            type="button"
-            (click)="copyAsMarkdown()">
-            <mat-icon aria-hidden="true">content_copy</mat-icon>
-            <span>Copy as Markdown</span>
+          <button mat-menu-item xprofButtonKeyboardActivation type="button" [disabled]="comments().length === 0" (click)="copyAsMarkdown()">
+            <mat-icon aria-hidden="true">content_copy</mat-icon><span>Copy as Markdown</span>
           </button>
         }
-        <button
-          mat-menu-item
-          xprofButtonKeyboardActivation
-          type="button"
-          (click)="downloadMarkdown()">
-          <mat-icon aria-hidden="true">description</mat-icon>
-          <span>Download .md</span>
+        <button mat-menu-item xprofButtonKeyboardActivation type="button" [disabled]="comments().length === 0" (click)="downloadMarkdown()">
+          <mat-icon aria-hidden="true">description</mat-icon><span>Download .md</span>
         </button>
+        <button mat-menu-item xprofButtonKeyboardActivation type="button" [disabled]="comments().length === 0" (click)="downloadJson()">
+          <mat-icon aria-hidden="true">data_object</mat-icon><span>Export JSON</span>
+        </button>
+        @if (canImportJson) {
+          <button mat-menu-item xprofButtonKeyboardActivation type="button" (click)="triggerImportJson('merge')">
+            <mat-icon aria-hidden="true">upload_file</mat-icon><span>Import JSON (merge)</span>
+          </button>
+          <button mat-menu-item xprofButtonKeyboardActivation type="button" (click)="triggerImportJson('replace')">
+            <mat-icon aria-hidden="true">published_with_changes</mat-icon><span>Import JSON (replace)</span>
+          </button>
+        }
       </mat-menu>
+      <input #importJsonInput class="comments-file-input" type="file" accept=".json,application/json" aria-label="Import annotations JSON file" (change)="onImportJsonFileSelected($event)" />
     }
     <button
       mat-icon-button
@@ -95,6 +97,29 @@
     @if (saveFailed()) {
       <div class="comments-warning" role="alert">
         {{saveFailedReason()}}
+      </div>
+    }
+    @if (importError()) {
+      <div class="comments-warning comments-banner-row" role="alert">
+        <span class="comments-banner-text">{{importError()}}</span>
+        <button mat-button class="comments-cancel-btn" type="button" (click)="importError.set('')">Dismiss</button>
+      </div>
+    }
+    @if (pendingReplaceImport(); as pending) {
+      <div class="comments-confirm comments-replace-confirm" role="alert">
+        <span class="comments-confirm-text">
+          Replace existing annotations with {{pending.threads.length}}
+          {{pending.threads.length === 1 ? 'annotation' : 'annotations'}} from
+          {{pending.sourceSessionId ? 'session ' + pending.sourceSessionId : 'an unknown source session'}}?
+        </span>
+        <button mat-button class="comments-cancel-btn" type="button" (click)="cancelPendingReplace()">Cancel</button>
+        <button mat-flat-button class="comments-send-btn comments-confirm-replace-btn" type="button" (click)="confirmPendingReplace()">Replace</button>
+      </div>
+    }
+    @if (importSummary()) {
+      <div class="comments-import-summary comments-banner-row" role="status">
+        <span class="comments-banner-text">{{importSummary()}}</span>
+        <button mat-button class="comments-cancel-btn" type="button" (click)="importSummary.set('')">Dismiss</button>
       </div>
     }
 

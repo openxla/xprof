@@ -3240,12 +3240,12 @@ export class TraceViewerContainer
     this.cdRef.markForCheck();
   }
 
-  private extractOpenCanvasAnchors(threads: readonly CommentThread[]): {
-    readonly ranges: readonly UndoTimeRange[];
-    readonly bookmarks: readonly number[];
-  } {
-    const ranges: UndoTimeRange[] = [];
-    const bookmarks: number[] = [];
+  private extractOpenCanvasAnchors(
+    threads: readonly CommentThread[],
+    base?: CanvasMirror,
+  ): CanvasMirror {
+    const ranges: UndoTimeRange[] = [...(base?.ranges ?? [])];
+    const bookmarks: number[] = [...(base?.bookmarks ?? [])];
     for (const thread of threads) {
       if (thread.resolved) continue;
       const anchor = getThreadAnchor(thread);
@@ -3259,6 +3259,37 @@ export class TraceViewerContainer
       }
     }
     return {ranges, bookmarks: normalizeUndoBookmarks(bookmarks)};
+  }
+
+  /**
+   * Computes the canvas mirror for Replace import by removing anchors owned by
+   * open `previous` threads that are absent from `current`, keeping unrelated
+   * canvas-only marks in `before`, and adding open anchors from `current`.
+   */
+  private replaceOpenCanvasAnchors(
+    before: CanvasMirror,
+    previous: readonly CommentThread[],
+    current: readonly CommentThread[],
+  ): CanvasMirror {
+    const prevAnchors = this.extractOpenCanvasAnchors(previous);
+    const nextAnchors = this.extractOpenCanvasAnchors(current);
+    const base: CanvasMirror = {
+      ranges: before.ranges.filter(
+        (existing) =>
+          !prevAnchors.ranges.some((r) => rangesMatch(r, existing)) ||
+          nextAnchors.ranges.some((r) => rangesMatch(r, existing)),
+      ),
+      bookmarks: before.bookmarks.filter(
+        (existing) =>
+          !prevAnchors.bookmarks.some((b) =>
+            bookmarksMatch({timeUs: b}, {timeUs: existing}),
+          ) ||
+          nextAnchors.bookmarks.some((b) =>
+            bookmarksMatch({timeUs: b}, {timeUs: existing}),
+          ),
+      ),
+    };
+    return this.extractOpenCanvasAnchors(current, base);
   }
 
   /**
@@ -3367,13 +3398,28 @@ export class TraceViewerContainer
       }
       return;
     }
-    const before = {
+    const before: CanvasMirror = {
       ranges: this.currentCanvasRanges,
       bookmarks: this.currentCanvasBookmarks,
     };
-    const after = canvasAfterCommentsChange(before, event);
-    this.currentCanvasRanges = after.ranges;
-    this.currentCanvasBookmarks = after.bookmarks;
+    let after: CanvasMirror;
+    if (!event.syncCanvasOverlays) {
+      after = canvasAfterCommentsChange(before, event);
+    } else if (event.mergeCanvasOverlays) {
+      after = this.extractOpenCanvasAnchors(event.current, before);
+    } else {
+      after = this.replaceOpenCanvasAnchors(
+        before,
+        event.previous,
+        event.current,
+      );
+    }
+    if (event.syncCanvasOverlays) {
+      this.applyCanvasSnapshot(after);
+    } else {
+      this.currentCanvasRanges = after.ranges;
+      this.currentCanvasBookmarks = after.bookmarks;
+    }
     if (this.commentsStore.mode === 'local') {
       this.traceUndoStack.record(
         {...before, threads: event.previous},

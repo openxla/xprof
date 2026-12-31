@@ -129,6 +129,29 @@ button.comments-send-btn.mat-mdc-unelevated-button {
   font-size: 11px;
 }
 
+.comments-file-input {
+  display: none;
+}
+
+.comments-banner-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.comments-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.comments-import-summary {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mat-sys-primary-container, #e8f0fe);
+  color: var(--mat-sys-on-primary-container, #1967d2);
+  font-size: 11px;
+}
+
 .comments-locate-message {
   padding: 6px 8px;
   border-radius: 6px;
@@ -437,8 +460,10 @@ button.comments-edit-note-btn.mat-mdc-icon-button {
   }
 
   .comments-confirm,
-  .comments-locate-message {
+  .comments-locate-message,
+  .comments-import-summary {
     background: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface);
   }
 
   button.comments-send-btn.mat-mdc-unelevated-button {

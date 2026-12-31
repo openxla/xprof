@@ -1,0 +1,245 @@
+/* Copyright 2026 The OpenXLA Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+package xprof;
+
+option java_multiple_files = true;
+option java_outer_classname = "GrpcMetricsProto";
+
+// Represents an individual network/gRPC flow bottleneck or straggler event.
+message GrpcStraggler {
+  // Unique identifier for the flow: the `flow` stat of the SendRpc events, or
+  // the `flow_id` / `chunk_id` argument of the gRPC and TCP events. The transfer
+  // key is stored separately in `raw_transfer_key`.
+  string chunk_id = 1;
+
+  reserved 3 to 6, 11 to 18, 20, 21, 28 to 40;
+
+  // Total wall latency observed for this chunk transfer (in ms): the time from
+  // SendRpc to SendRpcDone on the sender (if only one of them was captured, the
+  // host's first or last matched event replaces the other), else a positive gRPC
+  // client latency, else the span of the profiler timestamps of the flow's TCP
+  // events. The SENDMSG-to-ACK latency is in `ack_to_sendmsg_ms`.
+  double latency_ms = 2;
+
+  // Elapsed application-level latency at client (in ms).
+  double grpc_client_latency_ms = 7;
+
+  // Elapsed application-level latency at server (in ms).
+  double grpc_server_latency_ms = 8;
+
+  // Result status code from the gRPC call (absl::StatusCode / grpc_status_code).
+  int32 grpc_status = 9;
+
+  // TPU VM (host) associated with the event.
+  string tpu_vm = 10;
+
+  // Qualified endpoint identifiers ("<host>_<endpoint_id>") involved in the
+  // network operation.
+  repeated string endpoint_ids = 19;
+
+  // Associated HLO collective name (or rendezvous name before slack matching).
+  string hlo_collective_name = 22;
+
+  // Available compute slack time for this collective (in ms).
+  optional double slack_time_ms = 23;
+
+  // Duration the TPU was stalled by this operation (in ms).
+  optional double tpu_stall_time_ms = 24;
+
+  // Amount of communication that overlapped with compute (in ms).
+  optional double communication_overlap_ms = 25;
+
+  // Unused: number of samples used for TCP statistics.
+  int32 tcp_sample_count = 26 [deprecated = true];
+
+  // Unused: whether the connection closed before ACK.
+  optional bool tcp_closed_before_acked = 27 [deprecated = true];
+
+  // Qualified endpoint identifier ("<host>_<endpoint_id>", where endpoint_id is
+  // the connection ID or "<local_addr>-<peer_addr>") for the primary connection.
+  string peer_address = 44;
+
+  // TCP latency from the first SENDMSG to the last ACK (in ms). See
+  // tcp_latency_incomplete.
+  optional double ack_to_sendmsg_ms = 45;
+
+  // Source TPU device ID parsed from the MegaScale transfer key.
+  optional string dcn_source_device_id = 46;
+
+  // Destination TPU device ID parsed from the MegaScale transfer key.
+  optional string dcn_destination_device_id = 47;
+
+  // MegaScale collective launch ID parsed from the transfer key.
+  optional string dcn_launch_id = 48;
+
+  // Loop iteration index parsed from the MegaScale transfer key.
+  optional string dcn_loop_index = 49;
+
+  // Chunk index within the collective parsed from the MegaScale transfer key.
+  optional string dcn_chunk_index = 50;
+
+  // Shard range parsed from the MegaScale transfer key label, if present.
+  optional string dcn_shard_range = 51;
+
+  // Collective label / rendezvous name parsed from the MegaScale transfer key.
+  optional string dcn_collective_label = 52;
+
+  // Unparsed MegaScale transfer key string from the SendRpc event.
+  optional string raw_transfer_key = 53;
+
+  // The RPC shared its TCP write (and TCP events) with other RPCs.
+  optional bool tcp_write_shared = 54;
+
+  // ack_to_sendmsg_ms ends before the ACK of the write's last byte, so the real
+  // TCP latency is longer.
+  optional bool tcp_latency_incomplete = 55;
+}
+
+// A solitary point in a time-series collection of network behavior.
+message TimeSeriesPoint {
+  // Relative timestamp (in seconds) from the host's earliest observed event.
+  double timestamp_rel_sec = 1;
+
+  // Recorded metric value (units documented on each *_series field below).
+  double value = 2;
+
+  // Associated TPU VM (host).
+  string tpu_vm = 3;
+
+  // Qualified endpoint identifier ("<host>_<endpoint_id>") for the connection.
+  string endpoint_id = 4;
+}
+
+// Histogram of the latencies of one kind of Megascale event on one host.
+message LatencyDistribution {
+  // "h2d_dma", "d2h_dma" or "network_transport".
+  string kind = 1;
+
+  // Host the latencies were measured on.
+  string tpu_vm = 2;
+
+  int64 count = 3;
+  double min_ms = 4;
+  double max_ms = 5;
+
+  // Histogram of the latencies: bin_counts[i] latencies are in bin
+  // bin_indices[i], whose upper edge (in ms) is
+  // GrpcMetricsDatabase.latency_bin_upper_ms[bin_indices[i]]. Only non-empty
+  // bins are listed, in ascending index order. All hosts share the same bins,
+  // so histograms can be added up by bin index.
+  repeated int32 bin_indices = 6;
+  repeated int64 bin_counts = 7;
+
+  // Number of events omitted because their latency was <= 0 (e.g. clamped to 0
+  // by clock skew) or > 1 h (e.g. epoch timestamps when START was not traced).
+  // Does not count events missing the latency stat.
+  int64 dropped_count = 8;
+}
+
+// The top-level schema for storing all aggregated/parsed gRPC metrics results.
+message GrpcMetricsDatabase {
+  // Top prioritized straggler events by latency/impact.
+  repeated GrpcStraggler top_stragglers = 1;
+
+  // MegaScale chunk transfer latency (ms).
+  repeated TimeSeriesPoint chunk_latency_series = 2;
+  // Minimum observed TCP RTT (microseconds).
+  repeated TimeSeriesPoint tcp_min_rtt_series = 3;
+  // gRPC client-side call latency (ms).
+  repeated TimeSeriesPoint grpc_client_latency_series = 4;
+  // gRPC server-side call latency (ms).
+  repeated TimeSeriesPoint grpc_server_latency_series = 5;
+  // Cumulative TCP retransmitted packets (packets).
+  repeated TimeSeriesPoint tcp_packet_retx_series = 6;
+  // Cumulative TCP payload sent (bits).
+  repeated TimeSeriesPoint tcp_data_sent_series = 7;
+  // TCP socket pacing rate (bits/s).
+  repeated TimeSeriesPoint tcp_pacing_rate_series = 8;
+  // TCP estimated delivery rate (bits/s).
+  repeated TimeSeriesPoint tcp_delivery_rate_series = 9;
+  // TCP slow-start threshold, omitting TCP_INFINITE_SSTHRESH (packets).
+  repeated TimeSeriesPoint tcp_ssthresh_series = 10;
+  // Whether TCP delivery rate is application-limited (0 or 1).
+  repeated TimeSeriesPoint tcp_is_delivery_rate_app_limited_series = 11;
+  // Relative TCP stream offset or write byte offset (bits).
+  repeated TimeSeriesPoint tcp_byte_offset_series = 12;
+  // Unsent bytes queued in the TCP send buffer (bits).
+  repeated TimeSeriesPoint tcp_data_notsent_series = 13;
+  // Cumulative TCP spuriously retransmitted packets (packets).
+  repeated TimeSeriesPoint tcp_packet_spurious_retx_series = 14;
+  // Cumulative TCP packets delivered with ECN CE marks (packets).
+  repeated TimeSeriesPoint tcp_packet_delivered_ce_series = 15;
+  // TCP packet reordering metric (packets).
+  repeated TimeSeriesPoint tcp_reordering_series = 16;
+  // TCP recurring retransmission count (count).
+  repeated TimeSeriesPoint tcp_recurring_retrans_series = 17;
+  // Cumulative time TCP spent actively sending data (microseconds).
+  repeated TimeSeriesPoint tcp_busy_usec_series = 18;
+  // Cumulative time TCP was receive-window limited (microseconds).
+  repeated TimeSeriesPoint tcp_rwnd_limited_usec_series = 19;
+  // Cumulative time TCP was send-buffer limited (microseconds).
+  repeated TimeSeriesPoint tcp_sndbuf_limited_usec_series = 20;
+  // TCP congestion window size (packets).
+  repeated TimeSeriesPoint tcp_congestion_window_series = 21;
+  // Cumulative TCP packets sent (packets).
+  repeated TimeSeriesPoint tcp_packet_sent_series = 22;
+  // Cumulative TCP packets delivered (packets).
+  repeated TimeSeriesPoint tcp_packet_delivered_series = 23;
+
+  // Aggregate summary statistics (in ms).
+  double total_network_stall_ms = 24;
+  double total_compute_overlap_ms = 25;
+
+  // Legacy downsampling metadata (unused; kept for wire compatibility).
+  message DownsampledInfo {
+    option deprecated = true;
+
+    string tpu_vm = 1;
+
+    string series_name = 2;
+  }
+
+  // Legacy downsampling metadata (unused; kept for wire compatibility).
+  repeated DownsampledInfo downsampled_info = 26 [deprecated = true];
+
+  // Internal cross-host merge state mapping chunk_id to server latency (in ms);
+  // resolved and cleared when per-host databases are merged.
+  map<string, double> unmatched_server_latencies = 27;
+
+  // Filtered raw trace events serialized as JSON strings.
+  repeated string trace_events_json = 28;
+  // Number of gRPC RPCs by payload size in bytes (SendRpc `buffer_size`),
+  // summed over all hosts. Only first attempts are counted, so each RPC is
+  // counted once even if it is retried or hedged.
+  map<int64, int64> rpc_size_counts = 29;
+
+  // Latencies of H2D DMAs, D2H DMAs and network transfers, from the Megascale
+  // trace. One entry per host and kind.
+  repeated LatencyDistribution latency_distributions = 30;
+
+  // Shared upper bin edges (in ms) for all `latency_distributions`, indexed by
+  // `LatencyDistribution.bin_indices`.
+  repeated double latency_bin_upper_ms = 31;
+
+  // Field number 32 is skipped on purpose. It is set aside for the step time
+  // breakdown, which is not part of this message yet.
+
+  // Non-fatal warnings collected while converting the session (for example,
+  // hosts whose profile files could not be read).
+  repeated string warnings = 33;
+}

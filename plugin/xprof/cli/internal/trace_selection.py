@@ -62,6 +62,7 @@ TOOL_TRAITS: types.MappingProxyType[str, ToolTraits] = types.MappingProxyType({
     "create_events_db": ToolTraits(single_trace=True),
     "events_db_info": ToolTraits(single_trace=True),
     "events_db_top_ops": ToolTraits(single_trace=True),
+    "get_collective_stats": ToolTraits(combine="none"),
     "get_hlo_module_content": ToolTraits(combine="none"),
     "get_hlo_neighborhood": ToolTraits(combine="none"),
     "get_hlo_text": ToolTraits(combine="none"),

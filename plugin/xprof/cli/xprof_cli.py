@@ -132,6 +132,9 @@ events_db_info_tool = _LazyModuleProxy("xprof.cli.tools.events_db_info_tool")
 events_db_top_ops_tool = _LazyModuleProxy(
     "xprof.cli.tools.events_db_top_ops_tool"
 )
+get_collective_stats_tool = _LazyModuleProxy(
+    "xprof.cli.tools.get_collective_stats_tool"
+)
 get_hlo_stats_tool = _LazyModuleProxy("xprof.cli.tools.get_hlo_stats_tool")
 get_kernel_stats_tool = _LazyModuleProxy(
     "xprof.cli.tools.get_kernel_stats_tool"
@@ -224,7 +227,7 @@ def cli_main() -> dict[str, Any]:
     A dictionary of tool names to functions.
   """
   return {
-      # 48 Core Tools (Available in every build):
+      # 49 Core Tools (Available in every build):
       # keep-sorted start
       "aggregate_xplane_events": xplane_tools.aggregate_xplane_events,
       "analyze_async_overlap": analyze_async_overlap_tool.analyze_async_overlap,
@@ -250,6 +253,7 @@ def cli_main() -> dict[str, Any]:
       "events_db_info": events_db_info_tool.events_db_info,
       "events_db_top_ops": events_db_top_ops_tool.events_db_top_ops,
       "export_json": xprof_data.get_profile_summary,
+      "get_collective_stats": get_collective_stats_tool.get_collective_stats,
       "get_device_information": xprof_data.get_device_information,
       "get_device_time_attribution": _get_device_time_attribution,
       "get_graph_viewer": get_graph_viewer_tool.get_graph_viewer,
@@ -547,6 +551,7 @@ def _wrap_with_logdir(
           "dump_dir",
           "host_name",
           "host",
+          "filter",
       }:
         if isinstance(args_list[i], (int, float)):
           args_list[i] = str(args_list[i])
@@ -568,6 +573,7 @@ def _wrap_with_logdir(
         "dump_dir",
         "host_name",
         "host",
+        "filter",
     ):
       if k in kwargs and isinstance(kwargs[k], (int, float)):
         kwargs[k] = str(kwargs[k])

@@ -82,6 +82,20 @@ py_library(
 )
 
 py_library(
+    name = "get_collective_stats_tool",
+    srcs = ["get_collective_stats_tool.py"],
+    # type_checking = True,
+    visibility = ["//plugin/xprof:__subpackages__"],
+    deps = [
+        "//plugin/xprof/cli/internal:collective_skew",
+        "//plugin/xprof/cli/internal:collective_skew_xspace",
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal/oss:hlo_tools",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+    ],
+)
+
+py_library(
     name = "check_host_boundness_tool",
     srcs = ["check_host_boundness_tool.py"],
     # type_checking = True,

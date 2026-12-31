@@ -167,6 +167,19 @@
         </mat-menu>
       </div>
 
+      @if (justResolved(); as thread) {
+        <div class="comments-confirm" role="status">
+          <span class="comments-confirm-text">Annotation resolved.</span>
+          <button
+            mat-button
+            class="comments-cancel-btn comments-undo-resolve-btn"
+            type="button"
+            (click)="undoResolve(thread, $event)">
+            Undo
+          </button>
+        </div>
+      }
+
       @for (item of visibleCommentItems(); track item.thread.id) {
         @let thread = item.thread;
         <div
@@ -369,6 +382,13 @@
         <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
         <div class="comments-empty-title">No annotations yet</div>
         <div class="comments-muted">{{bookmarksEnabled() ? 'Select an event, draw a time range, or press B to bookmark.' : 'Select an event or draw a time range.'}}</div>
+        <button
+          mat-button
+          class="comments-cancel-btn comments-start-btn"
+          type="button"
+          (click)="focusComposer()">
+          {{anchor() ? 'Annotate current selection' : 'Annotate current view'}}
+        </button>
       </div>
     }
   }

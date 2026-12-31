@@ -1567,6 +1567,21 @@ export class CommentsPanel implements OnInit {
     source: this.sessionId,
     computation: () => undefined,
   });
+  /** ID of the thread that was resolved last. */
+  private readonly resolvedId = linkedSignal<number | undefined>(() => {
+    this.sessionId();
+    this.revision();
+    this.filter();
+    this.sort();
+    this.searchText();
+    return undefined;
+  });
+  /** The thread that just left the open threads because it was resolved. */
+  protected readonly justResolved = computed(() =>
+    this.filter() === 'open'
+      ? this.comments().find((c) => c.id === this.resolvedId() && c.resolved)
+      : undefined,
+  );
   /** ID of the thread that `locateOutcome` is about. */
   protected readonly locatedId = linkedSignal<number | undefined>(() => {
     this.sessionId();
@@ -2008,6 +2023,7 @@ export class CommentsPanel implements OnInit {
     threads: readonly CommentThread[],
     saveFailed: boolean,
   ): void {
+    this.resolvedId.set(undefined);
     this.comments.set(threads);
     this.saveFailed.set(saveFailed);
   }
@@ -2162,6 +2178,7 @@ export class CommentsPanel implements OnInit {
   protected locate(thread: CommentThread): void {
     const anchor = getThreadAnchor(thread);
     if (!anchor) return;
+    this.resolvedId.set(undefined);
     this.locatedId.set(thread.id);
     this.locateAnnotation.emit(anchor);
   }
@@ -2212,13 +2229,39 @@ export class CommentsPanel implements OnInit {
         ? {anchor, resolved: nextResolved}
         : undefined;
     this.commitComments(updated, {resolvedAnchor});
+    if (nextResolved) {
+      this.resolvedId.set(thread.id);
+    }
     if (resolvedAnchor) {
       this.resolveAnnotation.emit(resolvedAnchor);
     }
     if (hadFocus) this.focusAfterThreadLeft(index);
   }
 
+  protected undoResolve(thread: CommentThread, event: Event): void {
+    const button = event.currentTarget;
+    const hadFocus =
+      button instanceof HTMLElement && button.contains(document.activeElement);
+    this.toggleResolve(thread, event);
+    // Only move focus when the disappearing Undo button held focus, so
+    // clicking Undo while typing in the composer does not steal focus.
+    if (hadFocus) {
+      this.focusAfterThreadLeft(
+        this.visibleComments().findIndex((c) => c.id === thread.id),
+      );
+    }
+  }
+
+  protected focusComposer(): void {
+    if (this.canReanchorDraft()) {
+      this.reanchorDraft();
+      return;
+    }
+    this.composerInput()?.nativeElement.focus();
+  }
+
   protected startDelete(thread: CommentThread): void {
+    this.resolvedId.set(undefined);
     this.locatedId.set(undefined);
     if (this.editingId() === thread.id) this.cancelEditNote();
     this.deletingId.set(thread.id);
@@ -2244,6 +2287,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected startReply(threadId: number): void {
+    this.resolvedId.set(undefined);
     this.locatedId.set(undefined);
     this.cancelEditNote();
     this.replyingId.set(threadId);
@@ -2273,6 +2317,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected startEditNote(thread: CommentThread): void {
+    this.resolvedId.set(undefined);
     this.locatedId.set(undefined);
     this.closeReplyBox();
     this.deletingId.set(undefined);
@@ -2441,6 +2486,7 @@ export class CommentsPanel implements OnInit {
     // Threads beyond the limit are dropped here, not only from storage, so
     // that the panel never shows a thread that is not stored.
     const kept = trimStoredThreads(updated);
+    this.resolvedId.set(undefined);
     this.comments.set(kept);
     const saveFailed = !saveStoredComments(this.sessionId(), kept);
     this.saveFailed.set(saveFailed);

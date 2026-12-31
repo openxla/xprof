@@ -101,6 +101,9 @@ cc_test(
 cc_library(
     name = "tpu_component",
     hdrs = ["tpu_component.h"],
+    visibility = [
+        ":__subpackages__",
+    ],
 )
 
 cc_library(

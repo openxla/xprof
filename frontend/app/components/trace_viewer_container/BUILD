@@ -16,6 +16,7 @@ xprof_ng_module(
     name = "comments_panel",
     srcs = [
         "button_keyboard_activation.ts",
+        "comments_json_codec.ts",
         "comments_panel.ts",
         "comments_store.ts",
         "comments_validation.ts",

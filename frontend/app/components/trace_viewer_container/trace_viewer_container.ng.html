@@ -394,6 +394,25 @@
                   <div class="split-area-inner">
                     <ng-template #hloMiniGraphTemplate>
                       <div class="hlo-mini-graph-section" data-test-id="hlo-mini-graph">
+                        @if (miniGraph) {
+                          <div
+                            class="hlo-mini-graph-nav-bar"
+                            [class.empty]="!canGoBackMiniGraph && !miniGraphHistoryStatus">
+                            @if (canGoBackMiniGraph) {
+                              <button
+                                type="button"
+                                xprofButtonKeyboardActivation
+                                class="hlo-mini-graph-back-btn"
+                                (click)="onMiniGraphBackClick()"
+                                matTooltip="Return to previous HLO mini graph op"
+                                aria-label="Back to previous mini graph op">
+                                <mat-icon aria-hidden="true">arrow_back</mat-icon>
+                                <span>Back</span>
+                              </button>
+                            }
+                            <span class="hlo-mini-graph-nav-status" role="status">{{miniGraphHistoryStatus}}</span>
+                          </div>
+                        }
                         <div *ngIf="miniGraph" class="hlo-mini-graph-header" aria-hidden="true">
                           <span class="hlo-mini-graph-col-label">Operands</span>
                           <span class="hlo-mini-graph-col-label">Selected</span>
@@ -449,7 +468,7 @@
                             (keydown)="onMiniGraphNodeKeydown($event, node)"
                             (mouseenter)="onMiniGraphNodeHover(node)"
                             (mouseleave)="onMiniGraphNodeHover()"
-                            (focus)="onMiniGraphNodeFocus(node)"
+                            (focus)="onMiniGraphNodeFocus(node, $event)"
                             (blur)="onMiniGraphNodeFocus()"
                             [matTooltip]="node.tooltip"
                             role="button"

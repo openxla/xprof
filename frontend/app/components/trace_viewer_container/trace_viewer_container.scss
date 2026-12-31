@@ -1909,11 +1909,52 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         inset: 4px 4px auto auto;
       }
 
+      .hlo-mini-graph-nav-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 4px;
+        font-size: 11px;
+
+        &.empty {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          margin: 0;
+          overflow: hidden;
+          clip-path: inset(50%);
+          pointer-events: none;
+        }
+      }
+
+      .hlo-mini-graph-back-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 1px 6px;
+        border: 1px solid var(--mat-sys-outline-variant, #dadce0);
+        border-radius: 4px;
+        background: #fff;
+        color: #3c4043;
+        font-size: 11px;
+        cursor: pointer;
+
+        mat-icon {
+          font-size: 14px;
+          width: 14px;
+          height: 14px;
+        }
+      }
+
+      .hlo-mini-graph-nav-status {
+        color: #b06000;
+        font-size: 11px;
+      }
+
       // Shared minimum width keeps the 3-column HTML header aligned with the
       // 3-column SVG viewBox layout in `hlo_mini_graph.ts` and enables
       // horizontal scrolling inside narrow drawers.
       $mini-graph-min-width: 340px;
-
       .hlo-mini-graph-header {
         display: grid;
         grid-template-columns: repeat(3, 1fr);

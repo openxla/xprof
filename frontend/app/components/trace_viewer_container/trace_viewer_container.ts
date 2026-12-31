@@ -3828,6 +3828,15 @@ export class TraceViewerContainer
           json[key] = val;
         }
       }
+      if (
+        (event.rawEvent['ph'] === 'b' || event.rawEvent['ph'] === 'e') &&
+        event.rawEvent['dur'] == null &&
+        typeof event.dur === 'number' &&
+        Number.isFinite(event.dur)
+      ) {
+        const {value, unit} = splitTimeUs(event.dur);
+        json[`dur (${unit})`] = value;
+      }
       return json;
     }
     // Uses the field names and order of the backend response. Fields that are

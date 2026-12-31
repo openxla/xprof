@@ -461,7 +461,11 @@ export function resolveStackTrace(
 }
 
 /** A trace event of a backend response, as is. */
-export type RawTraceEvent = SelectedEvent & {[key: string]: unknown};
+export type RawTraceEvent = Omit<SelectedEvent, 'dur' | 'name'> & {
+  dur?: number;
+  name?: string;
+  [key: string]: unknown;
+};
 
 /**
  * The backend event details fetched for a hovered or selected event.
@@ -495,9 +499,64 @@ export interface EventDetails {
   stackTrace?: string;
 }
 
+function hasRoundedId(event: RawTraceEvent): boolean {
+  const id = event['id'];
+  return typeof id === 'number' && !Number.isSafeInteger(id);
+}
+
+function asyncNamesMatch(
+  a: string | undefined,
+  b: string | undefined,
+): boolean {
+  return a === undefined || b === undefined || a === b;
+}
+
+function hasMatchingAsyncKey(
+  candidate: RawTraceEvent,
+  reference: RawTraceEvent,
+): boolean {
+  if (candidate.pid !== reference.pid) {
+    return false;
+  }
+  // `JSON.parse` rounds 64-bit ids above `Number.MAX_SAFE_INTEGER`, so two
+  // different slices can have the same id here. Do not guess between them.
+  if (hasRoundedId(candidate) || hasRoundedId(reference)) {
+    return false;
+  }
+  if (
+    (reference['id'] !== undefined || candidate['id'] !== undefined) &&
+    candidate['id'] !== reference['id']
+  ) {
+    return false;
+  }
+  return (
+    (reference['cat'] === undefined && candidate['cat'] === undefined) ||
+    candidate['cat'] === reference['cat']
+  );
+}
+
 /**
- * Parses an event details response. Returns undefined if the response has no
- * complete (`ph: 'X'`) event with args.
+ * Returns the details of an async record that stands for its whole slice. Such
+ * records often carry a placeholder `dur: 0`; omit it so callers preserve the
+ * known slice duration from WASM.
+ */
+function getStandaloneAsyncDetails(
+  event: RawTraceEvent,
+  stackFrames: {[id: string]: StackFrame} | undefined,
+): EventDetails | undefined {
+  if (!event.args) {
+    return undefined;
+  }
+  const rawEvent: RawTraceEvent =
+    event.dur === 0 ? (({dur: _unusedDur, ...rest}) => rest)(event) : event;
+  return {rawEvent, stackTrace: resolveStackTrace(event.sf, stackFrames)};
+}
+
+/**
+ * Parses an event details response. Supports complete (`ph: 'X'`) events as
+ * well as async events: a `ph: 'b'`/`'e'` pair, or a `ph: 'b'` or `ph: 'e'`
+ * record on its own. Returns undefined if the response has no matching event
+ * with args.
  */
 export function parseEventDetails(
   data: {
@@ -513,14 +572,80 @@ export function parseEventDetails(
   // a single event details object instead of returning an entire Catapult
   // TraceData array where the slice event is implicitly assumed to be the
   // last element.
-  const rawEvent = traceEvents[traceEvents.length - 1];
-  if (rawEvent.ph !== 'X' || !rawEvent.args) {
-    return undefined;
+  const lastEvent = traceEvents[traceEvents.length - 1];
+  if (lastEvent.ph === 'X') {
+    if (!lastEvent.args) {
+      return undefined;
+    }
+    return {
+      rawEvent: lastEvent,
+      stackTrace: resolveStackTrace(lastEvent.sf, data?.stackFrames),
+    };
   }
-  return {
-    rawEvent,
-    stackTrace: resolveStackTrace(rawEvent.sf, data?.stackFrames),
-  };
+  if (lastEvent.ph === 'b') {
+    return getStandaloneAsyncDetails(lastEvent, data?.stackFrames);
+  }
+  if (lastEvent.ph === 'e') {
+    let beginEvent: RawTraceEvent | undefined;
+    const pendingEndNames: Array<string | undefined> = [];
+    for (let i = traceEvents.length - 2; i >= 0; i--) {
+      const candidate = traceEvents[i];
+      if (!hasMatchingAsyncKey(candidate, lastEvent)) {
+        continue;
+      }
+      if (candidate.ph === 'e') {
+        if (asyncNamesMatch(candidate.name, lastEvent.name)) {
+          pendingEndNames.push(candidate.name);
+        }
+      } else if (candidate.ph === 'b') {
+        if (pendingEndNames.length > 0) {
+          if (
+            asyncNamesMatch(
+              candidate.name,
+              pendingEndNames[pendingEndNames.length - 1],
+            )
+          ) {
+            pendingEndNames.pop();
+          }
+        } else if (asyncNamesMatch(candidate.name, lastEvent.name)) {
+          beginEvent = candidate;
+          break;
+        }
+      }
+    }
+    if (!beginEvent) {
+      // A lookup of a single event returns only the end record of a slice.
+      return getStandaloneAsyncDetails(lastEvent, data?.stackFrames);
+    }
+    if (!beginEvent.args && !lastEvent.args) {
+      return undefined;
+    }
+    const derivedDur =
+      typeof beginEvent.ts === 'number' &&
+      Number.isFinite(beginEvent.ts) &&
+      typeof lastEvent.ts === 'number' &&
+      Number.isFinite(lastEvent.ts) &&
+      lastEvent.ts >= beginEvent.ts
+        ? lastEvent.ts - beginEvent.ts
+        : undefined;
+    const {dur: _beginDur, ...beginBase} = beginEvent;
+    const mergedArgs = !lastEvent.args
+      ? beginEvent.args
+      : !beginEvent.args || Object.keys(lastEvent.args).length > 0
+        ? {...lastEvent.args, ...beginEvent.args}
+        : beginEvent.args;
+    const rawEvent: RawTraceEvent = {
+      ...beginBase,
+      ...(derivedDur !== undefined ? {dur: derivedDur} : {}),
+      ...(mergedArgs !== undefined ? {args: mergedArgs} : {}),
+    };
+    const sf = beginEvent.sf ?? lastEvent.sf;
+    return {
+      rawEvent,
+      stackTrace: resolveStackTrace(sf, data?.stackFrames),
+    };
+  }
+  return undefined;
 }
 
 /**

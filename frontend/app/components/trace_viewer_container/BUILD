@@ -47,6 +47,7 @@ xprof_ng_module(
         "feature_onboarding_tour.ts",
         "hlo_mini_graph.ts",
         "hlo_pretty_printer.ts",
+        "multi_select_occurrences.ts",
         "right_side_panel_rail.ts",
         "selected_event_occurrence.ts",
         "trace_undo_stack.ts",
@@ -57,11 +58,13 @@ xprof_ng_module(
         ":duration_histogram_css",
         ":empty_drawer_state_css",
         ":feature_onboarding_tour_css",
+        ":multi_select_occurrences_css",
         ":right_side_panel_rail_css",
         ":trace_viewer_container_css",
         "duration_histogram.ng.html",
         "empty_drawer_state.ng.html",
         "feature_onboarding_tour.ng.html",
+        "multi_select_occurrences.ng.html",
         "right_side_panel_rail.ng.html",
         "trace_viewer_container.ng.html",
     ],
@@ -120,6 +123,12 @@ sass_binary(
     name = "feature_onboarding_tour_css",
     src = "feature_onboarding_tour.scss",
     # stack = True,
+    sourcemap = False,
+)
+
+sass_binary(
+    name = "multi_select_occurrences_css",
+    src = "multi_select_occurrences.scss",
     sourcemap = False,
 )
 

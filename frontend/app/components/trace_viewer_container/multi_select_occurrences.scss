@@ -1,0 +1,53 @@
+:host {
+  display: block;
+  min-width: 0;
+  color: var(--mat-sys-on-surface);
+  font-size: 12px;
+}
+
+.occurrences-caption {
+  margin-bottom: 4px;
+  color: var(--mat-sys-on-surface-variant);
+}
+
+// A long list scrolls on its own, so that the rows below stay within reach.
+.occurrences-list {
+  // Confines the z-index of the sticky header row to the list.
+  isolation: isolate;
+  max-height: 216px;
+  overflow: auto;
+}
+
+// The colors come from the system tokens instead of the table theme, so that
+// the list follows the light and the dark theme like the rest of the drawer.
+.occurrences-table {
+  background: transparent;
+
+  tr {
+    height: 24px;
+    color: inherit;
+  }
+
+  th,
+  td {
+    padding: 0 12px;
+    border-bottom: none;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  th {
+    background: var(--mat-sys-surface-container);
+    font-weight: bold;
+  }
+}
+
+.occurrence-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--mat-sys-primary);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}

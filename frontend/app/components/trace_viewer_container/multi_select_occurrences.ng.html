@@ -1,0 +1,39 @@
+@if (rows().length) {
+  @if (caption(); as caption) {
+    <div class="occurrences-caption">{{ caption }}</div>
+  }
+  <div class="occurrences-list">
+    <table
+      mat-table
+      class="occurrences-table"
+      [attr.aria-label]="label()"
+      [dataSource]="rows()">
+      <ng-container matColumnDef="start">
+        <th mat-header-cell *matHeaderCellDef>Start</th>
+        <td mat-cell *matCellDef="let row">
+          <button
+            type="button"
+            class="occurrence-link"
+            [attr.aria-label]="'Go to the occurrence at ' + row.start"
+            (click)="occurrenceSelected.emit(row.occurrence)">
+            {{ row.start }}
+          </button>
+        </td>
+      </ng-container>
+      <ng-container matColumnDef="duration">
+        <th mat-header-cell *matHeaderCellDef>Duration</th>
+        <td mat-cell *matCellDef="let row">{{ row.duration }}</td>
+      </ng-container>
+      <ng-container matColumnDef="selfTime">
+        <th mat-header-cell *matHeaderCellDef>Self Time</th>
+        <td mat-cell *matCellDef="let row">{{ row.selfTime }}</td>
+      </ng-container>
+      <ng-container matColumnDef="track">
+        <th mat-header-cell *matHeaderCellDef>Track</th>
+        <td mat-cell *matCellDef="let row">{{ row.track }}</td>
+      </ng-container>
+      <tr mat-header-row *matHeaderRowDef="columns; sticky: true"></tr>
+      <tr mat-row *matRowDef="let row; columns: columns"></tr>
+    </table>
+  </div>
+}

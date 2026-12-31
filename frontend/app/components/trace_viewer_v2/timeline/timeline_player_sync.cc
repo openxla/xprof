@@ -118,15 +118,18 @@ void Timeline::DrawTimelinePlayerSync() {
         double y_ratio =
             value_range == 0 ? 0 : kCounterTrackHeight / value_range;
 
-        Pixel group_y = tracks_start_screen_pos_.y + group_offsets_[idx];
+        Pixel group_y = tracks_start_screen_pos_.y + group_offsets_[idx] +
+                        GroupStickyOffset(idx);
         Pixel y_base = group_y + kCounterTrackHeight;
 
         Pixel counter_y = y_base - (val - counter.min_value) * y_ratio;
         // Match DrawCounterTrack minimum 1px height
         counter_y = std::min(counter_y, y_base - 1.0f);
 
-        if (group_y > ruler_screen_y_ + kRulerHeight &&
-            group_y < timeline_area.Max.y) {
+        const Pixel min_group_y = IsGroupPinned(idx)
+                                      ? ruler_screen_y_ + kRulerHeight
+                                      : StickyBandBottom();
+        if (group_y > min_group_y && group_y < timeline_area.Max.y) {
           const Pixel px_per_time = px_per_time_unit();
           Pixel x = TimeToScreenX(current_play_time_, timeline_area.Min.x,
                                   px_per_time);

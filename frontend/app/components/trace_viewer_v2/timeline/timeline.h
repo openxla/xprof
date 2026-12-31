@@ -2918,6 +2918,35 @@ class Timeline {
   Pixel StickyBandHeight() const {
     return sticky_offset_ > 0.0f ? PinnedSectionHeight() : 0.0f;
   }
+  // Screen Y of the bottom edge of the sticky band, or of the ruler while the
+  // Pinned section is not sticky.
+  Pixel StickyBandBottom() const {
+    return ruler_screen_y_ + kRulerHeight + StickyBandHeight();
+  }
+  // Offset of a group from its position in the scrolled layout.
+  Pixel GroupStickyOffset(int group_index) const {
+    return IsGroupPinned(group_index) ? sticky_offset_ : 0.0f;
+  }
+  // Screen Y of the center of a level's row in a track area starting at
+  // `tracks_y`.
+  Pixel LevelScreenY(int level, Pixel tracks_y) const {
+    return tracks_y + visible_level_offsets_[level] +
+           (IsLevelPinned(level) ? sticky_offset_ : 0.0f);
+  }
+  // Whether an `All`-section level's row centered at `screen_y` is scrolled
+  // underneath the sticky band. Rows in the `Hidden` section sit above
+  // `header_all_offset_` and exit upward at the ruler instead.
+  bool IsLevelUnderStickyBand(int level, Pixel screen_y) const {
+    return sticky_offset_ > 0.0f && !IsLevelPinned(level) && level >= 0 &&
+           static_cast<size_t>(level) < visible_level_offsets_.size() &&
+           visible_level_offsets_[level] >= header_all_offset_ &&
+           screen_y < StickyBandBottom();
+  }
+  // Limits `selection_rect` to the part in which the rows of a group are on
+  // screen: the sticky band for pinned groups, the area below it for others.
+  // Returns nullopt if there is none.
+  std::optional<ImRect> VisibleSelectionRect(
+      int group_index, const ImRect& selection_rect) const;
   // Draws the rows `flattened_groups_[begin, end)` that intersect the vertical
   // span [view_top, view_top + view_height) of the track area. Returns true if
   // the layout changed.

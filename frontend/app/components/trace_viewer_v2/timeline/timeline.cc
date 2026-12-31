@@ -5915,7 +5915,9 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
 void Timeline::HandleCollapseExpandAllClick(const Group* header_group,
                                             int header_id, bool target_expanded,
                                             bool& section_expanded) {
-  const Pixel scroll_y = ImGui::GetScrollY();
+  // The rows of a sticky Pinned section are drawn as if scrolled to its top.
+  const Pixel scroll_y = ImGui::GetScrollY() -
+                         (header_id == kPinnedHeaderId ? sticky_offset_ : 0.0f);
   const Pixel viewport_bottom = scroll_y + ImGui::GetWindowHeight();
   std::vector<int> section_processes;
   auto it = absl::c_find(flattened_groups_, header_group);
@@ -7916,19 +7918,19 @@ void Timeline::FindNearestEventEdge(Microseconds time, Microseconds threshold,
       continue;
     }
 
-    // Determine the bottom edge of this group by finding the next visible group
-    Pixel group_bottom_offset = group_offsets_.back();
-    for (int next_visible_group = group_index + 1;
-         next_visible_group < group_visible_.size(); ++next_visible_group) {
-      if (group_visible_[next_visible_group]) {
-        group_bottom_offset = group_offsets_[next_visible_group];
-        break;
-      }
+    // Only the pinned rows are under a pointer in the sticky band.
+    if (sticky_offset_ > 0.0f &&
+        IsGroupPinned(group_index) != (mouse_pos.y < StickyBandBottom())) {
+      continue;
     }
+    const Pixel sticky_offset = GroupStickyOffset(group_index);
+    const Pixel group_bottom_offset =
+        GetGroupBottom(&timeline_data_.groups[group_index]);
 
-    Pixel group_top_y =
-        tracks_start_screen_pos_.y + group_offsets_[group_index];
-    Pixel group_bottom_y = tracks_start_screen_pos_.y + group_bottom_offset;
+    Pixel group_top_y = tracks_start_screen_pos_.y +
+                        group_offsets_[group_index] + sticky_offset;
+    Pixel group_bottom_y =
+        tracks_start_screen_pos_.y + group_bottom_offset + sticky_offset;
 
     bool is_group_hovered =
         mouse_pos.y >= group_top_y && mouse_pos.y <= group_bottom_y;
@@ -7957,17 +7959,20 @@ void Timeline::FindNearestEventEdge(Microseconds time, Microseconds threshold,
     }
 
     const int total_levels = timeline_data_.total_levels();
+    const Pixel visible_top =
+        current_scroll_y +
+        (IsGroupPinned(group_index) ? 0.0f : StickyBandHeight());
     for (int level = group.start_level; level < next_group_start_level;
          ++level) {
       if (level >= total_levels || level >= visible_level_offsets_.size()) {
         continue;
       }
 
-      Pixel y_center = visible_level_offsets_[level];
+      Pixel y_center = visible_level_offsets_[level] + sticky_offset;
       Pixel y_top = y_center - kEventHeight * 0.5f;
       Pixel y_bottom = y_center + kEventHeight * 0.5f;
 
-      if (y_bottom < current_scroll_y ||
+      if (y_bottom <= visible_top ||
           y_top > current_scroll_y + window_height) {
         continue;
       }
@@ -9490,10 +9495,19 @@ void Timeline::DrawSingleFlow(const FlowLine& flow, Pixel timeline_x_start,
     return;
   }
 
-  const Pixel start_y =
-      timeline_y_start + visible_level_offsets_[flow.source_level];
-  const Pixel end_y =
-      timeline_y_start + visible_level_offsets_[flow.target_level];
+  Pixel start_y = LevelScreenY(flow.source_level, timeline_y_start);
+  Pixel end_y = LevelScreenY(flow.target_level, timeline_y_start);
+  // A flow between a pinned row and a row underneath the sticky band ends at
+  // the band's edge, so it does not point at another pinned row.
+  const bool source_occluded =
+      IsLevelUnderStickyBand(flow.source_level, start_y);
+  const bool target_occluded = IsLevelUnderStickyBand(flow.target_level, end_y);
+  if (source_occluded && IsLevelPinned(flow.target_level)) {
+    start_y = StickyBandBottom();
+  }
+  if (target_occluded && IsLevelPinned(flow.source_level)) {
+    end_y = StickyBandBottom();
+  }
 
   const Pixel timeline_x_end = timeline_x_start + timeline_width;
   const Pixel start_x =
@@ -9501,10 +9515,10 @@ void Timeline::DrawSingleFlow(const FlowLine& flow, Pixel timeline_x_start,
   const Pixel end_x =
       TimeToScreenX(flow.target_ts, timeline_x_start, px_per_time);
 
-  const bool source_visible =
-      start_x >= timeline_x_start && start_x <= timeline_x_end;
+  const bool source_visible = !source_occluded && start_x >= timeline_x_start &&
+                              start_x <= timeline_x_end;
   const bool target_visible =
-      end_x >= timeline_x_start && end_x <= timeline_x_end;
+      !target_occluded && end_x >= timeline_x_start && end_x <= timeline_x_end;
 
   const Pixel clamped_start_x =
       std::clamp(start_x, timeline_x_start, timeline_x_end);
@@ -9578,7 +9592,8 @@ void Timeline::DrawFlows(Pixel timeline_width, Pixel timeline_y_start) {
   // Clip to the current window ("Tracks") to avoid drawing outside the timeline
   // area.
   const ImVec2 window_pos = ImGui::GetWindowPos();
-  const ImVec2 clip_min = ImVec2(window_pos.x + label_width_, window_pos.y);
+  const ImVec2 clip_min =
+      ImVec2(window_pos.x + label_width_, ruler_screen_y_ + kRulerHeight);
   const ImVec2 clip_max = ImVec2(window_pos.x + ImGui::GetWindowWidth(),
                                  window_pos.y + ImGui::GetWindowHeight());
   draw_list->PushClipRect(clip_min, clip_max,
@@ -9592,21 +9607,68 @@ void Timeline::DrawFlows(Pixel timeline_width, Pixel timeline_y_start) {
     return;
   }
 
+  // While the Pinned section is sticky, flows between scrolling rows stay
+  // clipped below the sticky band (channel 0), while flows touching pinned rows
+  // clip at the ruler bottom (channel 1). Collecting each kind in its own
+  // channel keeps the number of draw commands constant if the kinds alternate.
+  const bool is_sticky = sticky_offset_ > 0.0f;
+  const ImVec2 unpinned_clip_min(clip_min.x,
+                                 is_sticky ? StickyBandBottom() : clip_min.y);
+  int active_channel = 0;
+  if (is_sticky) {
+    draw_list->ChannelsSplit(2);
+    draw_list->PushClipRect(unpinned_clip_min, clip_max,
+                            /*intersect_with_current_clip_rect=*/true);
+  }
+
+  auto draw_flow = [&](const FlowLine& flow) {
+    if (flow.source_level >= visible_level_offsets_.size() ||
+        flow.target_level >= visible_level_offsets_.size()) {
+      return;
+    }
+    const Microseconds flow_min_ts = std::min(flow.source_ts, flow.target_ts);
+    const Microseconds flow_max_ts = std::max(flow.source_ts, flow.target_ts);
+    if (flow_max_ts < visible_range().start() ||
+        flow_min_ts > visible_range().end()) {
+      return;
+    }
+    if (is_sticky) {
+      const int target_channel = (IsLevelPinned(flow.source_level) ||
+                                  IsLevelPinned(flow.target_level))
+                                     ? 1
+                                     : 0;
+      if (target_channel != active_channel) {
+        if (active_channel == 0) {
+          draw_list->PopClipRect();
+        }
+        draw_list->ChannelsSetCurrent(target_channel);
+        if (target_channel == 0) {
+          draw_list->PushClipRect(unpinned_clip_min, clip_max,
+                                  /*intersect_with_current_clip_rect=*/true);
+        }
+        active_channel = target_channel;
+      }
+    }
+    DrawSingleFlow(flow, timeline_x_start, timeline_width, timeline_y_start,
+                   px_per_time, draw_list);
+  };
+
   if (has_selected_event) {
-    ForEachFlowLineForEvent(
-        timeline_data_, selected_event_index_, [&](const FlowLine& flow) {
-          DrawSingleFlow(flow, timeline_x_start, timeline_width,
-                         timeline_y_start, px_per_time, draw_list);
-        });
+    ForEachFlowLineForEvent(timeline_data_, selected_event_index_, draw_flow);
   } else {
     for (const auto& flow : timeline_data_.flow_lines) {
       if (visible_flow_categories_.contains(static_cast<int>(flow.category))) {
-        DrawSingleFlow(flow, timeline_x_start, timeline_width, timeline_y_start,
-                       px_per_time, draw_list);
+        draw_flow(flow);
       }
     }
   }
 
+  if (is_sticky) {
+    if (active_channel == 0) {
+      draw_list->PopClipRect();
+    }
+    draw_list->ChannelsMerge();
+  }
   draw_list->PopClipRect();
 }
 
@@ -9633,7 +9695,7 @@ void Timeline::DrawDependencyArrow(int from_event, int to_event, ImU32 color,
         .left = TimeToScreenX(start_time, timeline_x_start, px_per_time),
         .right = TimeToScreenX(start_time + timeline_data_.EntryTotalUs(event),
                                timeline_x_start, px_per_time),
-        .row_y = timeline_y_start + visible_level_offsets_[level]};
+        .row_y = LevelScreenY(level, timeline_y_start)};
   };
   // Operand arrows arrive at the selected event from above the rows, consumer
   // arrows leave it below them.
@@ -9684,11 +9746,16 @@ void Timeline::DrawDependencyArrows(Pixel timeline_width,
 
   const Pixel timeline_x_start = ImGui::GetItemRectMin().x + label_width_;
   // Drawn onto the SelectionOverlay window draw list so ImGui hover tooltips
-  // stay on top, clipped below the sticky ruler.
+  // stay on top, clipped below the sticky ruler and, unless the selected
+  // event's track is pinned (the arrows stay on that track), below the sticky
+  // Pinned section.
   ImDrawList* const draw_list = ImGui::GetWindowDrawList();
   const ImVec2 window_pos = ImGui::GetWindowPos();
+  const bool is_pinned =
+      IsLevelPinned(timeline_data_.GetEntryLevelSafe(selected_event_index_));
   const Pixel clip_top =
-      std::max(window_pos.y, ruler_screen_y_ + kRulerHeight);
+      std::max(window_pos.y,
+               is_pinned ? ruler_screen_y_ + kRulerHeight : StickyBandBottom());
   draw_list->PushClipRect(ImVec2(window_pos.x + label_width_, clip_top),
                           ImVec2(window_pos.x + ImGui::GetWindowWidth(),
                                  window_pos.y + ImGui::GetWindowHeight()),
@@ -10762,6 +10829,7 @@ void Timeline::ProcessPendingScroll() {
       ClearPendingTrackMoves();
   Pixel y_top = 0.0f;
   Pixel y_bottom = 0.0f;
+  bool is_pinned = false;
   if (event_index_to_scroll_to_ >= 0 &&
       static_cast<size_t>(event_index_to_scroll_to_) <
           timeline_data_.total_events()) {
@@ -10774,6 +10842,7 @@ void Timeline::ProcessPendingScroll() {
     const Pixel y_center = visible_level_offsets_[level];
     y_top = y_center - kEventHeight * 0.5f;
     y_bottom = y_center + kEventHeight * 0.5f;
+    is_pinned = IsLevelPinned(level);
   } else if (group_index_to_scroll_to_ >= 0 &&
              static_cast<size_t>(group_index_to_scroll_to_) <
                  timeline_data_.groups.size()) {
@@ -10784,6 +10853,7 @@ void Timeline::ProcessPendingScroll() {
     }
     y_top = group_offsets_[group_idx];
     y_bottom = y_top + group_heights_[group_idx];
+    is_pinned = IsGroupPinned(group_index_to_scroll_to_);
   } else {
     event_index_to_scroll_to_ = -1;
     group_index_to_scroll_to_ = -1;
@@ -10796,16 +10866,26 @@ void Timeline::ProcessPendingScroll() {
   // Default target scroll position is current scroll position.
   Pixel target_scroll_y = current_scroll_y;
 
+  // While the Pinned section can stick to the top of the viewport, its rows
+  // never scroll out above it, and the rows after it have to clear it.
+  const bool can_stick = CanStickPinnedSection(window_height);
+  const bool is_docked =
+      is_pinned && can_stick && current_scroll_y > header_pinned_offset_;
+  const Pixel top_inset = can_stick && !is_pinned && y_top >= header_all_offset_
+                              ? PinnedSectionHeight()
+                              : 0.0f;
+
   // Check if the event is already fully visible.
-  bool is_fully_visible = (y_top >= current_scroll_y) &&
-                          (y_bottom <= current_scroll_y + window_height);
+  bool is_fully_visible =
+      is_docked || ((y_top >= current_scroll_y + top_inset) &&
+                    (y_bottom <= current_scroll_y + window_height));
 
   if (is_fully_visible) {
     // Event is fully visible, no need to scroll.
-  } else if (y_top < current_scroll_y) {
+  } else if (y_top < current_scroll_y + top_inset) {
     // Case A: Event is above the current viewport, scroll up until top is
     // visible.
-    target_scroll_y = y_top;
+    target_scroll_y = y_top - top_inset;
   } else if (y_bottom > current_scroll_y + window_height) {
     // Case B: Event is below the current viewport, scroll down until bottom
     // is visible.
@@ -11950,6 +12030,8 @@ void Timeline::ForEachActiveTrackForFetch(
   const Pixel margin = include_vertical_margin ? win_h : 0.0f;
   const Pixel min_y = std::max(0.0f, last_scroll_y_ - margin);
   const Pixel max_y = last_scroll_y_ + win_h + margin;
+  const Pixel pinned_sticky_offset =
+      ComputeStickyOffset(last_scroll_y_, last_tracks_window_height_);
 
   bool any_emitted = false;
   auto visit_group_tracks = [&](size_t group_idx) -> bool {
@@ -12002,8 +12084,11 @@ void Timeline::ForEachActiveTrackForFetch(
     if (i < group_visible_.size() && !group_visible_[i]) {
       continue;
     }
-    const Pixel top = GetGroupTop(&g);
-    const Pixel bottom = GetGroupBottom(&g);
+    // Sticky pinned tracks stay in view wherever the user scrolls.
+    const Pixel sticky_offset =
+        IsGroupPinned(static_cast<int>(i)) ? pinned_sticky_offset : 0.0f;
+    const Pixel top = GetGroupTop(&g) + sticky_offset;
+    const Pixel bottom = GetGroupBottom(&g) + sticky_offset;
     if (bottom < min_y || top > max_y) {
       continue;
     }
@@ -12582,7 +12667,25 @@ void Timeline::NavigateToPrevSearchResult() {
   if (redraw_callback_) redraw_callback_();
 }
 
-void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
+std::optional<ImRect> Timeline::VisibleSelectionRect(
+    int group_index, const ImRect& selection_rect) const {
+  if (sticky_offset_ <= 0.0f) return selection_rect;
+  const Pixel band_bottom = StickyBandBottom();
+  ImRect visible_rect = selection_rect;
+  if (IsGroupPinned(group_index)) {
+    if (selection_rect.Min.y >= band_bottom) return std::nullopt;
+    visible_rect.Max.y = std::min(visible_rect.Max.y, band_bottom);
+  } else {
+    if (selection_rect.Max.y <= band_bottom) return std::nullopt;
+    // Exclude the edge itself, which fully covered rows can touch.
+    visible_rect.Min.y = std::max(
+        visible_rect.Min.y,
+        std::nextafter(band_bottom, std::numeric_limits<Pixel>::max()));
+  }
+  return visible_rect;
+}
+
+void Timeline::FindSelectedEvents(const ImRect& full_selection_rect) {
   const size_t total_events = timeline_data_.total_events();
   selected_event_indices_.clear();
   selected_event_indices_.reserve(total_events);
@@ -12604,6 +12707,14 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
     if (!group.expanded && IsGroupExpandable(group_index, timeline_data_)) {
       continue;
     }
+    // The levels of a hidden group are placed on the row that hides them.
+    if (group_index < group_visible_.size() && !group_visible_[group_index]) {
+      continue;
+    }
+    const std::optional<ImRect> visible_selection_rect =
+        VisibleSelectionRect(group_index, full_selection_rect);
+    if (!visible_selection_rect.has_value()) continue;
+    const ImRect& selection_rect = *visible_selection_rect;
 
     if (group.type == Group::Type::kFlame) {
       const int start_level = std::max(0, group.start_level);
@@ -12612,8 +12723,8 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
                    timeline_data_.total_levels());
 
       for (int level = start_level; level < end_level; ++level) {
-        const Pixel y_top = tracks_start_screen_pos_.y +
-                            visible_level_offsets_[level] - kEventHeight * 0.5f;
+        const Pixel y_top = LevelScreenY(level, tracks_start_screen_pos_.y) -
+                            kEventHeight * 0.5f;
         const Pixel y_bottom = y_top + kEventHeight;
 
         if (y_bottom < selection_rect.Min.y || y_top > selection_rect.Max.y) {
@@ -12661,7 +12772,8 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
         }
       }
     } else if (group.type == Group::Type::kCounter) {
-      Pixel y_top = tracks_start_screen_pos_.y + group_offsets_[group_index];
+      Pixel y_top = tracks_start_screen_pos_.y + group_offsets_[group_index] +
+                    GroupStickyOffset(group_index);
       Pixel group_height = kCounterTrackHeight;
       Pixel y_bottom = y_top + group_height;
 
@@ -13284,16 +13396,24 @@ bool Timeline::UpdateTrackDrag(const ImVec2& tracks_start_screen_pos,
   if (!track_drag_.has_value()) return false;
   // Releasing the mouse to drop the track must not clear the event selection.
   event_clicked_this_frame_ = true;
+  const ImVec2 drag_origin(
+      tracks_start_screen_pos.x,
+      tracks_start_screen_pos.y + GroupStickyOffset(track_drag_->source));
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, /*repeat=*/false)) {
     CancelTrackDrag();
     if (redraw_callback_) redraw_callback_();
     return false;
   }
 
+  const bool clip_unpinned_below_band =
+      sticky_offset_ > 0.0f && !IsGroupPinned(track_drag_->source);
   if (ImGui::IsMousePosValid()) {
     AutoScrollTrackDrag();
-    track_drag_->drop_slot = ComputeTrackDropSlot(ImGui::GetIO().MousePos.y -
-                                                  tracks_start_screen_pos.y);
+    const Pixel pointer_y =
+        clip_unpinned_below_band
+            ? std::max(ImGui::GetIO().MousePos.y, StickyBandBottom())
+            : ImGui::GetIO().MousePos.y;
+    track_drag_->drop_slot = ComputeTrackDropSlot(pointer_y - drag_origin.y);
   }
   if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
     // A button that is up without a release transition means the mouse state
@@ -13313,7 +13433,17 @@ bool Timeline::UpdateTrackDrag(const ImVec2& tracks_start_screen_pos,
   // drawn), so that no other item reacts to the pointer during the drag.
   ImGui::KeepAliveID(track_drag_->handle_id);
   ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-  DrawTrackDropIndicator(tracks_start_screen_pos, content_region_avail_width);
+  if (clip_unpinned_below_band) {
+    const ImVec2 win_pos = ImGui::GetWindowPos();
+    ImGui::PushClipRect(ImVec2(win_pos.x, StickyBandBottom()),
+                        ImVec2(win_pos.x + ImGui::GetWindowWidth(),
+                               win_pos.y + ImGui::GetWindowHeight()),
+                        /*intersect_with_current_clip_rect=*/true);
+  }
+  DrawTrackDropIndicator(drag_origin, content_region_avail_width);
+  if (clip_unpinned_below_band) {
+    ImGui::PopClipRect();
+  }
   // Names the dragged track next to the pointer, as it may be out of view.
   ShowCardTooltip(
       absl::StrCat(kMovingTrackNotificationPrefix,
@@ -13322,8 +13452,10 @@ bool Timeline::UpdateTrackDrag(const ImVec2& tracks_start_screen_pos,
 }
 
 void Timeline::AutoScrollTrackDrag() {
-  const Pixel top = ImGui::GetWindowPos().y;
-  const Pixel bottom = top + ImGui::GetWindowHeight();
+  // Scrolling does not move the rows of a sticky Pinned section.
+  if (GroupStickyOffset(track_drag_->source) > 0.0f) return;
+  const Pixel top = ImGui::GetWindowPos().y + StickyBandHeight();
+  const Pixel bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
   const Pixel pointer_y = ImGui::GetIO().MousePos.y;
   // How deep the pointer is in the top (negative) or bottom (positive)
   // auto-scroll zone, in [-1, 1]. Scrolling gets faster towards the edges.

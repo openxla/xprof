@@ -21929,6 +21929,13 @@ ImGuiWindow* FindTracksWindow() {
   return nullptr;
 }
 
+// Returns the screen X of the center of the drag handle for a label column of
+// `label_width`: the handle is the rightmost icon button of the label column.
+float ReorderHandleCenterX(float label_width) {
+  return label_width - kSplitterOffset - kTrackIconButtonMarginRight -
+         kTrackIconButtonSize * 0.5f;
+}
+
 void StepImGuiFrames(Timeline& timeline, int count) {
   for (int i = 0; i < count; ++i) {
     ImGui::NewFrame();
@@ -23678,6 +23685,420 @@ TEST_F(StickyPinnedTracksTest,
   StepImGuiFrames(timeline_, 1);
   EXPECT_EQ(timeline_.get_sticky_offset_for_test(), 0.0f);
   EXPECT_LE(timeline_.last_scroll_y_for_test(), 1.0f);
+}
+
+// Interaction with the rows of StickyPinnedTracksTest while the Pinned section
+// is sticky. The event of a process covers most of its thread's row.
+class StickyPinnedInteractionTest : public StickyPinnedTracksTest {
+ protected:
+  // A process in the middle of the track list, and its thread and event.
+  static constexpr int kProcess = 5;
+  static constexpr int kThread = 2 * kProcess + 1;
+  static constexpr int kEvent = kProcess;
+  static constexpr int kPinnedEvent = 1;
+  static constexpr ImU32 kFlowColor = 0xFFFF0000;
+
+  float TimeX(Microseconds time) const {
+    return timeline_.TimeToScreenX(time, GetTimelineStartX(),
+                                   timeline_.px_per_time_unit());
+  }
+
+  // Returns the screen position of the center of a pinned thread's row.
+  Pixel PinnedThreadY() const {
+    return kRulerHeight + GroupTop(kPinnedThread) - PinnedHeaderTop() +
+           kEventHeight * 0.5f;
+  }
+
+  Pixel ScrolledThreadY(int group_index) const {
+    return kRulerHeight + GroupTop(group_index) -
+           timeline_.last_scroll_y_for_test() + kEventHeight * 0.5f;
+  }
+
+  void Drag(const ImVec2& from, const ImVec2& to) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(from.x, from.y);
+    StepImGuiFrames(timeline_, 1);
+    io.AddMouseButtonEvent(0, true);
+    StepImGuiFrames(timeline_, 1);
+    io.AddMousePosEvent(to.x, to.y);
+    StepImGuiFrames(timeline_, 1);
+    io.AddMouseButtonEvent(0, false);
+    StepImGuiFrames(timeline_, 2);
+  }
+
+  // Loads a flow between the threads of two processes.
+  void LoadFlow(int source_process, int target_process) {
+    FlameChartTimelineData data =
+        MakeMultiProcessTimelineData(20, /*with_threads=*/true);
+    data.flow_lines = {{.source_ts = 30.0,
+                        .target_ts = 60.0,
+                        .source_level = source_process,
+                        .target_level = target_process,
+                        .color = kFlowColor,
+                        .category = tsl::profiler::ContextType::kGeneric}};
+    timeline_.SetTimelineData(std::move(data));
+    timeline_.SetVisibleFlowCategories(
+        {static_cast<int>(tsl::profiler::ContextType::kGeneric)});
+  }
+
+  // Vertical extent of a drawn shape (before clipping) and the top of its clip
+  // rect.
+  struct DrawnExtent {
+    float min_y = std::numeric_limits<float>::max();
+    float max_y = std::numeric_limits<float>::lowest();
+    float clip_top = 0.0f;
+  };
+
+  // Returns the extent of everything in `draw_list` that has `color`.
+  static DrawnExtent GetDrawnExtent(const ImDrawList& draw_list, ImU32 color) {
+    DrawnExtent extent;
+    for (const ImDrawCmd& cmd : draw_list.CmdBuffer) {
+      for (unsigned int i = 0; i < cmd.ElemCount; ++i) {
+        const ImDrawVert& vtx =
+            draw_list.VtxBuffer[draw_list.IdxBuffer[cmd.IdxOffset + i]];
+        if (vtx.col != color) continue;
+        extent.min_y = std::min(extent.min_y, vtx.pos.y);
+        extent.max_y = std::max(extent.max_y, vtx.pos.y);
+        extent.clip_top = cmd.ClipRect.y;
+      }
+    }
+    return extent;
+  }
+
+  // Draws a frame and returns the extent of the flow.
+  DrawnExtent DrawFlow() {
+    ImGui::NewFrame();
+    timeline_.Draw();
+    const DrawnExtent extent =
+        GetDrawnExtent(*ImGui::GetForegroundDrawList(), kFlowColor);
+    ImGui::Render();
+    return extent;
+  }
+};
+
+TEST_F(StickyPinnedInteractionTest, ClicksReachVisibleRowsOnly) {
+  // Shorten the pinned event to [10, 70] so [70, 90] inside the band sits
+  // directly over the covered upper half of `kEvent` ([10, 90]).
+  FlameChartTimelineData data =
+      MakeMultiProcessTimelineData(20, /*with_threads=*/true);
+  data.entry_total_times[kPinnedEvent] = 60.0;
+  timeline_.SetTimelineData(std::move(data));
+  // Half of the thread's row is covered: kThread top sits at BandBottom() - 9.
+  ScrollUnderBand(kThread, /*covered=*/kEventHeight * 0.5f);
+
+  const Pixel overlap_y = BandBottom() - 3.0f;
+  // Above the edge of the band, only the pinned row reacts even where both
+  // rows overlap vertically.
+  Click(TimeX(50.0), overlap_y);
+  EXPECT_EQ(timeline_.selected_event_index(), kPinnedEvent);
+
+  Click(TimeX(50.0), BandBottom() + 3.0f);
+  EXPECT_EQ(timeline_.selected_event_index(), kEvent);
+
+  // At TimeX(80.0), the pinned event has ended while the covered `kEvent` sits
+  // directly underneath the pointer; it must not be selected through the band.
+  Click(TimeX(80.0), overlap_y);
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+}
+
+TEST_F(StickyPinnedInteractionTest, HoverSkipsCoveredRows) {
+  std::vector<int> hovered_events;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kEventHovered) return;
+        hovered_events.push_back(
+            std::any_cast<int>(data.at(std::string(kEventSelectedIndex))));
+      });
+
+  // Scroll every row of the list through the band while the pointer rests on
+  // the header of the pinned process, which has no events.
+  ImGui::GetIO().AddMousePosEvent(
+      TimeX(50.0), kRulerHeight + GroupTop(kPinnedProcess) - PinnedHeaderTop() +
+                       kProcessTrackHeight * 0.5f);
+  for (Pixel scroll_y = 100.0f; scroll_y < 600.0f; scroll_y += 7.0f) {
+    ScrollTo(scroll_y);
+  }
+  EXPECT_THAT(hovered_events, Each(-1));
+
+  ImGui::GetIO().AddMousePosEvent(TimeX(50.0), PinnedThreadY());
+  ScrollTo(300.0f);
+  ASSERT_FALSE(hovered_events.empty());
+  EXPECT_EQ(hovered_events.back(), kPinnedEvent);
+}
+
+TEST_F(StickyPinnedInteractionTest, BoxSelectionSelectsVisibleRowsOnly) {
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  ScrollUnderBand(kThread, /*covered=*/kEventHeight * 0.5f);
+  const float left = TimeX(20.0);
+  const float right = TimeX(80.0);
+
+  // Inside the band.
+  Drag(ImVec2(left, PinnedThreadY() - 5.0f),
+       ImVec2(right, PinnedThreadY() + 5.0f));
+  EXPECT_THAT(CollectSetBits(timeline_.selected_event_indices_for_test()),
+              ElementsAre(kPinnedEvent));
+
+  // Below the band, on the visible part of the row.
+  Drag(ImVec2(left, BandBottom() + 2.0f), ImVec2(right, BandBottom() + 8.0f));
+  EXPECT_THAT(CollectSetBits(timeline_.selected_event_indices_for_test()),
+              ElementsAre(kEvent));
+
+  // Across the edge of the band.
+  Drag(ImVec2(left, kRulerHeight + 2.0f), ImVec2(right, BandBottom() + 8.0f));
+  EXPECT_THAT(CollectSetBits(timeline_.selected_event_indices_for_test()),
+              ElementsAre(kPinnedEvent, kEvent));
+}
+
+TEST_F(StickyPinnedInteractionTest, BoxSelectionSkipsRowsOfCollapsedSection) {
+  ScrollTo(300.0f);
+  // Collapse the Pinned section.
+  Click(/*x=*/100.0f, kRulerHeight + kVirtualHeaderHeight * 0.5f);
+  ASSERT_FLOAT_EQ(BandBottom(), kRulerHeight + kVirtualHeaderHeight);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+
+  // Over the lower half of the header, on which the hidden rows are placed.
+  Drag(ImVec2(TimeX(20.0), BandBottom() - 10.0f),
+       ImVec2(TimeX(80.0), BandBottom() - 2.0f));
+
+  EXPECT_THAT(CollectSetBits(timeline_.selected_event_indices_for_test()),
+              IsEmpty());
+}
+
+TEST_F(StickyPinnedInteractionTest, DragSnapsToEdgesOfPinnedRow) {
+  FlameChartTimelineData data =
+      MakeMultiProcessTimelineData(20, /*with_threads=*/true);
+  data.entry_total_times[kPinnedEvent] = 60.0;  // Ends at 70 instead of 90.
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_mouse_mode(MouseMode::kTiming);
+  ScrollTo(300.0f);
+
+  Drag(ImVec2(TimeX(30.0), PinnedThreadY()),
+       ImVec2(TimeX(70.0) + 2.0f, PinnedThreadY()));
+
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 70.0);
+}
+
+TEST_F(StickyPinnedInteractionTest, RevealedEventClearsBand) {
+  ScrollTo(700.0f);
+
+  timeline_.RevealEvent(kEvent);
+  StepImGuiFrames(timeline_, 3);
+
+  ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+  EXPECT_NEAR(ScrolledThreadY(kThread) - kEventHeight * 0.5f, BandBottom(),
+              1.0f);
+}
+
+TEST_F(StickyPinnedInteractionTest, RevealedPinnedEventDoesNotScroll) {
+  ScrollTo(700.0f);
+  const Pixel scroll_y = timeline_.last_scroll_y_for_test();
+
+  timeline_.RevealEvent(kPinnedEvent);
+  StepImGuiFrames(timeline_, 3);
+
+  EXPECT_FLOAT_EQ(timeline_.last_scroll_y_for_test(), scroll_y);
+}
+
+TEST_F(StickyPinnedInteractionTest, FlowsFollowPinnedRows) {
+  LoadFlow(/*source_process=*/kPinnedEvent, /*target_process=*/kProcess);
+  ScrollUnderBand(kThread, /*covered=*/-20.0f);
+
+  const DrawnExtent extent = DrawFlow();
+
+  // From the dot around the source to the arrowhead at the target.
+  EXPECT_NEAR(extent.min_y, PinnedThreadY(), kPointRadius + 1.0f);
+  EXPECT_NEAR(extent.max_y, ScrolledThreadY(kThread),
+              kFlowArrowHeadHalfWidth + 1.0f);
+  EXPECT_FLOAT_EQ(extent.clip_top, kRulerHeight);
+}
+
+TEST_F(StickyPinnedInteractionTest, FlowFromPinnedRowEndsAtBandIfCovered) {
+  LoadFlow(/*source_process=*/kPinnedEvent, /*target_process=*/kProcess);
+  ScrollUnderBand(kThread, /*covered=*/50.0f);
+
+  const DrawnExtent extent = DrawFlow();
+
+  EXPECT_NEAR(extent.min_y, PinnedThreadY(), kPointRadius + 1.0f);
+  // Without an arrowhead.
+  EXPECT_NEAR(extent.max_y, BandBottom(), 1.5f);
+}
+
+TEST_F(StickyPinnedInteractionTest, FlowsOfOtherRowsStayBelowBand) {
+  LoadFlow(/*source_process=*/kProcess, /*target_process=*/kProcess + 1);
+  ScrollUnderBand(kThread, /*covered=*/50.0f);
+
+  const DrawnExtent extent = DrawFlow();
+
+  EXPECT_LT(extent.min_y, BandBottom());
+  EXPECT_FLOAT_EQ(extent.clip_top, BandBottom());
+}
+
+TEST_F(StickyPinnedInteractionTest, AlternatingFlowsShareDrawCommands) {
+  FlameChartTimelineData data =
+      MakeMultiProcessTimelineData(20, /*with_threads=*/true);
+  for (int i = 0; i < 20; ++i) {
+    const int source_level = i % 2 == 0 ? kPinnedEvent : kProcess;
+    data.flow_lines.push_back(
+        {.source_ts = 30.0,
+         .target_ts = 60.0,
+         .source_level = source_level,
+         .target_level = kProcess + 1,
+         .color = kFlowColor,
+         .category = tsl::profiler::ContextType::kGeneric});
+  }
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleFlowCategories(
+      {static_cast<int>(tsl::profiler::ContextType::kGeneric)});
+  ScrollUnderBand(kThread, /*covered=*/0.0f);
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  std::vector<float> clip_tops;
+  for (const ImDrawCmd& cmd : ImGui::GetForegroundDrawList()->CmdBuffer) {
+    if (cmd.ElemCount > 0) clip_tops.push_back(cmd.ClipRect.y);
+  }
+  ImGui::Render();
+
+  EXPECT_THAT(clip_tops,
+              ElementsAre(FloatEq(BandBottom()), FloatEq(kRulerHeight)));
+}
+
+TEST_F(StickyPinnedInteractionTest, PinnedTracksStayInActiveTracksForFetch) {
+  ScrollTo(700.0f);
+  ASSERT_GT(timeline_.last_scroll_y_for_test(),
+            timeline_.get_header_all_offset_for_test());
+
+  EXPECT_TRUE(
+      timeline_.ComputeActiveTracksForFetch(/*include_vertical_margin=*/false)
+          .contains({/*pid=*/2, /*tid=*/101}));
+}
+
+TEST_F(StickyPinnedInteractionTest,
+       DependencyArrowsFollowPinnedRowsAndClipUnpinnedBelowBand) {
+  timeline_.set_hlo_dependency_arrows_enabled(true);
+  FlameChartTimelineData data =
+      MakeMultiProcessTimelineData(20, /*with_threads=*/true);
+  // Add a producer event on the same level right before `kPinnedEvent` and
+  // right before `kEvent` so dependency arrows draw on each track.
+  auto add_event_on_level = [&](int level, Microseconds start,
+                                Microseconds dur, std::string name) -> int {
+    const int idx = static_cast<int>(data.entry_start_times.size());
+    data.entry_start_times.push_back(start);
+    data.entry_total_times.push_back(dur);
+    data.entry_levels.push_back(level);
+    data.entry_names.push_back(std::move(name));
+    return idx;
+  };
+  // Rebuild simple 2-event levels for pinned (level 1) and unpinned (level 5).
+  const int num_levels = data.total_levels();
+  data.ReleaseEntryMemory();
+  data.level_offsets.assign(num_levels + 1, 0);
+  int pinned_sel = -1;
+  int unpinned_sel = -1;
+  for (int lvl = 0; lvl < num_levels; ++lvl) {
+    data.level_offsets[lvl] = data.entry_start_times.size();
+    if (lvl == kPinnedEvent) {
+      add_event_on_level(lvl, 10.0, 20.0, "pinned_prod");
+      pinned_sel = add_event_on_level(lvl, 50.0, 20.0, "pinned_sel");
+    } else if (lvl == kProcess) {
+      add_event_on_level(lvl, 10.0, 20.0, "unpinned_prod");
+      unpinned_sel = add_event_on_level(lvl, 50.0, 20.0, "unpinned_sel");
+    } else {
+      add_event_on_level(lvl, 10.0, 80.0, absl::StrCat("ev_", lvl));
+    }
+  }
+  data.level_offsets[num_levels] = data.entry_start_times.size();
+  timeline_.SetTimelineData(std::move(data));
+  ScrollUnderBand(kThread, /*covered=*/-20.0f);
+
+  const ImU32 prod_color =
+      color_palette_.GetColor(ColorPalette::Key::kHloProducerArrow)
+          .value_or(kHloProducerArrowColor);
+  auto draw_arrow = [&]() -> DrawnExtent {
+    ImGui::NewFrame();
+    timeline_.Draw();
+    DrawnExtent extent;
+    if (const ImDrawList* dl = GetSelectionOverlayDrawList()) {
+      extent = GetDrawnExtent(*dl, prod_color);
+    }
+    ImGui::Render();
+    return extent;
+  };
+
+  timeline_.set_selected_event_index_for_test(pinned_sel);
+  timeline_.SetSelectedEventDependencies({"pinned_prod"}, {});
+  const DrawnExtent pinned_arrow = draw_arrow();
+  EXPECT_FLOAT_EQ(pinned_arrow.clip_top, kRulerHeight);
+  // The arrow runs above the row and ends at the top edge of its events.
+  EXPECT_NEAR(pinned_arrow.max_y, PinnedThreadY() - kEventHeight * 0.5f,
+              kHloDependencyArrowThickness + 1.0f);
+
+  timeline_.set_selected_event_index_for_test(unpinned_sel);
+  timeline_.SetSelectedEventDependencies({"unpinned_prod"}, {});
+  const DrawnExtent unpinned_arrow = draw_arrow();
+  EXPECT_FLOAT_EQ(unpinned_arrow.clip_top, BandBottom());
+  EXPECT_NEAR(unpinned_arrow.max_y,
+              ScrolledThreadY(kThread) - kEventHeight * 0.5f,
+              kHloDependencyArrowThickness + 1.0f);
+}
+
+TEST_F(StickyPinnedInteractionTest,
+       DraggingUnpinnedTrackClipsDropIndicatorBelowBand) {
+  timeline_.set_track_reordering_enabled(true);
+  ScrollTo(300.0f);
+  ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+
+  // Pick a visible unpinned process below the sticky band.
+  int visible_unpinned = -1;
+  Pixel handle_y = 0.0f;
+  for (int g = 0; g < static_cast<int>(timeline_.timeline_data().groups.size());
+       ++g) {
+    if (timeline_.timeline_data().groups[g].nesting_level !=
+            kProcessNestingLevel ||
+        timeline_.is_group_pinned_for_test(g)) {
+      continue;
+    }
+    const ImGuiWindow* const w = FindDrawnTrackWindow(timeline_, g);
+    if (w != nullptr && w->Pos.y > BandBottom() + 20.0f &&
+        w->Pos.y < ImGui::GetIO().DisplaySize.y - 40.0f) {
+      visible_unpinned = g;
+      handle_y = w->Pos.y + kProcessTrackHeight * 0.5f;
+      break;
+    }
+  }
+  ASSERT_NE(visible_unpinned, -1);
+
+  // Start dragging its handle and move the pointer up into the sticky band.
+  ImGuiIO& io = ImGui::GetIO();
+  const Pixel handle_x = ReorderHandleCenterX(timeline_.GetLabelWidth());
+  io.AddMousePosEvent(handle_x, handle_y);
+  StepImGuiFrames(timeline_, 2);
+  io.AddMouseButtonEvent(0, true);
+  StepImGuiFrames(timeline_, 1);
+  io.AddMousePosEvent(handle_x, PinnedThreadY());
+  StepImGuiFrames(timeline_, 1);
+  ASSERT_TRUE(timeline_.is_dragging_track());
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGui::Render();
+  const ImGuiWindow* const tracks_win = FindTracksWindow();
+  ASSERT_NE(tracks_win, nullptr);
+  int matched_vertices = 0;
+  for (const ImDrawCmd& cmd : tracks_win->DrawList->CmdBuffer) {
+    for (unsigned int i = 0; i < cmd.ElemCount; ++i) {
+      if (tracks_win->DrawList->VtxBuffer[tracks_win->DrawList
+                                              ->IdxBuffer[cmd.IdxOffset + i]]
+              .col == kTrackReorderAccentColor) {
+        ++matched_vertices;
+        EXPECT_GE(cmd.ClipRect.y, BandBottom());
+      }
+    }
+  }
+  EXPECT_GT(matched_vertices, 0);
+  io.AddMouseButtonEvent(0, false);
+  StepImGuiFrames(timeline_, 1);
 }
 
 TEST_F(RealTimelineImGuiFixture, StickyOffsetDisabledWhenTrackManagementOff) {
@@ -27330,13 +27751,6 @@ TEST_F(RealTimelineImGuiFixture,
 // Track reordering
 // =============================================================================
 
-// Returns the screen X of the center of the drag handle for a label column of
-// `label_width`: the handle is the rightmost icon button of the label column.
-float ReorderHandleCenterX(float label_width) {
-  return label_width - kSplitterOffset - kTrackIconButtonMarginRight -
-         kTrackIconButtonSize * 0.5f;
-}
-
 class TrackReorderTest : public RealTimelineImGuiFixture {
  protected:
   // Two processes with two threads each:
@@ -28337,6 +28751,46 @@ TEST_F(TrackReorderTest, ReorderWithinPinnedSection) {
   // P2 is alone in the All section, so it has nothing to be moved around.
   MovePointer(HandleX(), RowCenterY(2));
   EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+}
+
+TEST_F(TrackReorderTest, ReorderWithinStickyPinnedSection) {
+  FlameChartTimelineData data;
+  constexpr int kProcessCount = 12;
+  for (int i = 0; i < kProcessCount; ++i) {
+    data.groups.push_back(
+        CreateProcessGroup(absl::StrCat("P", i), i, {2 * i + 1}));
+    data.groups.push_back(CreateThreadGroup(absl::StrCat("t", i), i));
+  }
+  data.level_offsets.assign(kProcessCount + 1, 0);
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 400.0f);
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_ = {"P5", "P6"};
+  Load(data);
+  timeline_.set_scroll_offset_for_test(200.0f);
+  SimulateFrame();
+  SimulateFrame();
+  const float sticky_offset = timeline_.get_sticky_offset_for_test();
+  ASSERT_GT(sticky_offset, 0.0f);
+  const float scroll_y = timeline_.last_scroll_y_for_test();
+  // RowCenterY() is relative to the start of the content.
+  const auto screen_y = [&](int group_index) {
+    return RowCenterY(group_index) - scroll_y + sticky_offset;
+  };
+  const float source_y = screen_y(12);
+  const float target_y = screen_y(10) - 5.0f;
+
+  MovePointer(HandleX(), source_y);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  MovePointer(HandleX(), target_y);
+  SimulateFrame();
+  ReleaseMouse();
+
+  // The section does not scroll although the pointer is near the top edge.
+  EXPECT_FLOAT_EQ(timeline_.last_scroll_y_for_test(), scroll_y);
+  std::vector<std::string> pinned_names = DisplayedNames();
+  pinned_names.resize(4);
+  EXPECT_THAT(pinned_names, ElementsAre("P6", "t6", "P5", "t5"));
 }
 
 TEST_F(TrackReorderTest, HandleIsRightOfPinAndHideButtons) {

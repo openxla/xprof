@@ -16003,6 +16003,524 @@ class TimelineBoxSelectionTest : public TimelineClickOrDragTest {
   bool switch_to_pan_on_selection_ = false;
 };
 
+// Clicks on the events of two tracks that build up a multi-selection.
+class TimelineMultiSelectClickTest : public TimelineBoxSelectionTest {
+ protected:
+  void SetUp() override {
+    TimelineBoxSelectionTest::SetUp();
+    // Keeps clicks in quick succession.
+    ImGui::GetIO().DeltaTime = 0.01f;
+    timeline_.SetTimelineData(CreateTimelineData(
+        {
+            {.name = "op", .start_time = 0.0, .total_time = 10.0, .level = 0},
+            {.name = "op", .start_time = 20.0, .total_time = 10.0, .level = 0},
+            {.name = "other",
+             .start_time = 40.0,
+             .total_time = 10.0,
+             .level = 0},
+            {.name = "op", .start_time = 200.0, .total_time = 10.0, .level = 0},
+            {.name = "op", .start_time = 60.0, .total_time = 10.0, .level = 1},
+            {.name = "op", .start_time = 20.0, .total_time = 10.0, .level = 2},
+        },
+        {MakeThreadGroup("Thread 1", /*parent_index=*/-1, /*start_level=*/0,
+                         /*level_count=*/2),
+         MakeThreadGroup("Thread 2", /*parent_index=*/-1, /*start_level=*/2,
+                         /*level_count=*/1)}));
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.SetVisibleRange({0.0, 165.5});
+    SimulateFrame();
+  }
+
+  // Returns the screen position of `time` in the row of the first level, in
+  // any visible range.
+  ImVec2 PointInFirstRow(Microseconds time) const {
+    return ImVec2(
+        timeline_.TimeToScreenX(time, GetTimelineStartX(),
+                                timeline_.px_per_time_unit()),
+        kRulerHeight +
+            timeline_.GetGroupTop(&timeline_.timeline_data().groups[0]) +
+            kEventHeight * 0.5f);
+  }
+
+  // Clicks in the middle of an event of the first level.
+  void ClickEvent(int event_index) {
+    const FlameChartTimelineData& data = timeline_.timeline_data();
+    Click(PointInFirstRow(
+        data.entry_start_times[event_index] +
+        ClampNonNegativeDuration(data.entry_total_times[event_index]) * 0.5));
+  }
+
+  void ClickEventWithKey(int event_index, ImGuiKey modifier) {
+    ImGui::GetIO().AddKeyEvent(modifier, true);
+    ClickEvent(event_index);
+    ImGui::GetIO().AddKeyEvent(modifier, false);
+    SimulateFrame();
+  }
+
+  std::vector<int> SelectedEvents() {
+    return CollectSetBits(timeline_.selected_event_indices_for_test());
+  }
+
+  static Group MakeOneLevelThread() {
+    return {.name = "Thread 0",
+            .start_level = 0,
+            .nesting_level = 1,
+            .expanded = true};
+  }
+
+  // Draws a frame and returns the number of vertices of selection outlines.
+  int CountOutlineVertices() {
+    int count = 0;
+    SimulateFrame();
+    for (const ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+      if (!window->Active) continue;
+      count += std::count_if(window->DrawList->VtxBuffer.begin(),
+                             window->DrawList->VtxBuffer.end(),
+                             [](const ImDrawVert& vtx) {
+                               return vtx.col == kSelectedBorderColor;
+                             });
+    }
+    return count;
+  }
+
+  // Returns the payload of the last notification about a multi-selection.
+  nlohmann::json LastPayload() const {
+    const EventData& data = box_selections_.back();
+    const auto it = data.find(std::string(kEventsSelectedData));
+    if (it == data.end()) return {};
+    return nlohmann::json::parse(std::any_cast<std::string>(it->second));
+  }
+};
+
+TEST_F(TimelineMultiSelectClickTest, CtrlClickExtendsSingleSelection) {
+  for (const ImGuiKey modifier : {ImGuiMod_Ctrl, ImGuiMod_Super}) {
+    SCOPED_TRACE(modifier);
+    ClickEvent(0);
+    ASSERT_EQ(timeline_.selected_event_index(), 0);
+    box_selections_.clear();
+
+    ClickEventWithKey(2, modifier);
+
+    EXPECT_EQ(timeline_.selected_event_index(), -1);
+    EXPECT_THAT(SelectedEvents(), ElementsAre(0, 2));
+    ASSERT_EQ(box_selections_.size(), 1);
+    const nlohmann::json payload = LastPayload();
+    EXPECT_EQ(payload["metrics"].size(), 2);
+    // The time range that the selected events span.
+    EXPECT_DOUBLE_EQ(payload["selectionStartUs"].get<double>(), 0.0);
+    EXPECT_DOUBLE_EQ(payload["selectionExtentUs"].get<double>(), 50.0);
+  }
+}
+
+TEST_F(TimelineMultiSelectClickTest, CtrlClickTogglesEventsInEveryMode) {
+  for (const MouseMode mode : {MouseMode::kSelect, MouseMode::kPan}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    timeline_.set_mouse_mode(mode);
+    SetSelectedEventIndices(timeline_, {0, 1});
+
+    ClickEventWithKey(1, ImGuiMod_Ctrl);
+    EXPECT_THAT(SelectedEvents(), ElementsAre(0));
+
+    ClickEventWithKey(2, ImGuiMod_Ctrl);
+    EXPECT_THAT(SelectedEvents(), ElementsAre(0, 2));
+  }
+}
+
+TEST_F(TimelineMultiSelectClickTest, CtrlClickOnOnlySelectedEventClearsIt) {
+  ClickEvent(0);
+  single_selections_ = 0;
+  box_selections_.clear();
+
+  ClickEventWithKey(0, ImGuiMod_Ctrl);
+
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+  // The details of the single event are cleared as well.
+  EXPECT_EQ(single_selections_, 1);
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+
+  // Without a single selection before, only the multi-selection is cleared.
+  SetSelectedEventIndices(timeline_, {0});
+  ClickEventWithKey(0, ImGuiMod_Ctrl);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+  EXPECT_EQ(single_selections_, 1);
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty(), IsEmpty()));
+}
+
+TEST_F(TimelineMultiSelectClickTest,
+       CtrlClickToggleAllOffAfterExtendingSingleSelection) {
+  ClickEvent(0);
+  single_selections_ = 0;
+  box_selections_.clear();
+
+  // Promote single selection to multi-selection by Ctrl+Clicking another event.
+  ClickEventWithKey(1, ImGuiMod_Ctrl);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(0, 1));
+  EXPECT_EQ(single_selections_, 0);
+
+  // Toggle both events back off: the last removal must emit single-event
+  // deselection once, and a later empty-area click must not emit it again.
+  ClickEventWithKey(1, ImGuiMod_Ctrl);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(0));
+  EXPECT_EQ(single_selections_, 0);
+
+  ClickEventWithKey(0, ImGuiMod_Ctrl);
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+  EXPECT_EQ(single_selections_, 1);
+
+  Click(ImVec2(TimeToX(100.0), 300.0f));
+  EXPECT_EQ(single_selections_, 1);
+}
+
+TEST_F(TimelineMultiSelectClickTest, CtrlPressKeepsMultiSelection) {
+  SetSelectedEventIndices(timeline_, {0, 1});
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+
+  Press(ImVec2(TimeToX(100.0), 300.0f));
+
+  EXPECT_THAT(SelectedEvents(), ElementsAre(0, 1));
+  EXPECT_THAT(box_selections_, IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest, CtrlAltClickSelectsSingleEvent) {
+  SetSelectedEventIndices(timeline_, {0, 1});
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+
+  ClickEventWithKey(2, ImGuiMod_Ctrl);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 2);
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest, CtrlClickRequestsRedrawAfterModeSwitch) {
+  // Switching modes in the callback cancels the click, whose release would
+  // otherwise request the redraw.
+  switch_to_pan_on_selection_ = true;
+  int redraws = 0;
+  timeline_.set_redraw_callback([&redraws]() { ++redraws; });
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+  Press(PointInFirstRow(5.0));
+  SimulateFrame();
+  redraws = 0;
+
+  ImGui::GetIO().AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.mouse_mode(), MouseMode::kPan);
+  EXPECT_THAT(SelectedEvents(), ElementsAre(0));
+  EXPECT_GT(redraws, 0);
+  timeline_.set_redraw_callback(nullptr);
+}
+
+TEST_F(TimelineMultiSelectClickTest, CtrlClickReleasedOnRulerClearsSelection) {
+  SetSelectedEventIndices(timeline_, {0, 1});
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+
+  const float x = TimeToX(100.0);
+  PressMoveRelease(
+      {ImVec2(x, kRulerHeight + 2.0f), ImVec2(x, kRulerHeight - 2.0f)});
+
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
+TEST_F(TimelineMultiSelectClickTest, SelectedEventsAreOutlined) {
+  for (const bool use_gpu_batches : {false, true}) {
+    SCOPED_TRACE(use_gpu_batches);
+    timeline_.set_force_gpu_flame_batch_mode_for_test(use_gpu_batches);
+    timeline_.SetVisibleRange({0.0, 165.5});
+    SetSelectedEventIndices(timeline_, {});
+    ASSERT_EQ(CountOutlineVertices(), 0);
+
+    SetSelectedEventIndices(timeline_, {0});
+    const int vertices_per_event = CountOutlineVertices();
+    EXPECT_GT(vertices_per_event, 0);
+    SetSelectedEventIndices(timeline_, {0, 2});
+    EXPECT_EQ(CountOutlineVertices(), 2 * vertices_per_event);
+
+    // The events are 10 us long, i.e. less than 2 px wide.
+    timeline_.SetVisibleRange({0.0, 10000.0});
+    EXPECT_EQ(CountOutlineVertices(), 0);
+  }
+}
+
+TEST_F(TimelineMultiSelectClickTest,
+       SelectedInstantEventsAreOutlinedOncePerPixelColumn) {
+  std::vector<EventDef> events;
+  for (int i = 0; i < 100; ++i) {
+    events.push_back({.name = "instant",
+                      .start_time = 500.0 + i * 0.001,
+                      .total_time = 0.0,
+                      .level = 0});
+  }
+  timeline_.SetTimelineData(CreateTimelineData(events, {MakeOneLevelThread()}));
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGui::GetIO().AddMousePosEvent(-100.0f, -100.0f);
+
+  for (const bool use_gpu_batches : {false, true}) {
+    SCOPED_TRACE(use_gpu_batches);
+    timeline_.set_force_gpu_flame_batch_mode_for_test(use_gpu_batches);
+    // An unselected event in the same column does not hide the outline.
+    SetSelectedEventIndices(timeline_, {99});
+    const int vertices_per_event = CountOutlineVertices();
+    EXPECT_GT(vertices_per_event, 0);
+
+    timeline_.selected_event_indices_for_test().InsertRange(0, events.size());
+    EXPECT_EQ(CountOutlineVertices(), vertices_per_event);
+  }
+}
+
+TEST_F(TimelineMultiSelectClickTest, KeyMIgnoresSelectedCounterSamples) {
+  FlameChartTimelineData data = CreateTimelineData(
+      /*events=*/{{.name = "A",
+                   .start_time = 10.0,
+                   .total_time = 10.0,
+                   .level = 0}},
+      /*groups=*/{MakeOneLevelThread(),
+                  {.type = Group::Type::kCounter,
+                   .name = "Counter 0",
+                   .start_level = 1,
+                   .nesting_level = 1,
+                   .expanded = true}});
+  data.counter_data_by_group_index[1] = {
+      .timestamps = {25.0, 75.0},
+      .values = {1.0, 2.0},
+      .min_value = 0.0,
+      .max_value = 3.0,
+  };
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.AddSelectedTimeRange({5.0, 15.0});
+  SetSelectedEventIndices(timeline_, {});
+  timeline_.selected_counter_points_for_test() = {{1, 0}};
+
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+
+  // As without a selection, the marked ranges are cleared.
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+}
+
+TEST_F(TimelineMultiSelectClickTest,
+       CtrlClickRemovingLastEventPreservesCounterSelectionTimeRange) {
+  FlameChartTimelineData data = CreateTimelineData(
+      /*events=*/{{.name = "A",
+                   .start_time = 10.0,
+                   .total_time = 10.0,
+                   .level = 0}},
+      /*groups=*/{{.name = "Thread 0",
+                   .start_level = 0,
+                   .nesting_level = 1,
+                   .expanded = true},
+                  {.type = Group::Type::kCounter,
+                   .name = "Counter 0",
+                   .start_level = 1,
+                   .nesting_level = 1,
+                   .expanded = true}});
+  data.counter_data_by_group_index[1] = {
+      .timestamps = {25.0, 75.0},
+      .values = {1.0, 2.0},
+      .min_value = 0.0,
+      .max_value = 3.0,
+  };
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+  SimulateFrame();
+
+  // Simulate a box selection that picked up both event 0 and the two counter
+  // samples at 25us and 75us, then Ctrl+Click event 0 to remove it.
+  SetSelectedEventIndices(timeline_, {0});
+  timeline_.selected_counter_points_for_test() = {{1, 0}, {1, 1}};
+  box_selections_.clear();
+
+  ClickEventWithKey(0, ImGuiMod_Ctrl);
+
+  EXPECT_THAT(SelectedEvents(), IsEmpty());
+  ASSERT_FALSE(box_selections_.empty());
+  const nlohmann::json payload = LastPayload();
+  ASSERT_FALSE(payload.empty());
+  EXPECT_DOUBLE_EQ(payload["selectionStartUs"].get<double>(), 25.0);
+  EXPECT_DOUBLE_EQ(payload["selectionExtentUs"].get<double>(), 50.0);
+}
+
+TEST_F(TimelineMultiSelectClickTest,
+       CtrlClickInstantOrZeroDurationEventDoesNotInflateSelectionExtent) {
+  FlameChartTimelineData data = CreateTimelineData(
+      /*events=*/
+      {{.name = "A", .start_time = 10.0, .total_time = 10.0, .level = 0},
+       {.name = "InstantZero",
+        .start_time = 25.0,
+        .total_time = 0.0,
+        .level = 0},
+       {.name = "NegativeDur",
+        .start_time = 30.0,
+        .total_time = -1.0,
+        .level = 0},
+       {.name = "NanDur",
+        .start_time = 40.0,
+        .total_time = std::numeric_limits<double>::quiet_NaN(),
+        .level = 0}},
+      /*groups=*/{{.name = "Thread 0",
+                   .start_level = 0,
+                   .nesting_level = 1,
+                   .expanded = true}});
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+  SimulateFrame();
+
+  // Toggling a zero-duration instant event alone must report 0 extent rather
+  // than padding by kMinVisibleEventDuration (1000 us).
+  box_selections_.clear();
+  ClickEventWithKey(1, ImGuiMod_Ctrl);
+  ASSERT_FALSE(box_selections_.empty());
+  EXPECT_DOUBLE_EQ(LastPayload()["selectionStartUs"].get<double>(), 25.0);
+  EXPECT_DOUBLE_EQ(LastPayload()["selectionExtentUs"].get<double>(), 0.0);
+
+  // Adding a regular event [10, 20] and a negative-duration instant event at 30
+  // produces exact [10, 25] and [10, 30] spans without 1 ms inflation.
+  box_selections_.clear();
+  ClickEventWithKey(0, ImGuiMod_Ctrl);
+  ASSERT_FALSE(box_selections_.empty());
+  EXPECT_DOUBLE_EQ(LastPayload()["selectionStartUs"].get<double>(), 10.0);
+  EXPECT_DOUBLE_EQ(LastPayload()["selectionExtentUs"].get<double>(), 15.0);
+
+  box_selections_.clear();
+  ClickEventWithKey(2, ImGuiMod_Ctrl);
+  ASSERT_FALSE(box_selections_.empty());
+  EXPECT_DOUBLE_EQ(LastPayload()["selectionStartUs"].get<double>(), 10.0);
+  EXPECT_DOUBLE_EQ(LastPayload()["selectionExtentUs"].get<double>(), 20.0);
+
+  // Verify NaN duration is also clamped to 0 (not padded to 1000 us) in
+  // GetSelectionMetricsTimeRange().
+  SetSelectedEventIndices(timeline_, {0, 3});
+  const std::optional<TimeRange> metrics_range =
+      timeline_.selection_metrics_time_range_for_test();
+  ASSERT_TRUE(metrics_range.has_value());
+  EXPECT_DOUBLE_EQ(metrics_range->start(), 10.0);
+  EXPECT_DOUBLE_EQ(metrics_range->duration(), 30.0);
+}
+
+TEST_F(TimelineMultiSelectClickTest, SelectedEventsAreOutlinedOnDenseMipLevel) {
+  // Exceed kMinVisibleEventsForMipDraw (128) with events that share bins, so
+  // that rendering takes a MIP tile path (both GPU batch and CPU fallback),
+  // with two wide unmerged events.
+  struct TestCase {
+    std::string name;
+    Microseconds tiny_event_spacing;
+    Microseconds visible_end;
+    bool is_dynamic_batch;
+  };
+  const std::vector<TestCase> test_cases = {
+      {.name = "coarse MIP level",
+       .tiny_event_spacing = 2.0,
+       .visible_end = 10000.0,
+       .is_dynamic_batch = false},
+      {.name = "zoom MIP chunks",
+       .tiny_event_spacing = 0.01,
+       .visible_end = 1000.0,
+       .is_dynamic_batch = true},
+  };
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(test_case.name);
+    std::vector<EventDef> events;
+    events.reserve(258);
+    for (int i = 0; i < 256; ++i) {
+      events.push_back({.name = "tiny",
+                        .start_time = i * test_case.tiny_event_spacing,
+                        .total_time = test_case.tiny_event_spacing * 0.5,
+                        .level = 0});
+    }
+    const int wide_a = static_cast<int>(events.size());
+    events.push_back({.name = "wide_a",
+                      .start_time = 600.0,
+                      .total_time = 100.0,
+                      .level = 0});
+    const int wide_b = static_cast<int>(events.size());
+    events.push_back({.name = "wide_b",
+                      .start_time = 800.0,
+                      .total_time = 100.0,
+                      .level = 0});
+    // Keep mouse off the timeline so neither event is hovered.
+    ImGui::GetIO().AddMousePosEvent(-100.0f, -100.0f);
+
+    for (const bool use_gpu_batches : {false, true}) {
+      SCOPED_TRACE(use_gpu_batches);
+      timeline_.set_force_gpu_flame_batch_mode_for_test(use_gpu_batches);
+      timeline_.SetTimelineData(
+          CreateTimelineData(events, {MakeOneLevelThread()}));
+      timeline_.SetVisibleRange({0.0, test_case.visible_end});
+      timeline_.ensure_level_mip_pyramid_for_test(0);
+      SetSelectedEventIndices(timeline_, {});
+      ASSERT_EQ(CountOutlineVertices(), 0);
+      const std::vector<Timeline::GpuFlameBatch> unselected_batches =
+          timeline_.emitted_gpu_flame_batches_for_test();
+      ASSERT_EQ(unselected_batches.size(), use_gpu_batches ? 1 : 0);
+
+      SetSelectedEventIndices(timeline_, {wide_a});
+      const int vertices_per_event = CountOutlineVertices();
+      EXPECT_GT(vertices_per_event, 0);
+
+      SetSelectedEventIndices(timeline_, {wide_a, wide_b});
+      EXPECT_EQ(CountOutlineVertices(), 2 * vertices_per_event);
+
+      if (use_gpu_batches) {
+        const std::vector<Timeline::GpuFlameBatch>& batches =
+            timeline_.emitted_gpu_flame_batches_for_test();
+        ASSERT_EQ(batches.size(), 1);
+        EXPECT_EQ(batches[0].is_dynamic, test_case.is_dynamic_batch);
+        EXPECT_LT(batches[0].instance_count, events.size());
+        // Unlike a batch of raw events, a batch of MIP tiles still contains the
+        // outlined events.
+        EXPECT_EQ(batches[0].instance_count,
+                  unselected_batches[0].instance_count);
+      }
+    }
+  }
+}
+
+TEST_F(TimelineMultiSelectClickTest,
+       SelectedEventsInMergedMipTilesAreOutlined) {
+  std::vector<EventDef> events;
+  for (int i = 0; i < 256; ++i) {
+    events.push_back({.name = "tiny",
+                      .start_time = i * 2.0,
+                      .total_time = 1.0,
+                      .level = 0});
+  }
+  const auto add_event = [&events](Microseconds start, Microseconds duration) {
+    events.push_back({.name = "event",
+                      .start_time = start,
+                      .total_time = duration,
+                      .level = 0});
+    return static_cast<int>(events.size()) - 1;
+  };
+  add_event(600.0, 100.0);
+  // Both share a tile with the event after them, and the tile of the event
+  // above covers these tiles.
+  const int covered_narrow = add_event(650.0, 30.0);
+  add_event(650.1, 1.0);
+  const int covered_instant = add_event(660.0, 0.0);
+  add_event(660.1, 0.0);
+  const int narrow = add_event(800.0, 30.0);
+  add_event(800.1, 1.0);
+  ImGui::GetIO().AddMousePosEvent(-100.0f, -100.0f);
+
+  for (const bool use_gpu_batches : {false, true}) {
+    SCOPED_TRACE(use_gpu_batches);
+    timeline_.set_force_gpu_flame_batch_mode_for_test(use_gpu_batches);
+    timeline_.SetTimelineData(
+        CreateTimelineData(events, {MakeOneLevelThread()}));
+    // Events of 30 us are almost 5 px wide.
+    timeline_.SetVisibleRange({0.0, 10000.0});
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    for (const int event_index : {covered_narrow, covered_instant, narrow}) {
+      SCOPED_TRACE(event_index);
+      SetSelectedEventIndices(timeline_, {event_index});
+      EXPECT_GT(CountOutlineVertices(), 0);
+    }
+  }
+}
+
 TEST_F(TimelineBoxSelectionTest, EscapeCancelsDragAndClearsMetricsOnce) {
   StartBoxDrag();
   ImGuiIO& io = ImGui::GetIO();
@@ -16068,6 +16586,25 @@ TEST_F(TimelineBoxSelectionTest, CtrlClickOnEmptySpaceClearsMetricsOnce) {
 
   EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
   EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
+TEST_F(TimelineBoxSelectionTest, CanceledCtrlClickClearsMetricsOnce) {
+  for (const ImGuiKey key : {ImGuiKey_Escape, ImGuiKey_2}) {
+    SCOPED_TRACE(key);
+    timeline_.set_mouse_mode(MouseMode::kSelect);
+    const ImVec2 pos = SetBoxSelectedEvent();
+    box_selections_.clear();
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+    Press(ImVec2(TimeToX(120.0), pos.y));
+
+    ReleaseWithKey(key);
+
+    EXPECT_TRUE(timeline_.selected_event_indices_for_test().empty());
+    EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+    ImGui::GetIO().AddKeyEvent(key, false);
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+    SimulateFrame();
+  }
 }
 
 TEST_F(TimelineBoxSelectionTest, EscapeOnReleaseKeepsClickedEvent) {

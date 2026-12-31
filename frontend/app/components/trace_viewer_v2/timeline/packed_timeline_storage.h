@@ -836,6 +836,15 @@ class EntryBitset {
     }
   }
 
+  void erase(int index) {
+    if (!contains(index)) return;
+    words_[static_cast<size_t>(index) >> 6] &=
+        ~(uint64_t{1} << (static_cast<size_t>(index) & 63));
+    // Without set bits, `clear()` only resets the dirty word range, so that
+    // later iterations do not scan the stale one.
+    if (--size_ == 0) clear();
+  }
+
   // Marks `index` assuming `ResizeZeroed(max_entries)` has already been called
   // with `index < max_entries`.
   void InsertReserved(size_t index) {

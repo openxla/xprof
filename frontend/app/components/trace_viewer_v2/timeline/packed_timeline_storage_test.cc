@@ -371,6 +371,31 @@ TEST(EntryBitsetTest,
   EXPECT_THAT(CollectSetBits(unreserved), ElementsAre(65));
 }
 
+TEST(EntryBitsetTest, EraseRemovesOnlyPresentIndices) {
+  EntryBitset bitset;
+  bitset.erase(3);
+  EXPECT_TRUE(bitset.empty());
+  bitset.insert(3);
+  bitset.insert(64);
+  bitset.insert(200);
+
+  bitset.erase(64);
+  bitset.erase(64);
+  bitset.erase(65);
+  bitset.erase(-1);
+  bitset.erase(100000);
+
+  EXPECT_THAT(bitset.size(), Eq(2u));
+  EXPECT_FALSE(bitset.contains(64));
+  EXPECT_THAT(CollectSetBits(bitset), ElementsAre(3, 200));
+
+  bitset.erase(3);
+  bitset.erase(200);
+  EXPECT_TRUE(bitset.empty());
+  bitset.insert(64);
+  EXPECT_THAT(CollectSetBits(bitset), ElementsAre(64));
+}
+
 TEST(EntryBitsetTest, ResizeZeroedInsertReservedRangeAndMoveSemantics) {
   EntryBitset empty_bs;
   empty_bs.reserve(128);

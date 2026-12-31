@@ -3453,8 +3453,31 @@ uint32_t Timeline::AppendDynamicGpuFlameInstances(
 #endif
 }
 
+bool Timeline::IsMultiSelectedMipTileEventOutlined(
+    int event_index, const MipTileDrawRequest& request) const {
+  if (selected_event_indices_.empty() ||
+      !selected_event_indices_.contains(event_index) ||
+      static_cast<size_t>(event_index) >= timeline_data_.total_events()) {
+    return false;
+  }
+  const Microseconds start = timeline_data_.EntryStartUs(event_index);
+  const Microseconds dur =
+      ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
+  const bool is_instant = dur <= 1e-06;
+  const Microseconds end = start + dur;
+  if (end < request.visible_start_time || start > request.visible_end_time) {
+    return false;
+  }
+  const Pixel clipped_width = static_cast<Pixel>(
+      (std::min(end, request.visible_end_time) -
+       std::max(start, request.visible_start_time)) *
+      request.px_per_time_unit);
+  return is_instant || clipped_width >= kMinMultiSelectionOutlineWidth;
+}
+
 void Timeline::DrawMipSelectedAndHoveredOverlays(
-    const MipTileDrawRequest& request, const HoveredTileState& hovered) {
+    const MipTileDrawRequest& request, const HoveredTileState& hovered,
+    absl::Span<const int> multi_selected_overlays) {
   const size_t total_events = timeline_data_.total_events();
   if (selected_event_index_ >= 0 &&
       static_cast<size_t>(selected_event_index_) < total_events &&
@@ -3477,6 +3500,25 @@ void Timeline::DrawMipSelectedAndHoveredOverlays(
       DrawEvent(request.group_index, selected_event_index_, sel_rect,
                 request.draw_list);
     }
+  }
+  for (const int event_index : multi_selected_overlays) {
+    if (event_index < 0 || static_cast<size_t>(event_index) >= total_events ||
+        event_index == selected_event_index_ ||
+        event_index == hovered.dom_idx ||
+        timeline_data_.GetEntryLevelSafe(event_index) != request.global_level) {
+      continue;
+    }
+    const Microseconds start = timeline_data_.EntryStartUs(event_index);
+    const Microseconds end =
+        start + ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
+    if (end < request.visible_start_time || start > request.visible_end_time) {
+      continue;
+    }
+    const EventRect rect = CalculateEventRect(
+        start, end, request.pos.x, request.pos.y, request.px_per_time_unit,
+        request.level_in_group, request.max.x, request.event_height,
+        request.padding_bottom);
+    DrawEvent(request.group_index, event_index, rect, request.draw_list);
   }
   if (hovered.dom_idx >= 0 &&
       static_cast<size_t>(hovered.dom_idx) < total_events &&
@@ -3610,7 +3652,8 @@ void Timeline::DrawZoomMipSliceTextCandidates(
       const int dom_idx = s.entry->tiles[ti].dominant_event_index;
       DCHECK_GE(dom_idx, 0);
       DCHECK_LT(static_cast<size_t>(dom_idx), timeline_data_.total_events());
-      if (dom_idx == selected_event_index_ || dom_idx == hovered_dom_idx) {
+      if (dom_idx == selected_event_index_ || dom_idx == hovered_dom_idx ||
+          IsMultiSelectedMipTileEventOutlined(dom_idx, tr)) {
         continue;
       }
       const Microseconds dom_dur = timeline_data_.EntryTotalUs(dom_idx);
@@ -3790,19 +3833,42 @@ Timeline::MonotonicZoomGpuResult Timeline::TryDrawMonotonicZoomMipChunksGpu(
                        /*is_dynamic=*/true));
 
   HoveredTileState hovered;
-  if (row.row_hovered_y) {
+  absl::InlinedVector<int, 16> multi_selected_overlays;
+  const bool can_outline_multi_selected = CanOutlineMultiSelectedEvents(tr);
+  if (row.row_hovered_y || can_outline_multi_selected) {
     for (const ZoomMipChunkSlice& s : slices) {
+      const bool slice_can_outline_multi_selected =
+          can_outline_multi_selected &&
+          (tr.has_instant_events ||
+           s.entry->max_dom_dur * tr.px_per_time_unit >=
+               kMinMultiSelectionOutlineWidth);
+      if (!row.row_hovered_y && !slice_can_outline_multi_selected) continue;
       for (size_t ti = s.first_tile; ti < s.last_tile; ++ti) {
-        UpdateHoveredMipTile(s.entry->tiles[ti], tr, row.mouse_pos.x, hovered);
+        const LevelMipTile& tile = s.entry->tiles[ti];
+        if (row.row_hovered_y) {
+          UpdateHoveredMipTile(tile, tr, row.mouse_pos.x, hovered);
+        }
+        if (slice_can_outline_multi_selected &&
+            IsMultiSelectedMipTileEventOutlined(tile.dominant_event_index,
+                                                tr)) {
+          multi_selected_overlays.push_back(tile.dominant_event_index);
+        }
       }
     }
+  }
+  if (multi_selected_overlays.size() > 1) {
+    absl::c_sort(multi_selected_overlays);
+    multi_selected_overlays.erase(
+        std::unique(multi_selected_overlays.begin(),
+                    multi_selected_overlays.end()),
+        multi_selected_overlays.end());
   }
 
   if (tr.level_max_duration * tr.px_per_time_unit >= kMinTextWidth) {
     DrawZoomMipSliceTextCandidates(request, slices, hovered.dom_idx);
   }
 
-  DrawMipSelectedAndHoveredOverlays(tr, hovered);
+  DrawMipSelectedAndHoveredOverlays(tr, hovered, multi_selected_overlays);
   return MonotonicZoomGpuResult::kRendered;
 }
 
@@ -3950,6 +4016,9 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
     }
   }
 
+  absl::InlinedVector<int, 16> multi_selected_overlays;
+  const bool can_outline_multi_selected =
+      CanOutlineMultiSelectedEvents(request);
   if (first_inst != UINT32_MAX && batch_instance_count > 0) {
     AddGpuFlameBatch(request.draw_list,
                      MakeMipGpuFlameBatch(first_inst, batch_instance_count,
@@ -3959,7 +4028,7 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
                                           row.y_bottom, is_dynamic));
     const bool can_draw_text =
         request.level_max_duration * request.px_per_time_unit >= kMinTextWidth;
-    if (row.row_hovered_y || can_draw_text) {
+    if (row.row_hovered_y || can_draw_text || can_outline_multi_selected) {
       for (const LevelMipTile& tile : visible_tiles) {
         if (tile.max_end < request.visible_start_time) {
           continue;
@@ -3971,6 +4040,12 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
         if (row.row_hovered_y) {
           UpdateHoveredMipTile(tile, request, row.mouse_pos.x, hovered);
         }
+        const bool is_multi_selected_outlined =
+            can_outline_multi_selected &&
+            IsMultiSelectedMipTileEventOutlined(dom_idx, request);
+        if (is_multi_selected_outlined) {
+          multi_selected_overlays.push_back(dom_idx);
+        }
         const bool passes_occ_prefilter =
             !timeline_data_.all_levels_start_sorted ||
             static_cast<double>(tile.total_occupied_dur) * (1.0 + 1e-6) *
@@ -3981,6 +4056,7 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
           const Microseconds dom_dur = timeline_data_.EntryTotalUs(dom_idx);
           const Microseconds dom_end = dom_start + dom_dur;
           if (dom_idx != selected_event_index_ &&
+              !is_multi_selected_outlined &&
               dom_dur * request.px_per_time_unit >= kMinTextWidth &&
               hovered.dom_idx != dom_idx) {
             const EventRect rect = CalculateEventRect(
@@ -4001,12 +4077,19 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
       const int dom_idx = tile.dominant_event_index;
       const bool has_valid_dom =
           dom_idx >= 0 && static_cast<size_t>(dom_idx) < total_events;
+      // Drawn after all tiles, so that no other tile covers the outline.
+      const bool is_multi_selected_outlined =
+          can_outline_multi_selected &&
+          IsMultiSelectedMipTileEventOutlined(dom_idx, request);
+      if (is_multi_selected_outlined) {
+        multi_selected_overlays.push_back(dom_idx);
+      }
       if (has_valid_dom) {
         const Microseconds dom_start = timeline_data_.EntryStartUs(dom_idx);
         const Microseconds dom_dur = timeline_data_.EntryTotalUs(dom_idx);
         const Microseconds dom_end = dom_start + dom_dur;
 
-        if (dom_idx != selected_event_index_ &&
+        if (dom_idx != selected_event_index_ && !is_multi_selected_outlined &&
             (tile.count == 1 ||
              (dom_end - dom_start) * request.px_per_time_unit >=
                  kMinTextWidth)) {
@@ -4054,8 +4137,15 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
                                        kCornerRounding, kImDrawFlags);
     }
   }
+  if (multi_selected_overlays.size() > 1) {
+    absl::c_sort(multi_selected_overlays);
+    multi_selected_overlays.erase(
+        std::unique(multi_selected_overlays.begin(),
+                    multi_selected_overlays.end()),
+        multi_selected_overlays.end());
+  }
 
-  DrawMipSelectedAndHoveredOverlays(request, hovered);
+  DrawMipSelectedAndHoveredOverlays(request, hovered, multi_selected_overlays);
   return true;
 }
 
@@ -4096,7 +4186,13 @@ Timeline::DynamicGpuHoveredEvent Timeline::CollectDynamicGpuLevelInstances(
       continue;
     }
     const bool is_instant = dur <= 1e-06;
-    if (is_instant || event_index == selected_event_index_) {
+    const Pixel clipped_width = static_cast<Pixel>(
+        (std::min(end, request.visible_end_time) -
+         std::max(start, request.visible_start_time)) *
+        request.px_per_time_unit);
+    // Outlined events are drawn on top of the GPU batch. The width limit keeps
+    // subpixel runs intact and bounds the number of these events per row.
+    if (is_instant || IsEventOutlined(event_index, is_instant, clipped_width)) {
       dynamic_instant_scratch_.push_back(event_index);
       continue;
     }
@@ -4218,6 +4314,7 @@ void Timeline::DrawDynamicGpuEventOverlays(
   bool hovered_drawn = false;
   const int initial_selected_event_index = selected_event_index_;
   Pixel last_instant_px_col = -std::numeric_limits<Pixel>::infinity();
+  Pixel last_multi_selected_instant_px_col = last_instant_px_col;
   for (size_t i = 0; i < dynamic_instant_scratch_.size(); ++i) {
     if (hovered.event_index >= 0 && !hovered_drawn &&
         i == hovered.overlay_insert_index) {
@@ -4233,12 +4330,18 @@ void Timeline::DrawDynamicGpuEventOverlays(
     if (is_instant) {
       const Pixel px_col = std::floor(
           TimeToScreenX(start, request.pos.x, request.px_per_time_unit));
+      // Besides the selected event, draw at most one instant event per pixel
+      // column, plus one of the multi-selection so that its outline shows.
+      const bool is_multi_selected =
+          selected_event_indices_.contains(event_index);
       if (event_index != initial_selected_event_index &&
           event_index != selected_event_index_ &&
-          px_col == last_instant_px_col) {
+          px_col == (is_multi_selected ? last_multi_selected_instant_px_col
+                                       : last_instant_px_col)) {
         continue;
       }
       last_instant_px_col = px_col;
+      if (is_multi_selected) last_multi_selected_instant_px_col = px_col;
     }
     DrawEvent(request.group_index, event_index, make_event_rect(start, end),
               request.draw_list);

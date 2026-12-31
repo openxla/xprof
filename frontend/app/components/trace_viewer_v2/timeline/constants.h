@@ -144,6 +144,9 @@ inline constexpr Pixel kHloDependencyArrowMinSpanForHead = 16.0f;
 inline constexpr Pixel kHloDependencyArrowThickness = 1.5f;
 inline constexpr Pixel kHoverCornerRounding = 4.0f;
 inline constexpr Pixel kHoverPadding = 2.0f;
+// Narrower events of a multi-selection are not outlined: the outlines would
+// cover them, and they would have to be drawn one by one.
+inline constexpr Pixel kMinMultiSelectionOutlineWidth = 4.0f;
 // The radius of the circle used to draw points in the counter track.
 inline constexpr Pixel kPointRadius = 3.0f;
 inline constexpr Pixel kSelectedBorderThickness = 2.0f;

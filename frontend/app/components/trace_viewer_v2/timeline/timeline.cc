@@ -798,6 +798,12 @@ void DrawDropShadow(ImDrawList* draw_list, Pixel left, Pixel right, Pixel top,
                                      top_color, bottom_color, bottom_color);
 }
 
+// Whether a click on an event toggles it in the multi-selection.
+bool IsMultiSelectModifierHeld() {
+  const ImGuiIO& io = ImGui::GetIO();
+  return (io.KeyCtrl || io.KeySuper) && !io.KeyAlt;
+}
+
 // Draws a rounded "pill" highlight inset inside the row [min, max], the hover
 // style of modern sidebars.
 void DrawRowPill(ImDrawList* draw_list, const ImVec2& min, const ImVec2& max,
@@ -5354,6 +5360,9 @@ void Timeline::Draw() {
                            px_per_time_unit_val, scroll_y, window_height)) {
     needs_layout_update = true;
   }
+  if (toggled_event_index_ != -1) {
+    ToggleEventInMultiSelection(std::exchange(toggled_event_index_, -1));
+  }
   absl::erase_if(chevron_openness_, [this](const auto& kv) {
     return !active_chevrons_.contains(kv.first);
   });
@@ -7133,41 +7142,75 @@ void Timeline::SelectNextEvent() {
   }
 }
 
-// Computes the bounding time range of the active selection, handling either
-// multiple selection (via selected_event_indices_) or single selection
-// (via selected_event_index_). Returns std::nullopt if no event is selected.
-std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
-  if (!selected_event_indices_.empty()) {
-    const size_t num_entries = timeline_data_.TimedEventCount();
+namespace {
+
+std::optional<TimeRange> ComputeSelectionBoundingRange(
+    const FlameChartTimelineData& timeline_data,
+    const EntryBitset& selected_event_indices,
+    absl::Span<const std::pair<int, int>> selected_counter_points,
+    int selected_event_index, Microseconds fallback_duration) {
+  const auto resolve_duration = [&](Microseconds raw_duration) -> Microseconds {
+    const Microseconds duration = ClampNonNegativeDuration(raw_duration);
+    return duration > 0.0 ? duration : fallback_duration;
+  };
+  if (!selected_event_indices.empty() || !selected_counter_points.empty()) {
+    const size_t num_entries = timeline_data.TimedEventCount();
     Microseconds min_start = std::numeric_limits<Microseconds>::infinity();
     Microseconds max_end = -std::numeric_limits<Microseconds>::infinity();
 
-    selected_event_indices_.ForEachSetBit([&](int idx) {
+    selected_event_indices.ForEachSetBit([&](int idx) {
       if (static_cast<size_t>(idx) < num_entries) {
-        const Microseconds start = timeline_data_.EntryStartUs(idx);
-        Microseconds duration = timeline_data_.EntryTotalUs(idx);
-        if (std::isnan(duration) || duration <= 0) {
-          duration = kMinVisibleEventDuration;
-        }
+        const Microseconds start = timeline_data.EntryStartUs(idx);
+        if (!std::isfinite(start)) return;
+        const Microseconds duration =
+            resolve_duration(timeline_data.EntryTotalUs(idx));
         min_start = std::min(min_start, start);
         max_end = std::max(max_end, start + duration);
       }
     });
+    for (const auto& [group_idx, sample_idx] : selected_counter_points) {
+      const auto it = timeline_data.counter_data_by_group_index.find(group_idx);
+      if (it == timeline_data.counter_data_by_group_index.end()) continue;
+      if (sample_idx >= 0 &&
+          static_cast<size_t>(sample_idx) < it->second.timestamps.size()) {
+        const Microseconds ts = it->second.timestamps[sample_idx];
+        if (!std::isfinite(ts)) continue;
+        min_start = std::min(min_start, ts);
+        max_end = std::max(max_end, ts);
+      }
+    }
     if (min_start <= max_end) {
       return TimeRange(min_start, max_end);
     }
-  } else if (selected_event_index_ >= 0 &&
-             static_cast<size_t>(selected_event_index_) <
-                 timeline_data_.TimedEventCount()) {
+  } else if (selected_event_index >= 0 &&
+             static_cast<size_t>(selected_event_index) <
+                 timeline_data.TimedEventCount()) {
     const Microseconds start =
-        timeline_data_.EntryStartUs(selected_event_index_);
-    Microseconds duration = timeline_data_.EntryTotalUs(selected_event_index_);
-    if (std::isnan(duration) || duration <= 0) {
-      duration = kMinVisibleEventDuration;
-    }
+        timeline_data.EntryStartUs(selected_event_index);
+    if (!std::isfinite(start)) return std::nullopt;
+    const Microseconds duration =
+        resolve_duration(timeline_data.EntryTotalUs(selected_event_index));
     return TimeRange(start, start + duration);
   }
   return std::nullopt;
+}
+
+}  // namespace
+
+// Computes the bounding time range of the active selection, handling either
+// multiple selection (via selected_event_indices_) or single selection
+// (via selected_event_index_). Returns std::nullopt if no event is selected.
+std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
+  return ComputeSelectionBoundingRange(
+      timeline_data_, selected_event_indices_, /*selected_counter_points=*/{},
+      selected_event_index_, kMinVisibleEventDuration);
+}
+
+std::optional<TimeRange> Timeline::GetSelectionMetricsTimeRange() const {
+  return ComputeSelectionBoundingRange(timeline_data_, selected_event_indices_,
+                                       selected_counter_points_,
+                                       selected_event_index_,
+                                       /*fallback_duration=*/0.0);
 }
 
 void Timeline::ExpandGroupAndAncestors(int group_index) {
@@ -8394,23 +8437,29 @@ void Timeline::DrawEvent(int group_index, int event_index,
             ToggleSelectedTimeRange(TimeRange(start, end));
           }
 
-          const bool had_multi_selection = !selected_event_indices_.empty() ||
-                                           !selected_counter_points_.empty();
-          selected_event_indices_.clear();
-          selected_counter_points_.clear();
+          if (IsMultiSelectModifierHeld()) {
+            // Toggle after all rows are drawn: an event can be drawn twice, and
+            // of overlapping events only the topmost one was clicked.
+            toggled_event_index_ = event_index;
+          } else {
+            const bool had_multi_selection = !selected_event_indices_.empty() ||
+                                             !selected_counter_points_.empty();
+            selected_event_indices_.clear();
+            selected_counter_points_.clear();
 
-          if (selected_event_index_ != event_index || had_multi_selection) {
-            ClearCounterSelection();
-            selected_group_index_ = group_index;
-            SetSelectedEventIndex(event_index);
+            if (selected_event_index_ != event_index || had_multi_selection) {
+              ClearCounterSelection();
+              selected_group_index_ = group_index;
+              SetSelectedEventIndex(event_index);
 
-            EmitEventSelected(event_index);
+              EmitEventSelected(event_index);
+            }
           }
         }  // close if (is_click)
       }  // close if (IsMouseReleased)
     }
 
-    if (selected_event_index_ == event_index) {
+    if (IsEventOutlined(event_index, is_instant, rect.right - rect.left)) {
       if (is_instant) {
         const Pixel centerX = rect.left;
         const Pixel chevron_half_width =
@@ -8526,6 +8575,7 @@ void Timeline::DrawEventsForLevel(int group_index,
           .global_level = global_level,
           .group = grp,
           .level_max_duration = pyramid.level_max_duration,
+          .has_instant_events = pyramid.has_instant_events,
           .raw_events_compacted = pyramid.raw_events_compacted,
           .first_idx = first_idx,
           .last_idx = last_idx,
@@ -8584,6 +8634,7 @@ void Timeline::DrawEventsForLevel(int group_index,
 
   Pixel last_drawn_right = -std::numeric_limits<Pixel>::infinity();
   Pixel last_instant_px_col = -std::numeric_limits<Pixel>::infinity();
+  Pixel last_multi_selected_instant_px_col = last_instant_px_col;
   for (size_t k = first_idx; k < last_idx; ++k) {
     const int event_index = events[k];
     if (event_index < 0 || static_cast<size_t>(event_index) >= total_events) {
@@ -8599,21 +8650,33 @@ void Timeline::DrawEventsForLevel(int group_index,
     }
 
     const bool is_instant = dur <= 1e-06;
-    const bool is_selected = (selected_event_index_ == event_index);
     const bool matches_search = !search_query_.empty() &&
                                 matching_event_indices_.contains(event_index);
 
     if (is_instant) {
       const Pixel px_col =
           std::floor(TimeToScreenX(start, pos.x, px_per_time_unit));
-      if (!is_selected && !matches_search && px_col == last_instant_px_col) {
+      // Besides the selected event and search matches, draw at most one instant
+      // event per pixel column, plus one of the multi-selection so that its
+      // outline shows.
+      const bool is_multi_selected =
+          selected_event_indices_.contains(event_index);
+      if (event_index != selected_event_index_ && !matches_search &&
+          px_col == (is_multi_selected ? last_multi_selected_instant_px_col
+                                       : last_instant_px_col)) {
         continue;
       }
       last_instant_px_col = px_col;
-    } else if (!is_selected && !matches_search) {
+      if (is_multi_selected) last_multi_selected_instant_px_col = px_col;
+    } else if (!matches_search) {
       const Pixel raw_left = TimeToScreenX(start, pos.x, px_per_time_unit);
       const Pixel raw_right = TimeToScreenX(end, pos.x, px_per_time_unit);
-      if (raw_left < last_drawn_right && raw_right <= last_drawn_right + 0.5f) {
+      const Pixel clipped_width =
+          std::min(raw_right, pos.x + max.x) - std::max(raw_left, pos.x);
+      const bool is_outlined =
+          IsEventOutlined(event_index, /*is_instant=*/false, clipped_width);
+      if (!is_outlined && raw_left < last_drawn_right &&
+          raw_right <= last_drawn_right + 0.5f) {
         continue;
       }
     }
@@ -10937,6 +11000,40 @@ void Timeline::ProcessPendingScroll() {
   group_index_to_scroll_to_ = -1;
 }
 
+void Timeline::EmitEventDeselected() {
+  has_reported_single_selection_ = false;
+  EventData event_data;
+  event_data.try_emplace(kEventSelectedIndex, -1);
+  event_data.try_emplace(kEventSelectedName, std::string());
+  event_data.try_emplace(kEventSelectedStart, 0.0);
+  event_data.try_emplace(kEventSelectedDuration, 0.0);
+  event_data.try_emplace(kEventSelectedStartFormatted, std::string());
+  event_data.try_emplace(kEventSelectedDurationFormatted, std::string());
+
+  event_callback_(kEventSelected, event_data);
+}
+
+void Timeline::ToggleEventInMultiSelection(int event_index) {
+  const bool had_single_selection = selected_event_index_ != -1;
+  if (had_single_selection) {
+    selected_event_indices_.insert(selected_event_index_);
+    SetSelectedEventIndex(-1);
+  }
+  ClearCounterSelection();
+  if (selected_event_indices_.contains(event_index)) {
+    selected_event_indices_.erase(event_index);
+  } else {
+    selected_event_indices_.insert(event_index);
+  }
+  if ((had_single_selection || has_reported_single_selection_) &&
+      selected_event_indices_.empty()) {
+    EmitEventDeselected();
+  }
+  CalculateAndEmitMetrics(GetSelectionMetricsTimeRange());
+  // The rows were already drawn with the previous outlines.
+  if (redraw_callback_) redraw_callback_();
+}
+
 void Timeline::HandleEventDeselection() {
   const bool has_single_selection = has_reported_single_selection_ ||
                                     selected_event_index_ != -1 ||
@@ -10958,22 +11055,19 @@ void Timeline::HandleEventDeselection() {
         has_reported_single_selection_ = false;
         SetSelectedEventIndex(-1);
         ClearCounterSelection();
-
-        EventData event_data;
-        event_data.try_emplace(kEventSelectedIndex, -1);
-        event_data.try_emplace(kEventSelectedName, std::string());
-        event_data.try_emplace(kEventSelectedStart, 0.0);
-        event_data.try_emplace(kEventSelectedDuration, 0.0);
-        event_data.try_emplace(kEventSelectedStartFormatted, std::string());
-        event_data.try_emplace(kEventSelectedDurationFormatted, std::string());
-
-        event_callback_(kEventSelected, event_data);
+        EmitEventDeselected();
       }
 
       if (has_rectangle_selection) {
         selected_event_indices_.clear();
         selected_counter_points_.clear();
-        CalculateAndEmitMetrics();
+        // In select mode, HandleMouseRelease() emits the metrics after a click.
+        if (mouse_mode_ != MouseMode::kSelect || !is_selecting_) {
+          CalculateAndEmitMetrics();
+        } else {
+          // Canceling the click before that has to emit them as well.
+          cleared_multi_selection_on_press_ = true;
+        }
       }
 
       if (redraw_callback_) redraw_callback_();
@@ -11064,10 +11158,13 @@ void Timeline::HandleMouseDown(Pixel timeline_origin_x) {
     if (mouse_mode_ == MouseMode::kSelect && !is_selecting_) {
       is_selecting_ = true;
       selection_end_pos_ = io.MousePos;
-      cleared_multi_selection_on_press_ =
-          !selected_event_indices_.empty() || !selected_counter_points_.empty();
-      selected_event_indices_.clear();
-      selected_counter_points_.clear();
+      // A click with Ctrl/Cmd toggles an event in the multi-selection.
+      if (!IsMultiSelectModifierHeld()) {
+        cleared_multi_selection_on_press_ = !selected_event_indices_.empty() ||
+                                            !selected_counter_points_.empty();
+        selected_event_indices_.clear();
+        selected_counter_points_.clear();
+      }
     } else if (mouse_mode_ != MouseMode::kSelect) {
       is_selecting_ = io.KeyShift || mouse_mode_ == MouseMode::kTiming;
       if (is_selecting_) {
@@ -11324,6 +11421,10 @@ bool Timeline::HandleSelectionOrTimeRangeAddition(
                (IsReleaseAClick() || cleared_multi_selection)) {
       // Simple click in Select mode (or a drag back within click distance that
       // already cleared a prior multi-selection on press) clears UI metrics.
+      // A press with Ctrl/Cmd did not clear the multi-selection yet if it is
+      // released outside of the tracks.
+      selected_event_indices_.clear();
+      selected_counter_points_.clear();
       CalculateAndEmitMetrics();
     }
   } else if (current_selected_time_range_ &&
@@ -12868,7 +12969,8 @@ void Timeline::FindSelectedEvents(const ImRect& full_selection_rect) {
   }
 }
 
-void Timeline::CalculateAndEmitMetrics() {
+void Timeline::CalculateAndEmitMetrics(
+    const std::optional<TimeRange>& selection_range) {
   if (selected_event_indices_.empty() && selected_counter_points_.empty()) {
     event_callback_(kEventsSelected, EventData());
     return;
@@ -12876,8 +12978,11 @@ void Timeline::CalculateAndEmitMetrics() {
 
   Microseconds selection_start_us = 0;
   Microseconds selection_extent_us = 0;
-  if (selection_start_pos_ && selection_end_pos_ &&
-      visible_range_->duration() > 0) {
+  if (selection_range.has_value()) {
+    selection_start_us = selection_range->start();
+    selection_extent_us = selection_range->duration();
+  } else if (selection_start_pos_ && selection_end_pos_ &&
+             visible_range_->duration() > 0) {
     ImRect timeline_area = GetTimelineArea();
     double px_per_time = current_timeline_width_ / visible_range_->duration();
     Microseconds start_us =

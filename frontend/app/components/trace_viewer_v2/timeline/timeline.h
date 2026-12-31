@@ -974,6 +974,9 @@ class Timeline {
   }
 
   void CalculateAndEmitMetrics_for_test() { CalculateAndEmitMetrics(); }
+  std::optional<TimeRange> selection_metrics_time_range_for_test() const {
+    return GetSelectionMetricsTimeRange();
+  }
   EntryBitset& selected_event_indices_for_test() {
     return selected_event_indices_;
   }
@@ -3397,11 +3400,26 @@ class Timeline {
 
   // Computes the bounding time range of the active selection, handling either
   // multiple selection (via selected_event_indices_) or single selection
-  // (via selected_event_index_). Returns std::nullopt if no event is selected.
+  // (via selected_event_index_). Returns std::nullopt if no event is selected,
+  // even if counter samples are.
   std::optional<TimeRange> GetSelectionTimeRange() const;
+  // Computes the exact bounding time range of the active selection, including
+  // counter samples, using `ClampNonNegativeDuration()` without
+  // minimum-duration padding, for metrics emission. Returns std::nullopt if
+  // nothing is selected.
+  std::optional<TimeRange> GetSelectionMetricsTimeRange() const;
+
+  // Adds an event to the multi-selection or removes it. An event that is
+  // selected on its own becomes a part of the multi-selection first.
+  void ToggleEventInMultiSelection(int event_index);
+  // Notifies the listener that there is no single selected event anymore.
+  void EmitEventDeselected();
 
   void FindSelectedEvents(const ImRect& selection_rect);
-  void CalculateAndEmitMetrics();
+  // The payload describes the selection as covering `selection_range` or, by
+  // default, the time range of the current box selection.
+  void CalculateAndEmitMetrics(
+      const std::optional<TimeRange>& selection_range = std::nullopt);
   void DrawSelectionRectangle();
 
   // Draws a notification toast at the bottom of the timeline.
@@ -3475,6 +3493,16 @@ class Timeline {
       const std::optional<OverlayPillHitTarget>& delete_target,
       const std::optional<OverlayPillHitTarget>& edit_target);
   void EmitEditAnnotationLabel(const OverlayPillHitTarget& target) const;
+
+  // Returns true if `event_index` should draw a selection outline given its
+  // clipped on-screen `width`. Single-selected events are always outlined;
+  // multi-selected events are outlined when instant or at least
+  // `kMinMultiSelectionOutlineWidth` wide.
+  bool IsEventOutlined(int event_index, bool is_instant, Pixel width) const {
+    return event_index == selected_event_index_ ||
+           ((is_instant || width >= kMinMultiSelectionOutlineWidth) &&
+            selected_event_indices_.contains(event_index));
+  }
 
   // Helper to calculate the timeline area.
   ImRect GetTimelineArea() const;
@@ -3804,6 +3832,7 @@ class Timeline {
     // `tile.max_end >= visible_start_time`.
     bool stream_to_dynamic_gpu = false;
     Microseconds level_max_duration = 0.0;
+    bool has_instant_events = false;
     bool raw_events_compacted = false;
     size_t first_idx = 0;
     size_t last_idx = 0;
@@ -3910,8 +3939,21 @@ class Timeline {
   // MRU entries pinned against self-eviction.
   const ZoomMipEntry* absl_nullable GetOrBuildZoomMipChunk(
       int lvl, int zoom_tier, int chunk_idx, size_t pinned_front_count = 0);
-  void DrawMipSelectedAndHoveredOverlays(const MipTileDrawRequest& request,
-                                         const HoveredTileState& hovered);
+  // Returns false if no event of the level can get an outline as a part of the
+  // multi-selection, so that its tiles do not have to be searched for them.
+  bool CanOutlineMultiSelectedEvents(const MipTileDrawRequest& request) const {
+    return !selected_event_indices_.empty() &&
+           (request.has_instant_events ||
+            request.level_max_duration * request.px_per_time_unit >=
+                kMinMultiSelectionOutlineWidth);
+  }
+  // Returns true if `event_index` is a visible part of the multi-selection and
+  // instant or wide enough on screen to be outlined.
+  bool IsMultiSelectedMipTileEventOutlined(
+      int event_index, const MipTileDrawRequest& request) const;
+  void DrawMipSelectedAndHoveredOverlays(
+      const MipTileDrawRequest& request, const HoveredTileState& hovered,
+      absl::Span<const int> multi_selected_overlays = {});
   size_t CountOverlappingEventsUpTo(int global_level, size_t first_idx,
                                     size_t last_idx,
                                     Microseconds visible_start_time,
@@ -4422,6 +4464,8 @@ class Timeline {
   std::optional<ImVec2> selection_start_pos_;
   std::optional<ImVec2> selection_end_pos_;
   EntryBitset selected_event_indices_;
+  // Event that was clicked with Ctrl/Cmd this frame, or -1.
+  int toggled_event_index_ = -1;
   std::vector<std::pair<int, int>> selected_counter_points_;
 
   Microseconds drag_start_time_ = 0.0;

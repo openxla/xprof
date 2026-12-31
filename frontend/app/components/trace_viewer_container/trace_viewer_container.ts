@@ -526,6 +526,8 @@ function detectMacPlatform(): boolean {
 
 interface ParsedBoxSelectionPayload {
   isBoxSelection: boolean;
+  // Whether events, and not only counter samples, are selected.
+  hasEvents: boolean;
   anchor: RegionAnnotationAnchor | null;
 }
 
@@ -548,18 +550,23 @@ function parseSelectModeBoxSelection(
     Pick<EventsSelectedEventDetail, 'selectionStartUs' | 'selectionExtentUs'>
   >,
 ): ParsedBoxSelectionPayload {
-  if (!dataString) return {isBoxSelection: false, anchor: null};
+  if (!dataString) {
+    return {isBoxSelection: false, hasEvents: false, anchor: null};
+  }
   try {
     const parsed: unknown = JSON.parse(dataString);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {isBoxSelection: false, anchor: null};
+      return {isBoxSelection: false, hasEvents: false, anchor: null};
     }
     const obj = parsed as Record<string, unknown>;
     const isBoxSelection =
       'metrics' in obj || 'rawEvents' in obj || 'counters' in obj;
     if (!isBoxSelection) {
-      return {isBoxSelection: false, anchor: null};
+      return {isBoxSelection: false, hasEvents: false, anchor: null};
     }
+    const hasEvents = [obj['metrics'], obj['rawEvents']].some(
+      (events) => Array.isArray(events) && events.length > 0,
+    );
     const startUs = preferFinite(
       bounds?.selectionStartUs,
       obj['selectionStartUs'],
@@ -575,7 +582,7 @@ function parseSelectModeBoxSelection(
       !Number.isFinite(extentUs) ||
       extentUs < 0
     ) {
-      return {isBoxSelection: true, anchor: null};
+      return {isBoxSelection: true, hasEvents, anchor: null};
     }
     let eventCount = 0;
     const metrics = obj['metrics'];
@@ -599,10 +606,11 @@ function parseSelectModeBoxSelection(
       eventCount += counters.length;
     }
     if (extentUs === 0 && eventCount === 0) {
-      return {isBoxSelection: true, anchor: null};
+      return {isBoxSelection: true, hasEvents, anchor: null};
     }
     return {
       isBoxSelection: true,
+      hasEvents,
       anchor: {
         kind: 'region',
         startUs,
@@ -611,7 +619,7 @@ function parseSelectModeBoxSelection(
       },
     };
   } catch {
-    return {isBoxSelection: false, anchor: null};
+    return {isBoxSelection: false, hasEvents: false, anchor: null};
   }
 }
 
@@ -4268,6 +4276,11 @@ export class TraceViewerContainer
     }
 
     window.addEventListener('keydown', this.keyDownEventListener);
+    // Panels with buttons stop the propagation of Space keyup events.
+    window.addEventListener('keyup', this.spacePanKeyUpListener, {
+      capture: true,
+    });
+    window.addEventListener('blur', this.spacePanBlurListener);
     if (this.useTraceViewerV2) {
       this.initializeWasm.emit();
     }
@@ -4343,6 +4356,10 @@ export class TraceViewerContainer
       this.selectedEventDependenciesEventListener,
     );
     window.removeEventListener('keydown', this.keyDownEventListener);
+    window.removeEventListener('keyup', this.spacePanKeyUpListener, {
+      capture: true,
+    });
+    window.removeEventListener('blur', this.spacePanBlurListener);
     window.removeEventListener('mouseup', this.mouseUpEventListener);
     this.isMouseUpListenerAttached = false;
     ++this.miniGraphFocusRestoreSeq;
@@ -4842,11 +4859,93 @@ export class TraceViewerContainer
     ) {
       this.timelinePlayer.togglePlay();
       event.preventDefault();
+    } else if (event.key === ' ') {
+      if (this.startSpacePan(event)) {
+        // Keep the page from scrolling, also when the key repeats.
+        event.preventDefault();
+      }
     } else if (isSettingsShortcut) {
       this.toggleSettings.emit();
       event.preventDefault();
     }
   }
+
+  // The mode to return to when Space, which pans while it is held, is released.
+  private modeBeforeSpacePan?: MouseMode;
+
+  /**
+   * Switches to pan mode until Space is released. Returns whether Space pans,
+   * i.e. whether it is not meant for the control or dialog that has the focus.
+   */
+  private startSpacePan(event: KeyboardEvent): boolean {
+    if (this.modeBeforeSpacePan !== undefined) return true;
+    // `event.defaultPrevented` is not checked: the canvas captures the keyboard
+    // while a mouse button is held on it.
+    if (
+      event.repeat ||
+      event.isComposing ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.shiftKey ||
+      this.isContainerHidden() ||
+      hasOpenOverlayDialog(this.el.nativeElement, /* includeMenus= */ true) ||
+      this.isFocusInFindableTextPanel() ||
+      this.isSpaceForFocusedControl(event)
+    ) {
+      return false;
+    }
+    this.modeBeforeSpacePan = this.currentMouseMode;
+    this.setTemporaryMouseMode(MouseMode.PAN);
+    return true;
+  }
+
+  private endSpacePan(): void {
+    const mode = this.modeBeforeSpacePan;
+    if (mode === undefined) return;
+    this.modeBeforeSpacePan = undefined;
+    this.setTemporaryMouseMode(mode);
+  }
+
+  // Unlike `setMouseMode()`, neither saves the mode nor moves the focus.
+  private setTemporaryMouseMode(mode: MouseMode): void {
+    this.currentMouseMode = mode;
+    this.traceViewerModule?.application.instance().setMouseMode(mode);
+    this.cdRef.markForCheck();
+  }
+
+  private isSpaceForFocusedControl(event: KeyboardEvent): boolean {
+    const target = event.composedPath()[0] ?? event.target;
+    if (!(target instanceof Element)) return false;
+    const control = target.closest(
+      'a[href], button, select, summary, [role="button"], [role="checkbox"], ' +
+        '[role="combobox"], [role="link"], [role="menuitem"], ' +
+        '[role="option"], [role="radio"], [role="slider"], ' +
+        '[role="switch"], [role="tab"]',
+    );
+    // Setting a mouse mode focuses its button, on which Space does nothing.
+    return (
+      control !== null && !control.matches('.mode-btn[aria-checked="true"]')
+    );
+  }
+
+  private readonly spacePanKeyUpListener = (event: KeyboardEvent) => {
+    // On macOS, `key` is a non-breaking space while Option is held.
+    if (
+      this.modeBeforeSpacePan === undefined ||
+      (event.key !== ' ' && event.code !== 'Space')
+    ) {
+      return;
+    }
+    // Some browsers click a focused button on keyup.
+    event.preventDefault();
+    this.endSpacePan();
+  };
+
+  // The release is not reported to a window that lost the focus.
+  private readonly spacePanBlurListener = () => {
+    this.endSpacePan();
+  };
 
   private handleV1KeyDown(event: KeyboardEvent): void {
     // Disable hotkey listening when typing in the input box
@@ -5393,7 +5492,7 @@ export class TraceViewerContainer
         e.detail,
       );
       if (boxSelection.isBoxSelection) {
-        this.hasSelectedEvent = false;
+        this.hasSelectedEvent = boxSelection.hasEvents;
         this.lastSelectedEventIdentity = undefined;
         this.clearMiniGraphNavHistory();
       }
@@ -5921,6 +6020,8 @@ export class TraceViewerContainer
   }
 
   setMouseMode(mode: MouseMode): void {
+    // A mode that is chosen while Space is held stays when it is released.
+    this.modeBeforeSpacePan = undefined;
     this.currentMouseMode = mode;
     // Trace Viewer v1 keeps its own mouse mode, so a mode that is set while it
     // is shown neither reaches the v2 module nor is saved.

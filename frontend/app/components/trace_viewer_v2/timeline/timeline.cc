@@ -5223,11 +5223,10 @@ void Timeline::Draw() {
   // Apply ongoing mouse-drag pan before computing `px_per_time_unit_val` and
   // drawing ruler, grid, tracks, and overlays so all layers render at the
   // dragged viewport on the same frame without shear or cursor lag.
-  pan_drag_applied_this_frame_ = is_dragging_ && ImGui::IsMouseDown(0) &&
-                                 !time_range_resizing_state_.has_value() &&
-                                 !is_selecting_ &&
-                                 mouse_mode_ != MouseMode::kZoom;
-  if (pan_drag_applied_this_frame_) {
+  if (is_dragging_ && ImGui::IsMouseDown(0) &&
+      !time_range_resizing_state_.has_value() && !is_selecting_ &&
+      mouse_mode_ != MouseMode::kZoom) {
+    // Warn at the boundary only once the drag passes click jitter distance.
     is_mouse_drag_panning_ = true;
     Pan(-ImGui::GetIO().MouseDelta.x,
         /*warn_at_boundary=*/HasMovedBeyondClickDistance());
@@ -7108,6 +7107,23 @@ EventLookupStatus Timeline::RevealEventByIdentity(
   return result.status;
 }
 
+TimeRange Timeline::ComputeEventNavigationRange(const TimeRange& span,
+                                                bool keep_span_visible) const {
+  // Set the visible duration to 2.5 times the span's duration to provide
+  // context around the event(s), clamped between 10us and 5s to prevent
+  // zooming in too far on short events or out too far on long events.
+  Microseconds duration = std::clamp(
+      span.duration() * kEventNavigationZoomFactor,
+      kEventNavigationMinDurationMicros, kEventNavigationMaxDurationMicros);
+  if (keep_span_visible) {
+    duration = std::max(span.duration(), duration);
+  }
+  const Microseconds center = span.center();
+  TimeRange new_range = {center - duration / 2.0, center + duration / 2.0};
+  ConstrainTimeRange(new_range);
+  return new_range;
+}
+
 void Timeline::ZoomEvent(int event_index) {
   if (event_index < 0 ||
       static_cast<size_t>(event_index) >= timeline_data_.TimedEventCount()) {
@@ -7119,17 +7135,8 @@ void Timeline::ZoomEvent(int event_index) {
   // Instant events can have a NaN duration.
   const Microseconds event_duration =
       ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
-  // When navigating to an event, set the visible duration to 2.5 times the
-  // event's duration to provide context around the event. Clamp the
-  // duration between 10us and 5s to prevent zooming in too far on
-  // short events or zooming out too far on long events.
-  const Microseconds duration =
-      std::max(kEventNavigationMinDurationMicros,
-               std::min(event_duration * kEventNavigationZoomFactor,
-                        kEventNavigationMaxDurationMicros));
-  const Microseconds center = start + event_duration / 2.0;
-  TimeRange new_range = {center - duration / 2.0, center + duration / 2.0};
-  ConstrainTimeRange(new_range);
+  const TimeRange new_range = ComputeEventNavigationRange(
+      TimeRange(start, start + event_duration), /*keep_span_visible=*/false);
 
   // Capture the pre-jump view scroll anchor before expanding tracks mutates
   // the layout, only when this zoom will actually navigate to a new range.
@@ -7141,6 +7148,22 @@ void Timeline::ZoomEvent(int event_index) {
   SetVisibleRange(new_range, /*animate=*/true);
 
   EmitEventSelected(event_index);
+}
+
+bool Timeline::ZoomToSelection() {
+  if (selected_event_index_ != -1) {
+    ZoomEvent(selected_event_index_);
+    return true;
+  }
+  if (selected_event_indices_.empty()) return false;
+  // Like `ZoomEvent()`, center on instant events instead of padding them.
+  const std::optional<TimeRange> selection =
+      GetSelectionTimeRange(/*fallback_duration=*/0.0);
+  if (!selection.has_value()) return false;
+  SetVisibleRange(
+      ComputeEventNavigationRange(*selection, /*keep_span_visible=*/true),
+      /*animate=*/true);
+  return true;
 }
 
 void Timeline::SelectPreviousEvent() {
@@ -7259,10 +7282,11 @@ std::optional<TimeRange> ComputeSelectionBoundingRange(
 // Computes the bounding time range of the active selection, handling either
 // multiple selection (via selected_event_indices_) or single selection
 // (via selected_event_index_). Returns std::nullopt if no event is selected.
-std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
+std::optional<TimeRange> Timeline::GetSelectionTimeRange(
+    Microseconds fallback_duration) const {
   return ComputeSelectionBoundingRange(
       timeline_data_, selected_event_indices_, /*selected_counter_points=*/{},
-      selected_event_index_, kMinVisibleEventDuration);
+      selected_event_index_, fallback_duration);
 }
 
 std::optional<TimeRange> Timeline::GetSelectionMetricsTimeRange() const {
@@ -10826,9 +10850,8 @@ bool Timeline::HandleKeyboard() {
   }
 
   // Zoom to selection ('f')
-  if (ImGui::IsKeyPressed(ImGuiKey_F)) {
-    if (selected_event_index_ != -1) {
-      ZoomEvent(selected_event_index_);
+  if (ImGui::IsKeyPressed(ImGuiKey_F, /*repeat=*/false)) {
+    if (ZoomToSelection()) {
       is_interacting = true;
     }
   }
@@ -11458,13 +11481,7 @@ void Timeline::HandleMouseDrag(Pixel timeline_origin_x) {
         Zoom(std::exp(io.MouseDelta.y * kMouseDragZoomSpeed));
       }
     } else {
-      if (!pan_drag_applied_this_frame_) {
-        // Warn at the boundary only once the drag passes click jitter distance.
-        is_mouse_drag_panning_ = true;
-        Pan(-io.MouseDelta.x,
-            /*warn_at_boundary=*/HasMovedBeyondClickDistance());
-        is_mouse_drag_panning_ = false;
-      }
+      // Draw() already applied the horizontal part of the pan.
       Scroll(-io.MouseDelta.y);
     }
   }

@@ -3922,14 +3922,10 @@ export class TraceViewerContainer
 
   private handleV2KeyDown(event: KeyboardEvent): void {
     if (isEditableKeyboardEventTarget(event)) return;
+    const isSettingsShortcut =
+      event.key === ';' && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (this.showFeatureOnboarding) {
-      if (
-        event.key === ';' &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !this.hasOpenModalDialog()
-      ) {
+      if (isSettingsShortcut && !this.hasOpenModalDialog()) {
         this.toggleSettings.emit();
         event.preventDefault();
       } else {
@@ -3983,7 +3979,7 @@ export class TraceViewerContainer
     ) {
       this.timelinePlayer.togglePlay();
       event.preventDefault();
-    } else if (event.key === ';') {
+    } else if (isSettingsShortcut) {
       this.toggleSettings.emit();
       event.preventDefault();
     }

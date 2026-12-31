@@ -39,6 +39,7 @@ import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
+import {Observable, of, throwError} from 'rxjs';
 import {objectUrlFromSafeSource, setAnchorHref} from 'safevalues/dom';
 import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 
@@ -157,6 +158,11 @@ const DAY_MS = 24 * HOUR_MS;
  */
 function getStorageKey(sessionId: string): string | undefined {
   return sessionId ? `${COMMENTS_STORAGE_PREFIX}${sessionId}` : undefined;
+}
+
+function readDiskRaw(sessionId: string): string | undefined {
+  const key = getStorageKey(sessionId);
+  return key ? readStorageItem(key) : undefined;
 }
 
 function readStorageItem(key: string): string | undefined {
@@ -604,10 +610,7 @@ export function formatAnnotationsMarkdown(
   return `${sections.join('\n\n')}\n`;
 }
 
-/** Loads persisted comments for a trace session from localStorage. */
-export function loadStoredComments(sessionId: string): CommentThread[] {
-  const key = getStorageKey(sessionId);
-  const raw = key ? readStorageItem(key) : undefined;
+function parseStoredComments(raw: string | undefined): CommentThread[] {
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -622,6 +625,11 @@ export function loadStoredComments(sessionId: string): CommentThread[] {
   } catch {
     return [];
   }
+}
+
+/** Loads persisted comments for a trace session from localStorage. */
+export function loadStoredComments(sessionId: string): CommentThread[] {
+  return parseStoredComments(readDiskRaw(sessionId));
 }
 
 /** Returns how many persisted comments of a trace session are unresolved. */
@@ -1421,6 +1429,815 @@ interface CommentDrafts {
     readonly originalText: string;
     readonly originalResolved: boolean;
   };
+}
+
+const SAVE_FAILED_MESSAGE =
+  'The annotations could not be saved in this browser.';
+const MERGE_BLOCKED_MESSAGE = `Another tab changed these annotations, and both versions together exceed the limit of ${MAX_STORED_THREADS}. Yours are not saved. Export them, or delete some to save the rest.`;
+
+function dirtyLimitError(): Observable<never> {
+  return throwError(
+    () =>
+      new CommentsStoreError(
+        'quota_exceeded',
+        'Too many sessions have unsaved browser annotations. Export or clear one before editing more.',
+      ),
+  );
+}
+
+interface DirtyLocalSessionState {
+  readonly diskRaw: string | undefined;
+  readonly baseThreads: readonly CommentThread[];
+  readonly threads: readonly CommentThread[];
+  readonly blockedDiskRaw?: string;
+}
+
+const MAX_DIRTY_LOCAL_SESSIONS = 10;
+
+type LocalCommitResult =
+  | {
+      readonly status: 'saved';
+      readonly threads: readonly CommentThread[];
+      readonly renamedThreadIds: ReadonlyMap<string, string>;
+      readonly reconciled: boolean;
+    }
+  | {
+      readonly status: 'staged' | 'merge_blocked';
+      readonly threads: readonly CommentThread[];
+    }
+  | {readonly status: 'dirty_limit'};
+
+interface ReconcileIdRenames {
+  readonly threadIds: Map<string, string>;
+  readonly replyIds: Map<string, Map<string, string>>;
+}
+
+function allocateDistinctId(usedIds: Set<string>): string {
+  let candidate = allocateThreadId();
+  while (usedIds.has(candidate)) {
+    candidate = allocateThreadId();
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function threadsHaveSameAnchor(a: CommentThread, b: CommentThread): boolean {
+  return (
+    a.anchorOp === b.anchorOp &&
+    anchorEqual(a.anchor, b.anchor) &&
+    anchorEventEqual(a.anchorEvent, b.anchorEvent)
+  );
+}
+
+function replyEqual(a: CommentReply, b: CommentReply): boolean {
+  return (
+    a.id === b.id &&
+    a.author === b.author &&
+    numbersEqual(a.createdAtMs, b.createdAtMs) &&
+    numbersEqual(a.updatedAtMs, b.updatedAtMs) &&
+    a.text === b.text
+  );
+}
+
+function repliesEqual(
+  a: readonly CommentReply[],
+  b: readonly CommentReply[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!replyEqual(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function threadsListEqual(
+  a: readonly CommentThread[],
+  b: readonly CommentThread[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!threadEqual(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function threadEqual(a: CommentThread, b: CommentThread): boolean {
+  return (
+    a.id === b.id &&
+    a.author === b.author &&
+    a.initials === b.initials &&
+    numbersEqual(a.createdAtMs, b.createdAtMs) &&
+    numbersEqual(a.updatedAtMs, b.updatedAtMs) &&
+    numbersEqual(a.version, b.version) &&
+    threadsHaveSameAnchor(a, b) &&
+    a.text === b.text &&
+    a.resolved === b.resolved &&
+    a.resolvedBy === b.resolvedBy &&
+    repliesEqual(a.replies, b.replies)
+  );
+}
+
+function mergeRepliesAgainstBase(
+  baseReplies: readonly CommentReply[],
+  dirtyReplies: readonly CommentReply[],
+  externalReplies: readonly CommentReply[],
+  usedIds: Set<string>,
+  renamedReplyIds?: Map<string, string>,
+): CommentReply[] {
+  const baseById = new Map(baseReplies.map((r) => [r.id, r]));
+  const dirtyById = new Map(dirtyReplies.map((r) => [r.id, r]));
+  const externalById = new Map(externalReplies.map((r) => [r.id, r]));
+  const merged: CommentReply[] = [];
+
+  for (const reply of dirtyReplies) {
+    const base = baseById.get(reply.id);
+    if (!base) {
+      const ext = externalById.get(reply.id);
+      if (!ext) {
+        merged.push(reply);
+      } else if (!replyEqual(ext, reply)) {
+        // Keep the persisted external reply's ID and re-ID the unsaved local one.
+        const newId = allocateDistinctId(usedIds);
+        renamedReplyIds?.set(reply.id, newId);
+        merged.push({...reply, id: newId});
+      }
+      continue;
+    }
+    const ext = externalById.get(reply.id);
+    const localChanged = !replyEqual(reply, base);
+    if (!ext) {
+      if (localChanged) merged.push(reply);
+      continue;
+    }
+    const extChanged = !replyEqual(ext, base);
+    merged.push(!localChanged && extChanged ? ext : reply);
+  }
+
+  for (const ext of externalReplies) {
+    const base = baseById.get(ext.id);
+    if (!base) {
+      merged.push(ext);
+    } else if (!dirtyById.has(ext.id) && !replyEqual(ext, base)) {
+      merged.push(ext);
+    }
+  }
+  return merged;
+}
+
+function mergeThreadAgainstBase(
+  base: CommentThread,
+  thread: CommentThread,
+  ext: CommentThread,
+  usedIds: Set<string>,
+  renamedReplyIds?: Map<string, string>,
+): {readonly merged: CommentThread; readonly conflictCopy?: CommentThread} {
+  const localTextChanged = thread.text !== base.text;
+  const extTextChanged = ext.text !== base.text;
+  const localResolvedChanged = thread.resolved !== base.resolved;
+  const localAnchorChanged = !threadsHaveSameAnchor(thread, base);
+  const extAnchorChanged = !threadsHaveSameAnchor(ext, base);
+  const mergedReplies = mergeRepliesAgainstBase(
+    base.replies,
+    thread.replies,
+    ext.replies,
+    usedIds,
+    renamedReplyIds,
+  );
+  const anchorSource = localAnchorChanged ? thread : ext;
+  const {
+    anchor: _ignoredAnchor,
+    anchorEvent: _ignoredAnchorEvent,
+    ...rest
+  } = thread;
+  const merged: CommentThread = {
+    ...rest,
+    text: localTextChanged ? thread.text : ext.text,
+    resolved: localResolvedChanged ? thread.resolved : ext.resolved,
+    anchorOp: anchorSource.anchorOp,
+    ...(anchorSource.anchorEvent
+      ? {anchorEvent: anchorSource.anchorEvent}
+      : {}),
+    ...(anchorSource.anchor ? {anchor: anchorSource.anchor} : {}),
+    replies: mergedReplies,
+  };
+
+  const textConflict =
+    localTextChanged && extTextChanged && thread.text !== ext.text;
+  const anchorConflict =
+    localAnchorChanged &&
+    extAnchorChanged &&
+    !threadsHaveSameAnchor(thread, ext);
+  const conflictCopy =
+    textConflict || anchorConflict
+      ? {
+          ...ext,
+          id: allocateDistinctId(usedIds),
+          replies: [],
+        }
+      : undefined;
+  return conflictCopy ? {merged, conflictCopy} : {merged};
+}
+
+/**
+ * Merges the unsaved threads of this tab with what another tab stored in the
+ * meantime. Returns undefined if the result would not fit in
+ * `MAX_STORED_THREADS`, because then a note that a user wrote would be lost.
+ */
+function reconcileDirtyLocalThreads(
+  dirty: DirtyLocalSessionState,
+  externalThreads: readonly CommentThread[],
+  renames?: ReconcileIdRenames,
+): CommentThread[] | undefined {
+  const baseById = new Map(dirty.baseThreads.map((t) => [t.id, t]));
+  const dirtyById = new Map(dirty.threads.map((t) => [t.id, t]));
+  const externalById = new Map(externalThreads.map((t) => [t.id, t]));
+  const seedThreads = [...dirty.threads, ...externalThreads];
+  observeThreadIds(seedThreads);
+  const usedIds = new Set<string>();
+  for (const t of seedThreads) {
+    usedIds.add(t.id);
+    for (const r of t.replies) {
+      usedIds.add(r.id);
+    }
+  }
+
+  const externallyAdded: CommentThread[] = [];
+  for (const ext of externalThreads) {
+    if (baseById.has(ext.id)) continue;
+    externallyAdded.push(ext);
+  }
+
+  const reconciled: CommentThread[] = [];
+  const conflictCopies: CommentThread[] = [];
+  for (const thread of dirty.threads) {
+    const base = baseById.get(thread.id);
+    if (!base) {
+      const ext = externalById.get(thread.id);
+      if (!ext) {
+        reconciled.push(thread);
+      } else if (!threadEqual(ext, thread)) {
+        // Keep the persisted external thread's ID and re-ID the unsaved local one.
+        const newId = allocateDistinctId(usedIds);
+        renames?.threadIds.set(thread.id, newId);
+        reconciled.push({...thread, id: newId});
+      }
+      continue;
+    }
+    const ext = externalById.get(thread.id);
+    const localChanged = !threadEqual(thread, base);
+    if (!ext) {
+      if (localChanged) reconciled.push(thread);
+      continue;
+    }
+    const externalChanged = !threadEqual(ext, base);
+    if (!localChanged) {
+      reconciled.push(externalChanged ? ext : thread);
+      continue;
+    }
+    if (!externalChanged) {
+      reconciled.push(thread);
+      continue;
+    }
+
+    const threadReplyRenames = renames ? new Map<string, string>() : undefined;
+    const {merged, conflictCopy} = mergeThreadAgainstBase(
+      base,
+      thread,
+      ext,
+      usedIds,
+      threadReplyRenames,
+    );
+    if (renames && threadReplyRenames && threadReplyRenames.size > 0) {
+      renames.replyIds.set(thread.id, threadReplyRenames);
+    }
+    reconciled.push(merged);
+    if (conflictCopy) {
+      conflictCopies.push(conflictCopy);
+    }
+  }
+
+  // Preserve threads that were modified externally after being deleted locally.
+  for (const ext of externalThreads) {
+    const base = baseById.get(ext.id);
+    if (base && !dirtyById.has(ext.id) && !threadEqual(ext, base)) {
+      conflictCopies.push(ext);
+    }
+  }
+
+  const merged = [...externallyAdded, ...conflictCopies, ...reconciled];
+  const authoredCount = merged.filter(
+    (t) => !isAutoListedCanvasThread(t),
+  ).length;
+  return authoredCount <= MAX_STORED_THREADS
+    ? trimStoredThreads(merged)
+    : undefined;
+}
+
+/** Default `CommentsStore` backed by browser `localStorage`. */
+@Injectable({providedIn: 'root'})
+export class LocalStorageCommentsStore implements CommentsStore {
+  readonly mode = 'local' as const;
+  private readonly dirtySessions = new Map<string, DirtyLocalSessionState>();
+
+  /** Returns whether `sessionId` currently has unsaved dirty edits in memory. */
+  hasDirtySession(sessionId: string): boolean {
+    return this.dirtySessions.has(sessionId);
+  }
+
+  /**
+   * Returns the latest reconciled local threads for `sessionId`.
+   *
+   * An unsaved thread or reply gets a new ID if another tab has stored a
+   * different one under its ID. As with `load`, only the returned threads tell
+   * so: afterwards the old ID stands for the one of the other tab, so callers
+   * must write with the IDs of their latest read. The write methods themselves
+   * accept the ID that the unsaved thread or reply had until then.
+   */
+  currentThreads(sessionId: string): readonly CommentThread[] {
+    if (!sessionId) return [];
+    return this.readCurrentThreads(sessionId).threads;
+  }
+
+  load(sessionId: string): Observable<CommentsSnapshot> {
+    if (!sessionId) {
+      return of({
+        threads: [],
+        canWrite: false,
+        maxThreads: MAX_STORED_THREADS,
+      });
+    }
+    const {threads} = this.readCurrentThreads(sessionId);
+    const saveFailed = this.dirtySessions.has(sessionId);
+    return of({
+      threads,
+      canWrite: true,
+      maxThreads: MAX_STORED_THREADS,
+      ...(saveFailed ? {saveFailed: true} : {}),
+    });
+  }
+
+  createThread(
+    sessionId: string,
+    input: CreateThreadInput,
+  ): Observable<CommentThread> {
+    if (!sessionId) {
+      return throwError(
+        () => new CommentsStoreError('invalid_argument', 'Missing session ID.'),
+      );
+    }
+    const anchor =
+      input.anchor !== undefined
+        ? normalizeAnnotationAnchor(input.anchor)
+        : undefined;
+    if (input.anchor !== undefined && !anchor) {
+      return throwError(
+        () =>
+          new CommentsStoreError(
+            'invalid_argument',
+            'Invalid annotation anchor.',
+          ),
+      );
+    }
+    const {
+      threads: current,
+      diskRaw,
+      baseThreads,
+      currentDiskRaw,
+      blockedExternalThreads,
+    } = this.readCurrentThreads(sessionId);
+    const anchorEvent = anchor?.kind === 'event' ? anchor.event : undefined;
+    const thread: CommentThread = {
+      id: allocateThreadId(current),
+      author: 'You',
+      initials: 'ME',
+      createdAtMs: Date.now(),
+      anchorOp: input.anchorOp,
+      ...(anchorEvent ? {anchorEvent} : {}),
+      ...(anchor ? {anchor} : {}),
+      text: input.text,
+      resolved: false,
+      replies: [],
+    };
+    const commit = this.commitThreads(
+      sessionId,
+      [thread, ...current],
+      diskRaw,
+      baseThreads,
+      {
+        hasCurrentDiskRaw: true,
+        currentDiskRaw,
+        blockedExternalThreads,
+      },
+    );
+    return this.commitResultToObservable(commit, (saved) => {
+      const savedId = saved.renamedThreadIds.get(thread.id) ?? thread.id;
+      return saved.threads.find((t) => t.id === savedId) ?? thread;
+    });
+  }
+
+  addReply(
+    sessionId: string,
+    threadId: string,
+    text: string,
+  ): Observable<CommentThread> {
+    return this.mutateThread(sessionId, threadId, (thread, all) => ({
+      ...thread,
+      replies: [
+        ...thread.replies,
+        {
+          id: allocateThreadId(all),
+          author: 'You',
+          createdAtMs: Date.now(),
+          text,
+        },
+      ],
+    }));
+  }
+
+  updateThread(
+    sessionId: string,
+    threadId: string,
+    patch: UpdateThreadInput,
+  ): Observable<CommentThread> {
+    return this.mutateThread(sessionId, threadId, (thread) => {
+      const {
+        anchorEvent: existingAnchorEvent,
+        anchor: existingAnchor,
+        ...rest
+      } = thread;
+      const nextAnchor =
+        patch.anchor !== undefined
+          ? normalizeAnnotationAnchor(patch.anchor)
+          : existingAnchor;
+      if (patch.anchor !== undefined && !nextAnchor) {
+        throw new CommentsStoreError(
+          'invalid_argument',
+          'Invalid annotation anchor.',
+        );
+      }
+      const nextAnchorEvent =
+        patch.anchor !== undefined
+          ? nextAnchor?.kind === 'event'
+            ? nextAnchor.event
+            : undefined
+          : existingAnchorEvent;
+      return {
+        ...rest,
+        text: patch.text,
+        anchorOp: patch.anchorOp ?? thread.anchorOp,
+        ...(nextAnchorEvent ? {anchorEvent: nextAnchorEvent} : {}),
+        ...(nextAnchor ? {anchor: nextAnchor} : {}),
+      };
+    });
+  }
+
+  setResolved(
+    sessionId: string,
+    threadId: string,
+    resolved: boolean,
+  ): Observable<CommentThread> {
+    return this.mutateThread(sessionId, threadId, (thread) => ({
+      ...thread,
+      resolved,
+    }));
+  }
+
+  deleteThread(sessionId: string, threadId: string): Observable<void> {
+    if (!sessionId) {
+      return throwError(
+        () => new CommentsStoreError('invalid_argument', 'Missing session ID.'),
+      );
+    }
+    const {
+      threads: current,
+      diskRaw,
+      baseThreads,
+      currentDiskRaw,
+      blockedExternalThreads,
+      renamedThreadIds,
+    } = this.readCurrentThreads(sessionId);
+    const effectiveThreadId = renamedThreadIds.get(threadId) ?? threadId;
+    const remaining = current.filter((c) => c.id !== effectiveThreadId);
+    if (remaining.length === current.length) {
+      return throwError(
+        () => new CommentsStoreError('not_found', 'Thread not found.'),
+      );
+    }
+    const commit = this.commitThreads(
+      sessionId,
+      remaining,
+      diskRaw,
+      baseThreads,
+      {
+        hasCurrentDiskRaw: true,
+        currentDiskRaw,
+        blockedExternalThreads,
+      },
+    );
+    return this.commitResultToObservable(commit, () => undefined);
+  }
+
+  deleteReply(
+    sessionId: string,
+    threadId: string,
+    replyId: string,
+  ): Observable<CommentThread> {
+    return this.mutateThread(
+      sessionId,
+      threadId,
+      (thread, _all, renamedReplies) => {
+        const effectiveReplyId = renamedReplies?.get(replyId) ?? replyId;
+        const replies = thread.replies.filter((r) => r.id !== effectiveReplyId);
+        if (replies.length === thread.replies.length) {
+          throw new CommentsStoreError('not_found', 'Reply not found.');
+        }
+        return {...thread, replies};
+      },
+    );
+  }
+
+  replaceAll(
+    sessionId: string,
+    threads: readonly CommentThread[],
+  ): ReplaceAllResult {
+    if (!sessionId) return {status: 'rejected'};
+    const dirty = this.dirtySessions.get(sessionId);
+    const currentDiskRaw = readDiskRaw(sessionId);
+    const diskRaw = dirty ? dirty.diskRaw : currentDiskRaw;
+    const baseThreads = dirty
+      ? dirty.baseThreads
+      : parseStoredComments(currentDiskRaw);
+    const commit = this.commitThreads(
+      sessionId,
+      threads,
+      diskRaw,
+      baseThreads,
+      {
+        hasCurrentDiskRaw: true,
+        currentDiskRaw,
+      },
+    );
+    if (commit.status === 'dirty_limit') return {status: 'rejected'};
+    if (commit.status === 'saved') {
+      return {
+        status: 'saved',
+        threads: commit.threads,
+        reconciled: commit.reconciled,
+      };
+    }
+    return {status: commit.status, threads: commit.threads};
+  }
+
+  /** Says why the last edits of `sessionId` are not stored. */
+  saveFailedReason(sessionId: string): string {
+    return this.isMergeBlocked(sessionId)
+      ? MERGE_BLOCKED_MESSAGE
+      : SAVE_FAILED_MESSAGE;
+  }
+
+  private commitResultToObservable<T>(
+    commit: LocalCommitResult,
+    buildValue: (saved: {
+      readonly threads: readonly CommentThread[];
+      readonly renamedThreadIds: ReadonlyMap<string, string>;
+    }) => T,
+  ): Observable<T> {
+    if (commit.status === 'saved') return of(buildValue(commit));
+    if (commit.status === 'dirty_limit') return dirtyLimitError();
+    if (commit.status === 'merge_blocked') {
+      return throwError(
+        () => new CommentsStoreError('storage_failed', MERGE_BLOCKED_MESSAGE),
+      );
+    }
+    return throwError(
+      () => new CommentsStoreError('storage_failed', SAVE_FAILED_MESSAGE),
+    );
+  }
+
+  /**
+   * Returns whether another tab stored changes that do not fit together with
+   * the unsaved ones of this tab.
+   */
+  private isMergeBlocked(sessionId: string): boolean {
+    const dirty = this.dirtySessions.get(sessionId);
+    if (!dirty) return false;
+    const currentRaw = readDiskRaw(sessionId);
+    if (dirty.diskRaw === currentRaw) return false;
+    if (currentRaw !== undefined && dirty.blockedDiskRaw === currentRaw) {
+      return true;
+    }
+    const blocked = !reconcileDirtyLocalThreads(
+      dirty,
+      parseStoredComments(currentRaw),
+    );
+    if (blocked && currentRaw !== undefined) {
+      this.dirtySessions.set(sessionId, {...dirty, blockedDiskRaw: currentRaw});
+    }
+    return blocked;
+  }
+
+  private readCurrentThreads(sessionId: string): {
+    readonly threads: CommentThread[];
+    readonly diskRaw: string | undefined;
+    readonly baseThreads: readonly CommentThread[];
+    readonly currentDiskRaw: string | undefined;
+    readonly blockedExternalThreads?: readonly CommentThread[];
+    readonly renamedThreadIds: ReadonlyMap<string, string>;
+    readonly renamedReplyIds: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  } {
+    const emptyThreadRenames = new Map<string, string>();
+    const emptyReplyRenames = new Map<string, ReadonlyMap<string, string>>();
+    const diskRaw = readDiskRaw(sessionId);
+    const dirty = this.dirtySessions.get(sessionId);
+    if (!dirty) {
+      const diskThreads = parseStoredComments(diskRaw);
+      return {
+        threads: diskThreads,
+        diskRaw,
+        baseThreads: diskThreads,
+        currentDiskRaw: diskRaw,
+        renamedThreadIds: emptyThreadRenames,
+        renamedReplyIds: emptyReplyRenames,
+      };
+    }
+    if (dirty.diskRaw === diskRaw) {
+      return {
+        threads: [...dirty.threads],
+        diskRaw: dirty.diskRaw,
+        baseThreads: dirty.baseThreads,
+        currentDiskRaw: diskRaw,
+        renamedThreadIds: emptyThreadRenames,
+        renamedReplyIds: emptyReplyRenames,
+      };
+    }
+    const externalThreads = parseStoredComments(diskRaw);
+    const renames: ReconcileIdRenames = {
+      threadIds: new Map(),
+      replyIds: new Map(),
+    };
+    const reconciled = reconcileDirtyLocalThreads(
+      dirty,
+      externalThreads,
+      renames,
+    );
+    if (!reconciled) {
+      // Both versions are kept: the unsaved one here, the other one in storage.
+      if (diskRaw !== undefined && dirty.blockedDiskRaw !== diskRaw) {
+        this.dirtySessions.set(sessionId, {...dirty, blockedDiskRaw: diskRaw});
+      }
+      return {
+        threads: [...dirty.threads],
+        diskRaw: dirty.diskRaw,
+        baseThreads: dirty.baseThreads,
+        currentDiskRaw: diskRaw,
+        blockedExternalThreads: externalThreads,
+        renamedThreadIds: emptyThreadRenames,
+        renamedReplyIds: emptyReplyRenames,
+      };
+    }
+    if (threadsListEqual(reconciled, externalThreads)) {
+      this.dirtySessions.delete(sessionId);
+    } else {
+      this.setDirtySession(sessionId, {
+        diskRaw,
+        baseThreads: externalThreads,
+        threads: reconciled,
+      });
+    }
+    return {
+      threads: reconciled,
+      diskRaw,
+      baseThreads: externalThreads,
+      currentDiskRaw: diskRaw,
+      renamedThreadIds: renames.threadIds,
+      renamedReplyIds: renames.replyIds,
+    };
+  }
+
+  private commitThreads(
+    sessionId: string,
+    nextThreads: readonly CommentThread[],
+    diskRaw: string | undefined,
+    baseThreads: readonly CommentThread[],
+    options?: {
+      readonly hasCurrentDiskRaw?: boolean;
+      readonly currentDiskRaw?: string | undefined;
+      readonly blockedExternalThreads?: readonly CommentThread[];
+    },
+  ): LocalCommitResult {
+    const trimmed = trimStoredThreads(nextThreads);
+    const latestDiskRaw = options?.hasCurrentDiskRaw
+      ? options.currentDiskRaw
+      : readDiskRaw(sessionId);
+    const renames: ReconcileIdRenames = {
+      threadIds: new Map(),
+      replyIds: new Map(),
+    };
+    // Storage differs from `diskRaw` if changes of another tab did not fit so
+    // far. They must not be overwritten, but this edit may have made room.
+    const reconciledExternal = latestDiskRaw !== diskRaw;
+    const threadsToSave = !reconciledExternal
+      ? trimmed
+      : reconcileDirtyLocalThreads(
+          {diskRaw, baseThreads, threads: trimmed},
+          options?.blockedExternalThreads ??
+            parseStoredComments(latestDiskRaw),
+          renames,
+        );
+    if (!threadsToSave) {
+      return this.setDirtySession(sessionId, {
+        diskRaw,
+        baseThreads,
+        threads: trimmed,
+        ...(latestDiskRaw !== undefined ? {blockedDiskRaw: latestDiskRaw} : {}),
+      })
+        ? {status: 'merge_blocked', threads: trimmed}
+        : {status: 'dirty_limit'};
+    }
+    if (saveStoredComments(sessionId, threadsToSave)) {
+      this.dirtySessions.delete(sessionId);
+      return {
+        status: 'saved',
+        threads: threadsToSave,
+        renamedThreadIds: renames.threadIds,
+        reconciled: reconciledExternal,
+      };
+    }
+    return this.setDirtySession(sessionId, {
+      diskRaw,
+      baseThreads,
+      threads: trimmed,
+    })
+      ? {status: 'staged', threads: trimmed}
+      : {status: 'dirty_limit'};
+  }
+
+  private setDirtySession(
+    sessionId: string,
+    state: DirtyLocalSessionState,
+  ): boolean {
+    if (
+      !this.dirtySessions.has(sessionId) &&
+      this.dirtySessions.size >= MAX_DIRTY_LOCAL_SESSIONS
+    ) {
+      return false;
+    }
+    this.dirtySessions.set(sessionId, state);
+    return true;
+  }
+
+  private mutateThread(
+    sessionId: string,
+    threadId: string,
+    transform: (
+      thread: CommentThread,
+      all: readonly CommentThread[],
+      renamedReplies?: ReadonlyMap<string, string>,
+    ) => CommentThread,
+  ): Observable<CommentThread> {
+    if (!sessionId) {
+      return throwError(
+        () => new CommentsStoreError('invalid_argument', 'Missing session ID.'),
+      );
+    }
+    const {
+      threads: current,
+      diskRaw,
+      baseThreads,
+      currentDiskRaw,
+      blockedExternalThreads,
+      renamedThreadIds,
+      renamedReplyIds,
+    } = this.readCurrentThreads(sessionId);
+    const effectiveThreadId = renamedThreadIds.get(threadId) ?? threadId;
+    const idx = current.findIndex((c) => c.id === effectiveThreadId);
+    if (idx < 0) {
+      return throwError(
+        () => new CommentsStoreError('not_found', 'Thread not found.'),
+      );
+    }
+    let updatedThread: CommentThread;
+    try {
+      updatedThread = transform(
+        current[idx],
+        current,
+        renamedReplyIds.get(effectiveThreadId),
+      );
+    } catch (err) {
+      return throwError(() => err);
+    }
+    const next = current.map((c, i) => (i === idx ? updatedThread : c));
+    const commit = this.commitThreads(sessionId, next, diskRaw, baseThreads, {
+      hasCurrentDiskRaw: true,
+      currentDiskRaw,
+      blockedExternalThreads,
+    });
+    return this.commitResultToObservable(commit, (saved) => {
+      const savedId =
+        saved.renamedThreadIds.get(effectiveThreadId) ?? effectiveThreadId;
+      return saved.threads.find((t) => t.id === savedId) ?? updatedThread;
+    });
+  }
 }
 
 /**

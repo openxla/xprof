@@ -208,12 +208,27 @@ export interface UpdateThreadInput {
 /**
  * What `CommentsStore.replaceAll` did with the new threads:
  *
- * - `saved`: They are stored.
- * - `staged`: They could not be stored yet, but the store keeps them and tries
- *   again with the next edit.
- * - `rejected`: The store still has the previous threads.
+ * - `saved`: Persisted `threads` (which may include reconciled external edits,
+ *   conflict copies, or renamed IDs when `reconciled` is true).
+ * - `staged`: Could not be written to storage yet (e.g. quota), so the store
+ *   keeps `threads` in memory and retries on the next write.
+ * - `merge_blocked`: Another tab's changes could not be merged within the
+ *   thread cap, so the store keeps `threads` in memory without overwriting
+ *   storage.
+ * - `rejected`: The store still holds the previous threads (e.g. missing
+ *   session ID or dirty-session cap reached).
  */
-export type ReplaceAllResult = 'saved' | 'staged' | 'rejected';
+export type ReplaceAllResult =
+  | {
+      readonly status: 'saved';
+      readonly threads: readonly CommentThread[];
+      readonly reconciled: boolean;
+    }
+  | {
+      readonly status: 'staged' | 'merge_blocked';
+      readonly threads: readonly CommentThread[];
+    }
+  | {readonly status: 'rejected'};
 
 /** Storage abstraction decoupling Annotations UI from browser or remote storage. */
 export interface CommentsStore {

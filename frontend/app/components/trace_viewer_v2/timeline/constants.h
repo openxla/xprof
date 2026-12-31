@@ -68,7 +68,7 @@ inline constexpr int kMinorTickDivisions = 5;
 // Rendering Constants
 // These constants are used for rendering flame chart events and track layout.
 // go/keep-sorted start
-inline constexpr ImDrawFlags kImDrawFlags = ImDrawFlags_RoundCornersDefault_;
+inline constexpr ImDrawFlags kImDrawFlags = ImDrawFlags_RoundCornersAll;
 inline constexpr ImU32 kDefaultTextColor = kBlackColor;
 inline constexpr Microseconds kMinVisibleEventDuration = 1000.0;
 inline constexpr Pixel kCornerRounding = 0.0f;

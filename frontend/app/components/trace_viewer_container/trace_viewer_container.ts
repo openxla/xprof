@@ -1218,6 +1218,9 @@ export class TraceViewerContainer
   counterColumns = ['counter', 'series', 'time', 'value'];
 
   @Input() set selectedEventProperties(data: SelectedEventProperty[]) {
+    const prevHloTextProp = this.rightSideProperties.find(
+      (p) => p.property === 'HLO Text',
+    );
     this.selectedEventPropertiesDataSource.data = data;
 
     const metrics = data.filter((prop) => prop.hasOwnProperty('occurrences'));
@@ -1264,6 +1267,17 @@ export class TraceViewerContainer
       return orderA - orderB;
     });
     this.rightSideProperties = rightProps;
+    const nextHloTextProp = this.rightSideProperties.find(
+      (p) => p.property === 'HLO Text',
+    );
+    if (
+      Boolean(prevHloTextProp) !== Boolean(nextHloTextProp) ||
+      prevHloTextProp?.value !== nextHloTextProp?.value
+    ) {
+      // Switching or remounting the mini graph outlet destroys the `<svg>`
+      // without firing `mouseleave` or `blur`.
+      this.clearMiniGraphHighlight();
+    }
   }
 
   isHloTextCollapsed = true;
@@ -1360,6 +1374,83 @@ export class TraceViewerContainer
     this.onMiniGraphNodeClick(node);
   }
 
+  /**
+   * The mini graph nodes under the pointer and with the keyboard focus. The
+   * timeline highlights the event of the hovered one, or else of the focused
+   * one.
+   */
+  private hoveredMiniGraphNode?: HloMiniGraphNode;
+  private focusedMiniGraphNode?: HloMiniGraphNode;
+
+  /** Called without a node when the pointer leaves the node it was over. */
+  onMiniGraphNodeHover(node?: HloMiniGraphNode): void {
+    this.hoveredMiniGraphNode = node;
+    if (
+      node === undefined &&
+      this.temporaryHighlightSource !== undefined &&
+      this.temporaryHighlightSource !== 'mini_graph'
+    ) {
+      return;
+    }
+    this.highlightMiniGraphNodeEvent();
+  }
+
+  /** Called without a node when the focused node loses the focus. */
+  onMiniGraphNodeFocus(node?: HloMiniGraphNode): void {
+    this.focusedMiniGraphNode = node;
+    if (
+      node === undefined &&
+      this.temporaryHighlightSource !== undefined &&
+      this.temporaryHighlightSource !== 'mini_graph'
+    ) {
+      return;
+    }
+    this.highlightMiniGraphNodeEvent();
+  }
+
+  /**
+   * Clears mini graph hover/focus tracking and removes any `'mini_graph'`
+   * timeline highlight (used when the graph is hidden, remounted, or reset
+   * without firing `mouseleave` or `blur`).
+   */
+  private clearMiniGraphHighlight(): void {
+    this.hoveredMiniGraphNode = undefined;
+    this.focusedMiniGraphNode = undefined;
+    this.clearTemporaryHighlight('mini_graph');
+  }
+
+  /**
+   * Highlights on the timeline the event that a click on the hovered or
+   * focused mini graph node would select, so that the user can see where it is
+   * before going there.
+   */
+  private highlightMiniGraphNodeEvent(): void {
+    const node = this.hoveredMiniGraphNode ?? this.focusedMiniGraphNode;
+    if (!node?.clickable) {
+      this.clearTemporaryHighlight('mini_graph');
+      return;
+    }
+    const highlighted =
+      node.role === 'selected'
+        ? this.traceViewerModule?.SetTemporaryHighlightSelectedEvent?.()
+        : this.traceViewerModule?.SetTemporaryHighlightAdjacentEvent?.(
+            node.name,
+            node.role === 'operand',
+          );
+    // Either call replaces the highlight of any feature, and removes it if
+    // the node has no event after all.
+    this.temporaryHighlightSource = highlighted ? 'mini_graph' : undefined;
+  }
+
+  /** Returns the node of the current mini graph that stands for `node`. */
+  private findMiniGraphNode(
+    node: HloMiniGraphNode | undefined,
+  ): HloMiniGraphNode | undefined {
+    return this.miniGraph?.nodes.find(
+      (other) => other.role === node?.role && other.name === node?.name,
+    );
+  }
+
   trackByMiniGraphNode(index: number, node: HloMiniGraphNode): string {
     return `${node.role}:${node.name}`;
   }
@@ -1380,6 +1471,19 @@ export class TraceViewerContainer
           clickableConsumerNames: this.resolvedConsumerNames,
         })
       : undefined;
+    // A node that the new graph no longer has got no `mouseleave` or `blur`.
+    // One that it still has may now stand for another event.
+    this.hoveredMiniGraphNode = this.findMiniGraphNode(
+      this.hoveredMiniGraphNode,
+    );
+    const focused = this.findMiniGraphNode(this.focusedMiniGraphNode);
+    this.focusedMiniGraphNode = focused?.clickable ? focused : undefined;
+    if (
+      this.temporaryHighlightSource === undefined ||
+      this.temporaryHighlightSource === 'mini_graph'
+    ) {
+      this.highlightMiniGraphNodeEvent();
+    }
   }
 
   getPropPreview(prop: SelectedEventProperty): string {
@@ -2547,6 +2651,8 @@ export class TraceViewerContainer
       this.awaitingLoadAfterDatasetReset = false;
       // A new WASM module starts without a highlight.
       this.temporaryHighlightSource = undefined;
+      this.hoveredMiniGraphNode = undefined;
+      this.focusedMiniGraphNode = undefined;
       // A new WASM module starts with an empty view history.
       this.canGoToPreviousView = false;
       this.canGoToNextView = false;
@@ -2594,6 +2700,7 @@ export class TraceViewerContainer
       this.pauseFeatureOnboarding();
       this.hasReachedIdle = false;
       this.cancelCanvasLabelEdit();
+      this.clearMiniGraphHighlight();
       this.resetTemporaryHighlight();
       this.resumeTourAfterSettings = false;
       this.pendingReplayResumeSteps = null;
@@ -2618,6 +2725,12 @@ export class TraceViewerContainer
       (arrowsChanged && this.hloDependencyArrowsAvailable)
     ) {
       this.maybeTriggerFeatureOnboarding();
+    }
+    if (
+      (changes['customDrawerOpen'] && this.customDrawerOpen) ||
+      (changes['eventDetailColumns'] && !this.isSingleEventTable())
+    ) {
+      this.clearMiniGraphHighlight();
     }
     const hasRightSidePanel =
       this.rightSidePanelEnabled &&
@@ -3082,6 +3195,8 @@ export class TraceViewerContainer
   private readonly datasetResetEventListener = () => {
     this.cancelCanvasLabelEdit();
     this.resetTraceUndoState();
+    this.hoveredMiniGraphNode = undefined;
+    this.focusedMiniGraphNode = undefined;
     this.resetTemporaryHighlight();
     this.restoredAnnotationsSessionId = '';
     this.datasetReadyForAnnotationRestore = false;

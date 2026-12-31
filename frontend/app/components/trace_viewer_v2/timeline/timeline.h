@@ -2913,6 +2913,33 @@ class Timeline {
                ? (scroll_y - header_pinned_offset_)
                : 0.0f;
   }
+  // Height of the band at the top of the tracks viewport that the sticky Pinned
+  // section occupies, or 0 while the section scrolls with the other tracks.
+  Pixel StickyBandHeight() const {
+    return sticky_offset_ > 0.0f ? PinnedSectionHeight() : 0.0f;
+  }
+  // Draws the rows `flattened_groups_[begin, end)` that intersect the vertical
+  // span [view_top, view_top + view_height) of the track area. Returns true if
+  // the layout changed.
+  bool DrawTrackRows(size_t begin, size_t end, const ImVec2& tracks_start_pos,
+                     const ImVec2& tracks_start_screen_pos,
+                     Pixel content_region_avail_width,
+                     double px_per_time_unit_val, Pixel view_top,
+                     Pixel view_height);
+  struct StickyTrackRowsResult {
+    bool layout_changed = false;
+    bool pinned_section_toggled = false;
+  };
+  // Draws the Pinned section docked at the top of the viewport and the tracks
+  // that scroll underneath it.
+  StickyTrackRowsResult DrawStickyTrackRows(const ImVec2& tracks_start_pos,
+                                            Pixel content_region_avail_width,
+                                            double px_per_time_unit_val,
+                                            Pixel scroll_y,
+                                            Pixel window_height);
+  // Keeps the rows of the sticky Pinned section in place after one of them was
+  // toggled and the section became too tall to stay sticky.
+  void UnstickPinnedSectionIfTooTall();
 
   // --- Motion -------------------------------------------------------------
   // Returns true if the group's row should be drawn: it is visible, or it is

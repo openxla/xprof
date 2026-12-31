@@ -5280,16 +5280,18 @@ void Timeline::Draw() {
       !is_dragging_track() && !minimap_dragging_ &&
       !pointer_over_overlay_pill_ &&
       resizer_screen_rect.Contains(ImGui::GetIO().MousePos);
+  if (total_tracks_height > 0.0f) {
+    // Always supply the authoritative content height before `BeginChild` so
+    // ImGui does not inflate `ContentSize.y` from sticky pinned rows drawn at
+    // `tracks_start_pos.y + sticky_offset_` when total track height shrinks,
+    // and so `SetNextWindowScroll()` does not clamp against a stale height.
+    ImGui::SetNextWindowContentSize(ImVec2(0.0f, total_tracks_height));
+  }
   const bool restored_scroll_this_frame = should_restore_scroll_;
   if (should_restore_scroll_) {
-    // Pass the updated content height and target scroll offset *before*
-    // `BeginChild("Tracks")` so ImGui commits the scroll on this frame rather
-    // than deferring `SetScrollY()` by a frame or clamping against the previous
-    // frame's shorter content height. Passing `-1.0f` for X preserves any
-    // horizontal scroll position.
-    if (total_tracks_height > 0.0f) {
-      ImGui::SetNextWindowContentSize(ImVec2(0.0f, total_tracks_height));
-    }
+    // Pass the target scroll offset *before* `BeginChild("Tracks")` so ImGui
+    // commits the scroll on this frame rather than deferring `SetScrollY()` by
+    // a frame. Passing `-1.0f` for X preserves any horizontal scroll position.
     ImGui::SetNextWindowScroll(ImVec2(-1.0f, last_scroll_y_));
     should_restore_scroll_ = false;
   }
@@ -5326,62 +5328,23 @@ void Timeline::Draw() {
   // Compute sticky offset for the Pinned section when it fits within the
   // viewport budget and the user has scrolled past its natural top offset.
   sticky_offset_ = ComputeStickyOffset(scroll_y, window_height);
+  // The input and data handlers below can change the layout before the shadow
+  // under the band is drawn.
+  const Pixel sticky_band_height = StickyBandHeight();
 
-  // Find first visible item or item intersecting scroll_y using binary search.
-  // Rows tucked away by an accordion transition break the ordering the search
-  // relies on, so transitions (which last a few frames) scan from the start.
-  auto it =
-      layout_transition_.active
-          ? flattened_groups_.begin()
-          : std::lower_bound(flattened_groups_.begin(), flattened_groups_.end(),
-                             scroll_y, [this](const Group* group, Pixel y) {
-                               return this->GetGroupBottom(group) < y;
-                             });
-
-  // Draw visible groups.
-  for (; it != flattened_groups_.end(); ++it) {
-    const Group* group_ptr = *it;
-    const bool is_header = IsVirtualHeader(group_ptr);
-    int group_index = -1;
-    if (!is_header) {
-      group_index = GetGroupIndex(group_ptr);
-      if (!IsGroupDrawn(group_index)) {
-        continue;
-      }
-    }
-
-    const Pixel group_top = GetGroupTop(group_ptr);
-    if (group_top > scroll_y + window_height) {
-      if (!layout_transition_.active) {
-        // NOMUTANTS(SBR): Equivalent viewport-culling early exit; group_top is
-        // monotonically non-decreasing when !layout_transition_.active.
-        break;
-      }
-      continue;
-    }
-    const Pixel group_bottom = GetGroupBottom(group_ptr);
-    if (group_bottom < scroll_y) {
-      // Rows above the viewport (only reachable while scanning linearly during
-      // a transition; the binary search skips them).
-      continue;
-    }
-
-    if (is_header) {
-      // The "Hidden" and "Pinned" headers have no row while their sections
-      // have no processes.
-      if (group_bottom > group_top &&
-          DrawHeaderRow(group_ptr, tracks_start_screen_pos, group_top,
-                        group_bottom)) {
-        needs_layout_update = true;
-      }
-      continue;
-    }
-
-    if (DrawTrackRow(group_index, tracks_start_pos, tracks_start_screen_pos,
-                     content_region_avail_width, px_per_time_unit_val, scroll_y,
-                     window_height)) {
+  bool pinned_section_toggled = false;
+  if (sticky_offset_ > 0.0f) {
+    const StickyTrackRowsResult sticky_result = DrawStickyTrackRows(
+        tracks_start_pos, content_region_avail_width, px_per_time_unit_val,
+        scroll_y, window_height);
+    if (sticky_result.layout_changed) {
       needs_layout_update = true;
     }
+    pinned_section_toggled = sticky_result.pinned_section_toggled;
+  } else if (DrawTrackRows(0, flattened_groups_.size(), tracks_start_pos,
+                           tracks_start_screen_pos, content_region_avail_width,
+                           px_per_time_unit_val, scroll_y, window_height)) {
+    needs_layout_update = true;
   }
   absl::erase_if(chevron_openness_, [this](const auto& kv) {
     return !active_chevrons_.contains(kv.first);
@@ -5478,11 +5441,12 @@ void Timeline::Draw() {
                         ImGuiWindowFlags_NoInputs |
                         ImGuiWindowFlags_NoBackground);
   // Like a sticky CSS header, the ruler casts a soft shadow over the tracks
-  // once they are scrolled underneath it.
+  // once they are scrolled underneath it. A sticky Pinned section docks to the
+  // ruler, so the shadow moves to its bottom edge.
   if (last_scroll_y_ > 0.0f) {
     DrawDropShadow(ImGui::GetWindowDrawList(), ruler_start_screen_pos.x,
                    ruler_start_screen_pos.x + content_region_avail_width,
-                   ruler_start_screen_pos.y + kRulerHeight,
+                   ruler_start_screen_pos.y + kRulerHeight + sticky_band_height,
                    kStickyHeaderShadowHeight, kStickyHeaderShadowOpacity);
   }
   // `DrawFlows` and `DrawSelectedTimeRanges` should be called after all other
@@ -5591,6 +5555,9 @@ void Timeline::Draw() {
   if (needs_layout_update) {
     pending_history_scroll_view_.reset();
     UpdateLevelPositions(timeline_data_);
+    if (pinned_section_toggled) {
+      UnstickPinnedSectionIfTooTall();
+    }
     if (redraw_callback_) redraw_callback_();
   } else if ((motion_in_progress_ ||
               IsPointerOverOverlayPill() != pointer_over_overlay_pill_) &&
@@ -5669,6 +5636,130 @@ bool Timeline::DrawLabelResizer(const ImVec2& ruler_start_pos,
   }
   ImGui::EndChild();
   return is_resizer_hovered;
+}
+
+bool Timeline::DrawTrackRows(size_t begin, size_t end,
+                             const ImVec2& tracks_start_pos,
+                             const ImVec2& tracks_start_screen_pos,
+                             Pixel content_region_avail_width,
+                             double px_per_time_unit_val, Pixel view_top,
+                             Pixel view_height) {
+  bool needs_layout_update = false;
+  // Find first visible item or item intersecting view_top using binary search.
+  // Rows tucked away by an accordion transition break the ordering the search
+  // relies on, so transitions (which last a few frames) scan from the start.
+  const auto first = flattened_groups_.begin() + begin;
+  const auto last = flattened_groups_.begin() + end;
+  auto it = layout_transition_.active
+                ? first
+                : std::lower_bound(first, last, view_top,
+                                   [this](const Group* group, Pixel y) {
+                                     return this->GetGroupBottom(group) < y;
+                                   });
+
+  // Draw visible groups.
+  for (; it != last; ++it) {
+    const Group* group_ptr = *it;
+    const bool is_header = IsVirtualHeader(group_ptr);
+    int group_index = -1;
+    if (!is_header) {
+      group_index = GetGroupIndex(group_ptr);
+      if (!IsGroupDrawn(group_index)) {
+        continue;
+      }
+    }
+
+    const Pixel group_top = GetGroupTop(group_ptr);
+    if (group_top > view_top + view_height) {
+      if (!layout_transition_.active) {
+        // NOMUTANTS(SBR): Equivalent viewport-culling early exit; group_top is
+        // monotonically non-decreasing when !layout_transition_.active.
+        break;
+      }
+      continue;
+    }
+    const Pixel group_bottom = GetGroupBottom(group_ptr);
+    if (group_bottom < view_top) {
+      // Rows above the viewport (only reachable while scanning linearly during
+      // a transition; the binary search skips them).
+      continue;
+    }
+
+    if (is_header) {
+      // The "Hidden" and "Pinned" headers have no row while their sections
+      // have no processes.
+      if (group_bottom > group_top &&
+          DrawHeaderRow(group_ptr, tracks_start_screen_pos, group_top,
+                        group_bottom)) {
+        needs_layout_update = true;
+      }
+      continue;
+    }
+
+    if (DrawTrackRow(group_index, tracks_start_pos, tracks_start_screen_pos,
+                     content_region_avail_width, px_per_time_unit_val, view_top,
+                     view_height)) {
+      needs_layout_update = true;
+    }
+  }
+  return needs_layout_update;
+}
+
+Timeline::StickyTrackRowsResult Timeline::DrawStickyTrackRows(
+    const ImVec2& tracks_start_pos, Pixel content_region_avail_width,
+    double px_per_time_unit_val, Pixel scroll_y, Pixel window_height) {
+  const Pixel band_height = StickyBandHeight();
+  const ImVec2 window_min = ImGui::GetWindowPos();
+  const ImVec2 window_max(window_min.x + ImGui::GetWindowWidth(),
+                          window_min.y + window_height);
+  const Pixel band_bottom = window_min.y + band_height;
+
+  // The tracks underneath are clipped to below the band rather than covered by
+  // it: this also keeps them from reacting to the pointer there, and lets the
+  // grid lines show between the pinned rows. The Hidden section is above the
+  // Pinned section, so it is out of view.
+  ImGui::PushClipRect(ImVec2(window_min.x, band_bottom), window_max,
+                      /*intersect_with_current_clip_rect=*/true);
+  StickyTrackRowsResult result;
+  result.layout_changed =
+      DrawTrackRows(header_all_index_, flattened_groups_.size(),
+                    tracks_start_pos, tracks_start_screen_pos_,
+                    content_region_avail_width, px_per_time_unit_val,
+                    scroll_y + band_height, window_height - band_height);
+  ImGui::PopClipRect();
+
+  // Draw the Pinned section as if the track area started `sticky_offset_`
+  // lower. Row helpers read the origin from `tracks_start_screen_pos_`.
+  const ImVec2 scrolled_screen_pos = tracks_start_screen_pos_;
+  tracks_start_screen_pos_.y += sticky_offset_;
+  ImGui::PushClipRect(window_min, ImVec2(window_max.x, band_bottom),
+                      /*intersect_with_current_clip_rect=*/true);
+  if (DrawTrackRows(
+          header_pinned_index_, header_all_index_,
+          ImVec2(tracks_start_pos.x, tracks_start_pos.y + sticky_offset_),
+          tracks_start_screen_pos_, content_region_avail_width,
+          px_per_time_unit_val, scroll_y - sticky_offset_, band_height)) {
+    result.layout_changed = true;
+    result.pinned_section_toggled = true;
+  }
+  ImGui::PopClipRect();
+  tracks_start_screen_pos_ = scrolled_screen_pos;
+  return result;
+}
+
+void Timeline::UnstickPinnedSectionIfTooTall() {
+  const Pixel settled_height = layout_transition_.active
+                                   ? layout_transition_.to_header_offsets[2] -
+                                         layout_transition_.to_header_offsets[1]
+                                   : PinnedSectionHeight();
+  if (settled_height <=
+      last_tracks_window_height_ * kMaxStickyPinnedViewportRatio) {
+    return;
+  }
+  // The sticky rows are drawn as if scrolled to the top of the section, so
+  // scrolling there leaves them, and the pointer over them, where they are.
+  last_scroll_y_ = header_pinned_offset_;
+  should_restore_scroll_ = true;
 }
 
 bool Timeline::DrawHeaderRow(const Group* group_ptr,

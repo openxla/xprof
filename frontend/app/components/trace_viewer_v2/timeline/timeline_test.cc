@@ -23469,6 +23469,217 @@ TEST_F(RealTimelineImGuiFixture, PinnedTrackStickyOffset) {
   EXPECT_EQ(timeline_.get_sticky_offset_for_test(), 0.0f);
 }
 
+// Returns the canvas windows of the expanded tracks drawn in the last frame.
+std::vector<ImGuiWindow*> GetDrawnTrackWindows() {
+  std::vector<ImGuiWindow*> windows;
+  for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+    if (window->Active && absl::StrContains(window->Name, "TimelineChild_")) {
+      windows.push_back(window);
+    }
+  }
+  return windows;
+}
+
+// Returns the canvas window of the expanded track `group_index`, or nullptr if
+// the last frame did not draw it.
+ImGuiWindow* FindDrawnTrackWindow(const Timeline& timeline, int group_index) {
+  const std::string name = absl::StrCat(
+      "TimelineChild_", timeline.timeline_data().groups[group_index].name, "_",
+      group_index, "_");
+  for (ImGuiWindow* window : GetDrawnTrackWindows()) {
+    if (absl::StrContains(window->Name, name)) return window;
+  }
+  return nullptr;
+}
+
+// Timeline of processes with one thread each, of which "Process 1" (group 2,
+// thread group 3) is pinned, in a viewport that is too short for all of them.
+class StickyPinnedTracksTest : public RealTimelineImGuiFixture {
+ protected:
+  static constexpr int kPinnedProcess = 2;
+  static constexpr int kPinnedThread = 3;
+
+  void SetUp() override {
+    RealTimelineImGuiFixture::SetUp();
+    ImGui::GetIO().DisplaySize = ImVec2(800.0f, 300.0f);
+    timeline_.set_track_management_enabled(true);
+    timeline_.pinned_track_names_.insert("Process 1");
+    timeline_.SetTimelineData(
+        MakeMultiProcessTimelineData(20, /*with_threads=*/true));
+    timeline_.SetVisibleRange({0.0, 100.0});
+    StepImGuiFrames(timeline_, 1);
+  }
+
+  Pixel GroupTop(int group_index) const {
+    return timeline_.GetGroupTop(
+        &timeline_.timeline_data().groups[group_index]);
+  }
+
+  Pixel PinnedHeaderTop() const {
+    return timeline_.GetGroupTop(&timeline_.header_pinned_for_test());
+  }
+
+  // Screen position of the bottom edge of the sticky Pinned section.
+  Pixel BandBottom() const {
+    return kRulerHeight + timeline_.get_header_all_offset_for_test() -
+           PinnedHeaderTop();
+  }
+
+  void ScrollTo(Pixel scroll_y) {
+    timeline_.set_scroll_offset_for_test(scroll_y);
+    StepImGuiFrames(timeline_, 2);
+  }
+
+  void Click(Pixel x, Pixel y) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(x, y);
+    StepImGuiFrames(timeline_, 1);
+    io.AddMouseButtonEvent(0, true);
+    StepImGuiFrames(timeline_, 1);
+    io.AddMouseButtonEvent(0, false);
+    // Let animations settle.
+    StepImGuiFrames(timeline_, 10);
+  }
+
+  // Scrolls so that the top `covered` pixels of a track that is not pinned are
+  // underneath the Pinned section.
+  void ScrollUnderBand(int group_index, Pixel covered) {
+    ScrollTo(GroupTop(group_index) + covered - (BandBottom() - kRulerHeight));
+    ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+  }
+};
+
+TEST_F(StickyPinnedTracksTest, PinnedRowsStayAtTopWhileScrolling) {
+  for (const Pixel scroll_y : {50.0f, 173.0f, 400.0f}) {
+    SCOPED_TRACE(scroll_y);
+    ScrollTo(scroll_y);
+
+    for (const int group_index : {kPinnedProcess, kPinnedThread}) {
+      const ImGuiWindow* const window =
+          FindDrawnTrackWindow(timeline_, group_index);
+      ASSERT_NE(window, nullptr);
+      EXPECT_FLOAT_EQ(window->Pos.y,
+                      kRulerHeight + GroupTop(group_index) - PinnedHeaderTop());
+      // Not clipped by the band.
+      EXPECT_FLOAT_EQ(window->OuterRectClipped.GetHeight(), window->Size.y);
+    }
+  }
+}
+
+TEST_F(StickyPinnedTracksTest, OtherRowsAreClippedUnderneath) {
+  // Group 11 (`Thread 5`) has an event so its draw list emits real commands,
+  // while Group 10 (`Process 5`) sits fully covered above it.
+  constexpr int kPartlyCovered = 11;
+  constexpr int kCovered = kPartlyCovered - 1;
+  ScrollUnderBand(kPartlyCovered, /*covered=*/10.0f);
+
+  const ImGuiWindow* const partly_covered =
+      FindDrawnTrackWindow(timeline_, kPartlyCovered);
+  ASSERT_NE(partly_covered, nullptr);
+  EXPECT_NEAR(partly_covered->Pos.y, BandBottom() - 10.0f, 0.5f);
+  EXPECT_EQ(FindDrawnTrackWindow(timeline_, kCovered), nullptr);
+
+  int partly_covered_cmds = 0;
+  for (const ImDrawCmd& cmd : partly_covered->DrawList->CmdBuffer) {
+    if (cmd.ElemCount > 0) {
+      ++partly_covered_cmds;
+      EXPECT_GE(cmd.ClipRect.y, BandBottom());
+    }
+  }
+  EXPECT_GT(partly_covered_cmds, 0);
+
+  for (const ImGuiWindow* window : GetDrawnTrackWindows()) {
+    if (window == FindDrawnTrackWindow(timeline_, kPinnedProcess) ||
+        window == FindDrawnTrackWindow(timeline_, kPinnedThread)) {
+      continue;
+    }
+    SCOPED_TRACE(window->Name);
+    EXPECT_GE(window->OuterRectClipped.Min.y, BandBottom());
+    for (const ImDrawCmd& cmd : window->DrawList->CmdBuffer) {
+      if (cmd.ElemCount > 0) EXPECT_GE(cmd.ClipRect.y, BandBottom());
+    }
+  }
+}
+
+TEST_F(StickyPinnedTracksTest, CollapsedSectionKeepsHeaderSticky) {
+  ScrollTo(200.0f);
+  Click(/*x=*/100.0f, kRulerHeight + kVirtualHeaderHeight * 0.5f);
+
+  EXPECT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+  EXPECT_FLOAT_EQ(BandBottom(), kRulerHeight + kVirtualHeaderHeight);
+  EXPECT_EQ(FindDrawnTrackWindow(timeline_, kPinnedProcess), nullptr);
+}
+
+TEST_F(StickyPinnedTracksTest, ExpandingBeyondBudgetKeepsRowInPlace) {
+  timeline_.SetTimelineData(MakeMultiProcessTimelineData(
+      20, /*with_threads=*/true, /*expanded=*/false));
+  StepImGuiFrames(timeline_, 1);
+  // The collapsed section just fits into half of the viewport.
+  const Pixel band_height = BandBottom() - kRulerHeight;
+  ImGui::GetIO().DisplaySize.y = kRulerHeight + 2.0f * band_height + 2.0f;
+  ScrollTo(200.0f);
+  ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+
+  const Pixel row_y =
+      kRulerHeight + GroupTop(kPinnedProcess) - PinnedHeaderTop();
+  Click(/*x=*/100.0f, row_y + kProcessTrackHeight * 0.5f);
+
+  ASSERT_TRUE(timeline_.timeline_data().groups[kPinnedProcess].expanded);
+  EXPECT_EQ(timeline_.get_sticky_offset_for_test(), 0.0f);
+  const ImGuiWindow* const window =
+      FindDrawnTrackWindow(timeline_, kPinnedProcess);
+  ASSERT_NE(window, nullptr);
+  EXPECT_NEAR(window->Pos.y, row_y, 1.0f);
+}
+
+TEST_F(StickyPinnedTracksTest,
+       ExpandingBeyondBudgetWithAnimationsAndHiddenSectionKeepsRowInPlace) {
+  timeline_.set_animations_enabled(true);
+  timeline_.hidden_track_names_.insert("Process 0");
+  timeline_.SetTimelineData(MakeMultiProcessTimelineData(
+      20, /*with_threads=*/true, /*expanded=*/false));
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_GT(PinnedHeaderTop(), kVirtualHeaderHeight);
+
+  // The collapsed section just fits into half of the viewport.
+  const Pixel band_height = BandBottom() - kRulerHeight;
+  ImGui::GetIO().DisplaySize.y = kRulerHeight + 2.0f * band_height + 2.0f;
+  ScrollTo(PinnedHeaderTop() + 200.0f);
+  ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+
+  const Pixel row_y =
+      kRulerHeight + GroupTop(kPinnedProcess) - PinnedHeaderTop();
+  Click(/*x=*/100.0f, row_y + kProcessTrackHeight * 0.5f);
+  for (int i = 0; i < 60 && timeline_.is_layout_transition_active(); ++i) {
+    StepImGuiFrames(timeline_, 1);
+  }
+  EXPECT_FALSE(timeline_.is_layout_transition_active());
+  ASSERT_TRUE(timeline_.timeline_data().groups[kPinnedProcess].expanded);
+  EXPECT_EQ(timeline_.get_sticky_offset_for_test(), 0.0f);
+  const ImGuiWindow* const window =
+      FindDrawnTrackWindow(timeline_, kPinnedProcess);
+  ASSERT_NE(window, nullptr);
+  EXPECT_NEAR(window->Pos.y, row_y, 1.0f);
+}
+
+TEST_F(StickyPinnedTracksTest,
+       ShrinkingContentWhileStickyClampsScrollOnSameFrame) {
+  ScrollTo(400.0f);
+  ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+
+  // Replace with a short 2-process trace that fits without scrolling; sticky
+  // pinned rows must not keep ContentSize.y inflated past the new height, even
+  // if no scroll position is restored.
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.SetTimelineData(
+      MakeMultiProcessTimelineData(2, /*with_threads=*/true));
+  ASSERT_FALSE(timeline_.get_should_restore_scroll_for_test());
+  StepImGuiFrames(timeline_, 1);
+  EXPECT_EQ(timeline_.get_sticky_offset_for_test(), 0.0f);
+  EXPECT_LE(timeline_.last_scroll_y_for_test(), 1.0f);
+}
+
 TEST_F(RealTimelineImGuiFixture, StickyOffsetDisabledWhenTrackManagementOff) {
   ImGui::GetIO().DisplaySize = ImVec2(800.0f, 250.0f);
   const FlameChartTimelineData data = MakeMultiProcessTimelineData(6);

@@ -3191,6 +3191,7 @@ export class TraceViewerContainer
   };
 
   private awaitingLoadAfterDatasetReset = false;
+  private hasSelectedEvents = false;
 
   private readonly datasetResetEventListener = () => {
     this.cancelCanvasLabelEdit();
@@ -3198,9 +3199,26 @@ export class TraceViewerContainer
     this.hoveredMiniGraphNode = undefined;
     this.focusedMiniGraphNode = undefined;
     this.resetTemporaryHighlight();
+    this.selectedEventIndex = -1;
+    this.selectedEventPresentInTimeline = false;
+    this.resolvedOperandNames = new Set();
+    this.resolvedConsumerNames = new Set();
+    this.hasSelectedEvent = false;
+    this.selectedRegionAnchor = null;
+    this.commentAnchorOverride = null;
+    this.commentAnchor = null;
+    this.selectedJsonSnippet = '';
+    this.hoveredEvent = null;
+    this.updateMiniGraph();
+    this.eventSelected.emit(null);
+    if (this.hasSelectedEvents) {
+      this.hasSelectedEvents = false;
+      this.eventsSelected.emit(null);
+    }
     this.restoredAnnotationsSessionId = '';
     this.datasetReadyForAnnotationRestore = false;
     this.awaitingLoadAfterDatasetReset = true;
+    this.cdRef.markForCheck();
   };
 
   private readonly viewHistoryChangedEventListener = (e: Event) => {
@@ -3435,6 +3453,7 @@ export class TraceViewerContainer
           this.commentAnchor = toCommentAnchor(this.selectedEvent);
         }
       }
+      this.hasSelectedEvents = true;
       this.eventsSelected.emit(e.detail);
       this.cdRef.markForCheck();
     } else if (
@@ -3448,6 +3467,7 @@ export class TraceViewerContainer
       // dragging an empty selection box while a single event was selected).
       this.selectedRegionAnchor = null;
       this.hasSelectedEvent = false;
+      this.hasSelectedEvents = false;
       this.commentAnchor = null;
       this.eventsSelected.emit(null);
       this.cdRef.markForCheck();

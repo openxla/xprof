@@ -480,7 +480,7 @@ $card-radius: 18px;
   margin-top: 5px;
 }
 
-.mini-fit-pill {
+.mini-reset-pill {
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 9px;
@@ -489,11 +489,11 @@ $card-radius: 18px;
   color: var(--mat-sys-primary);
 
   @include motion {
-    animation: miniFitPulse 6s ease infinite;
+    animation: miniResetPulse 6s ease infinite;
   }
 }
 
-@keyframes miniFitPulse {
+@keyframes miniResetPulse {
   0%,
   80%,
   100% {

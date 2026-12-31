@@ -13,16 +13,17 @@ Open-source XProf starts in the legacy viewer (v1) on your first visit unless
 the link selects v2 or enables fast mode. Check the button above the timeline:
 
 *   **Switch to the new frontend (experimental)** means you're in
-    [v1](#interacting-with-the-timeline). Click it to try [v2](#trace-viewer-v2).
-*   **Switch to the old frontend** means you're in [v2](#trace-viewer-v2).
-    Click it to return to v1.
+    [v1](#interacting-with-the-timeline). Click it to try
+    [v2](#trace-viewer-v2).
+*   **Switch to the old frontend** means you're in [v2](#trace-viewer-v2). Click
+    it to return to v1.
 
 The browser remembers your choice. A link with `use_trace_viewer_v2=true` or
 `use_trace_viewer_v2=false` overrides that choice.
 
-![Trace Viewer v1 showing TPU tracks](images/trace_viewer.png)
-*The v1 timeline has a Find Events box. For the minimap and Search events box,
-see [Trace Viewer v2](#trace-viewer-v2).*
+![Trace Viewer v1 showing TPU tracks](images/trace_viewer.png) *The v1 timeline
+has a Find Events box. For the minimap and Search events box, see
+[Trace Viewer v2](#trace-viewer-v2).*
 
 ### Supported Platforms
 
@@ -105,8 +106,8 @@ for a smoother experience navigating through millions of events. It uses
 WebGPU/Canvas for high-performance rendering.
 
 [Switch to v2](#which-viewer-am-i-using) or set `use_trace_viewer_v2=true` in
-the URL. Once the trace loads, click **Take the tour** for tips or press `?`
-for keyboard shortcuts.
+the URL. Once the trace loads, click **Take the tour** for tips or press `?` for
+keyboard shortcuts.
 
 The following screenshots use a synthetic training trace. In this example,
 select **Step 3** on the **Training steps** track and press `F`. The minimap
@@ -117,10 +118,10 @@ handle to compare Step 3 with its neighbors.
 
 #### Find an event and return to your view
 
-*   Press `/` or `Ctrl+F` (`Cmd+F` on macOS) to focus **Search events**.
-    Matches can include events outside the visible window. The viewer searches
-    loaded data and can request more results for the current host. Press `Enter`
-    for the next result or `Shift+Enter` for the previous one. `Esc` clears the
+*   Press `/` or `Ctrl+F` (`Cmd+F` on macOS) to focus **Search events**. Matches
+    can include events outside the visible window. The viewer searches loaded
+    data and can request more results for the current host. Press `Enter` for
+    the next result or `Shift+Enter` for the previous one. `Esc` clears the
     search; press it again to leave the empty search box.
 *   Use the filter bar to choose a **host** or set a time window with
     **start(ms)** and **end(ms)**. In fast mode, the viewer can load the full
@@ -148,8 +149,14 @@ shows a start time of 29.5 ms and a duration of 2.65 ms.
 
 *   Pan with `A` and `D`, and zoom with `W` and `S`. Scroll to move vertically,
     hold `Shift` while scrolling to pan, or hold `Ctrl` (`Cmd` on macOS) while
-    scrolling to zoom. In the minimap, drag the highlighted window to pan,
-    drag its edges to zoom, or click **Fit** to see the whole trace.
+    scrolling to zoom.
+*   In the minimap, drag the highlighted window to pan, drag its edges to zoom,
+    or double-click the minimap (or press `0`) to see the whole trace. Open
+    annotations and bookmarks appear as top-anchored markers that cluster into a
+    numbered badge when dense (hover to preview, click to jump or choose from a
+    cluster picker), while your selected event shows a bottom indicator. Minimap
+    colors follow your active theme, and focusing the lens enables keyboard
+    navigation (`←`/`→`, `Home`/`End`, `+`/`-`, `0`).
 *   Choose what dragging does: `1` selects a box of events, `2` pans, `3` zooms
     as you drag vertically, and `4` measures time. The browser remembers your
     last mode. In a box selection summary, click a linked name to jump to a
@@ -160,8 +167,14 @@ shows a start time of 29.5 ms and a duration of 2.65 ms.
     within their section. The browser saves track order and expansion choices,
     but not pins or hidden processes, across reloads.
 *   Press `;` for **Settings**. Use **General** for navigation speed and smooth
-    motion, **Color settings** for palettes, and **Feature flags** to turn
-    features such as the minimap or bookmarks on or off.
+    motion, **Color settings** for light and dark themes, and **Feature flags**
+    to toggle features such as the minimap, bookmarks, HLO dependency arrows, or
+    the right side panel.
+*   Choosing **Dracula**, **Monokai**, **Solarized Dark**, or **Material** in
+    **Color settings** and clicking **Save** switches the timeline and its
+    panels to dark mode without reloading the page: the toolbar, minimap,
+    canvas, Event details, HLO mini graph, multi-selection table, and
+    Annotations.
 
 #### Measure time and keep notes
 
@@ -173,13 +186,17 @@ shows a start time of 29.5 ms and a duration of 2.65 ms.
     range or bookmark label to edit its note. Select an event, a box of events
     or a counter sample to write a note about it. With nothing selected, a new
     note captures the current time window. Use **Locate in trace** to return.
+*   At 4 or more threads, a search box appears to filter notes, replies, and
+    event names. Sort by **Newest** or **Timeline**, undo an accidental resolve
+    from the inline **Undo** banner, or click the header download menu to
+    **Copy as Markdown** or **Download .md** for sharing in issues and docs.
 *   In **Event details**, hover over a flow or property row and click its
     annotation icon. To quote part of an event, highlight text in the JSON tree
     and click **Annotate selection**.
-*   Click **×** to remove a range or bookmark. If it has a note or replies,
-    the thread moves to **Resolved**. Choose **Reopen** to restore the mark.
-    In the panel, resolving or deleting the last open thread on a mark removes
-    that mark. **Delete** also removes the thread and its replies.
+*   Click **×** to remove a range or bookmark. If it has a note or replies, the
+    thread moves to **Resolved**. Choose **Reopen** to restore the mark. In the
+    panel, resolving or deleting the last open thread on a mark removes that
+    mark. **Delete** also removes the thread and its replies.
 *   This browser saves annotations for the current run or session. Sharing a
     link doesn't share your notes. The viewer doesn't save annotations for
     traces without a run or session, such as files you upload directly.
@@ -192,8 +209,8 @@ shows a start time of 29.5 ms and a duration of 2.65 ms.
     use `Ctrl+Z` to undo and `Ctrl+Shift+Z` or `Ctrl+Y` to redo.
 
 To flag the longer **Get batch** event in Step 3, clear the search and drag
-across the event in Measure mode. Click the range label and add a note, such
-as `Check input wait`. The note appears both on the timeline and in
+across the event in Measure mode. Click the range label and add a note, such as
+`Check input wait`. The note appears both on the timeline and in
 **Annotations**.
 
 ![A measured range over Get batch with Check input wait on the timeline and in the Annotations panel](images/trace_viewer_v2_annotations.png)
@@ -203,16 +220,16 @@ as `Check input wait`. The note appears both on the timeline and in
 Choose categories in **Flow Events**. Click **Incoming flow** or **Outgoing
 flow** links in **Event details** to jump to the other end of a connection.
 
-For an XLA operation with graph data, the one-hop graph shows its inputs on
-the left and consumers on the right. Click an available neighbor to select its
+For an XLA operation with graph data, the one-hop graph shows its inputs on the
+left and consumers on the right. Click an available neighbor to select its
 matching event. The graph recenters on the new selection. A dimmed node has no
 matching event in the loaded timeline. To explore farther, open
 [Graph Viewer](graph_viewer.md).
 
 On the timeline, teal arrows show inputs and orange arrows show consumers by
-default. Up to eight arrows appear on each side. Only loaded events on the
-same track can be linked. If an arrow is missing, try zooming in or panning
-toward the related event.
+default. Up to eight arrows appear on each side. Only loaded events on the same
+track can be linked. If an arrow is missing, try zooming in or panning toward
+the related event.
 
 ### Typical Sections and Tracks
 
@@ -287,8 +304,8 @@ lines may or may not appear in certain profiles.
 
 ### Other Features
 
-*   In v1, the **Find Events...** search bar searches event names
-    in the visible time window. For v2, see
+*   In v1, the **Find Events...** search bar searches event names in the visible
+    time window. For v2, see
     [Search events](#find-an-event-and-return-to-your-view).
 
     ![Trace Viewer Find events search bar](images/trace_viewer_find.png)
@@ -309,10 +326,10 @@ details pane to view the corresponding op in the [Graph Viewer](graph_viewer.md)
 tool. This allows you to understand the context of the op within the HLO graph,
 and see how it relates to other ops in the graph.
 
-![Trace Viewer to Graph Viewer](images/trace_viewer_to_hlo_graph_1.png)
-*In v1, the details pane links to the selected operation in Graph Viewer. In
-v2, you can also [follow related events](#follow-related-events) without
-leaving the timeline.*
+![Trace Viewer to Graph Viewer](images/trace_viewer_to_hlo_graph_1.png) *In v1,
+the details pane links to the selected operation in Graph Viewer. In v2, you can
+also [follow related events](#follow-related-events) without leaving the
+timeline.*
 
 ![Graph Viewer](images/trace_viewer_to_hlo_graph_2.png) *Note the same XLA
 operation highlighted in the Graph Viewer, with its connections to other

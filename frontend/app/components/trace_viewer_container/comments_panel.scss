@@ -144,11 +144,27 @@ button.comments-send-btn.mat-mdc-unelevated-button {
   min-width: 0;
 }
 
-.comments-import-summary {
+.comments-import-summary,
+.comments-migration-banner {
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--mat-sys-primary-container, #e8f0fe);
   color: var(--mat-sys-on-primary-container, #1967d2);
+  font-size: 11px;
+}
+
+.comments-migration-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.comments-readonly-badge {
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--mat-sys-surface-container, #f1f3f4);
+  color: var(--mat-sys-on-surface-variant, #5f6368);
   font-size: 11px;
 }
 
@@ -461,7 +477,9 @@ button.comments-edit-note-btn.mat-mdc-icon-button {
 
   .comments-confirm,
   .comments-locate-message,
-  .comments-import-summary {
+  .comments-import-summary,
+  .comments-migration-banner,
+  .comments-readonly-badge {
     background: var(--mat-sys-surface-container-high);
     color: var(--mat-sys-on-surface);
   }

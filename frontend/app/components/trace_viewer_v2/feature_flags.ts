@@ -161,6 +161,32 @@ export function getStoredFeatureFlag(
   return getDefaultFeatureFlag(id);
 }
 
+/** Feature flag ID gating remote shared comments (default off, URL-overridable). */
+export const SHARED_COMMENTS_FLAG_ID = 'enable_shared_comments';
+
+/** Resolves `enable_shared_comments` with URL query-param override (defaults false). */
+export function resolveSharedCommentsEnabled(
+  queryParam: string | null | undefined,
+  storedEnabled: boolean = getStoredFeatureFlag(SHARED_COMMENTS_FLAG_ID),
+): boolean {
+  if (queryParam === 'true' || queryParam === '1') return true;
+  if (queryParam === 'false' || queryParam === '0') return false;
+  return storedEnabled;
+}
+
+/**
+ * Resolves `enable_shared_comments` from a URL search string using last-value
+ * precedence (matching the host's repeated query-parameter convention).
+ */
+export function resolveSharedCommentsFromSearch(
+  search: string,
+  storedEnabled: boolean = getStoredFeatureFlag(SHARED_COMMENTS_FLAG_ID),
+): boolean {
+  const values = new URLSearchParams(search).getAll(SHARED_COMMENTS_FLAG_ID);
+  const lastValue = values.length > 0 ? values[values.length - 1] : null;
+  return resolveSharedCommentsEnabled(lastValue, storedEnabled);
+}
+
 /**
  * Saves a feature flag's value to localStorage, purging default values and legacy keys.
  */

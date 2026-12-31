@@ -7,6 +7,11 @@
     @if (exportStatus()) {
       <span class="comments-export-status" role="status">{{exportStatus()}}</span>
     }
+    @if (isRemoteMode && sessionId()) {
+      <button mat-icon-button class="comments-icon-btn comments-refresh-btn" type="button" (click)="refreshComments()" matTooltip="Refresh annotations" aria-label="Refresh annotations">
+        <mat-icon aria-hidden="true">refresh</mat-icon>
+      </button>
+    }
     @if (sessionId() && (comments().length > 0 || canImportJson)) {
       <button
         mat-icon-button
@@ -60,40 +65,83 @@
       <div class="comments-muted">Annotations are saved only in this browser. This trace has no session.</div>
     </div>
   } @else {
-    <div class="comments-composer">
-      <div class="comments-anchor">Anchor: <code>{{anchorLabel()}}</code></div>
-      @if (canReanchorDraft()) {
+    @if (loadError()) {
+      <div class="comments-warning comments-banner-row" role="alert">
+        <span class="comments-banner-text">{{loadError()}}</span>
+        <button mat-button class="comments-cancel-btn comments-retry-btn" type="button" (click)="refreshComments()">Retry</button>
+      </div>
+    }
+    @if (isRemoteMode && sessionSettled() && !loadError() && !canWrite()) {
+      <div class="comments-readonly-badge" role="status">
+        Read-only{{readOnlyReason() ? ' · ' + readOnlyReason() : ''}}
+      </div>
+    }
+    @if (isRemoteMode && sessionSettled() && canWrite() && !loadError() && legacyLocalThreads().length > 0 && !legacyBannerDismissed()) {
+      <div class="comments-migration-banner" role="status">
+        <div>You have {{legacyLocalThreads().length}} personal {{legacyLocalThreads().length === 1 ? 'annotation' : 'annotations'}} saved in this browser for this session.</div>
+        <div class="comments-migration-actions">
+          <button mat-flat-button class="comments-send-btn comments-migrate-upload-btn" type="button" [disabled]="migratingLegacy()" (click)="uploadLegacyComments()">Upload to shared session</button>
+          <button mat-button class="comments-cancel-btn" type="button" (click)="exportLegacyJson()">Export JSON</button>
+          <button mat-button class="comments-cancel-btn" type="button" (click)="legacyBannerDismissed.set(true)">Dismiss</button>
+        </div>
+      </div>
+    }
+    @if (sessionSettled() && canWrite() && !loadError()) {
+      <div class="comments-composer">
+        <div class="comments-anchor">Anchor: <code>{{anchorLabel()}}</code></div>
+        @if (canReanchorDraft()) {
+          <button
+            mat-button
+            class="comments-cancel-btn comments-reanchor-btn"
+            type="button"
+            [matTooltip]="anchor()?.label ?? ''"
+            (click)="reanchorDraft()">
+            {{anchor() ? 'Use current selection' : 'Use current view'}}
+          </button>
+        }
+        <textarea
+          #composerInput
+          class="comments-input"
+          rows="2"
+          placeholder="Add an annotation..."
+          [ngModel]="draftText()"
+          (ngModelChange)="onDraftTextChange($event)"
+          (keydown.enter)="onComposerEnter($event)"
+          (keydown.escape)="onComposerEscape($event)"
+          aria-label="Add an annotation"></textarea>
+        <div class="comments-composer-foot">
+          <span class="comments-muted">Enter to post · {{isRemoteMode ? 'shared with session viewers' : 'saved in this browser'}}</span>
+          <button
+            mat-flat-button
+            class="comments-send-btn"
+            type="button"
+            [disabled]="!draftText().trim()"
+            (click)="addComment()">
+            Add
+          </button>
+        </div>
+      </div>
+    }
+    @if (writeError()) {
+      <div class="comments-warning comments-banner-row comments-write-error" role="alert">
+        <span class="comments-banner-text">{{writeError()}}</span>
+        <button mat-button class="comments-cancel-btn" type="button" (click)="writeError.set('')">Dismiss</button>
+      </div>
+    }
+    @for (draft of unsentDrafts(); track draft) {
+      <div class="comments-warning comments-banner-row comments-unsent-draft" role="alert">
+        <span class="comments-banner-text">Not saved: “{{draft.text}}”</span>
         <button
           mat-button
-          class="comments-cancel-btn comments-reanchor-btn"
+          class="comments-cancel-btn"
           type="button"
-          [matTooltip]="anchor()?.label ?? ''"
-          (click)="reanchorDraft()">
-          {{anchor() ? 'Use current selection' : 'Use current view'}}
+          [disabled]="!canReopenDraft(draft)"
+          (click)="editUnsentDraft(draft)">
+          Edit
         </button>
-      }
-      <textarea
-        #composerInput
-        class="comments-input"
-        rows="2"
-        placeholder="Add an annotation..."
-        [ngModel]="draftText()"
-        (ngModelChange)="onDraftTextChange($event)"
-        (keydown.enter)="onComposerEnter($event)"
-        (keydown.escape)="onComposerEscape($event)"
-        aria-label="Add an annotation"></textarea>
-      <div class="comments-composer-foot">
-        <span class="comments-muted">Enter to post · saved in this browser</span>
-        <button
-          mat-flat-button
-          class="comments-send-btn"
-          type="button"
-          [disabled]="!draftText().trim()"
-          (click)="addComment()">
-          Add
-        </button>
+        <button mat-button class="comments-cancel-btn" type="button" (click)="discardUnsentDraft(draft)">Discard</button>
       </div>
-    </div>
+    }
     @if (saveFailed()) {
       <div class="comments-warning" role="alert">
         {{saveFailedReason()}}
@@ -192,17 +240,19 @@
         </mat-menu>
       </div>
 
-      @if (justResolved(); as thread) {
-        <div class="comments-confirm" role="status">
-          <span class="comments-confirm-text">Annotation resolved.</span>
-          <button
-            mat-button
-            class="comments-cancel-btn comments-undo-resolve-btn"
-            type="button"
-            (click)="undoResolve(thread, $event)">
-            Undo
-          </button>
-        </div>
+      @if (canWrite() && !loadError()) {
+        @if (justResolved(); as thread) {
+          <div class="comments-confirm" role="status">
+            <span class="comments-confirm-text">Annotation resolved.</span>
+            <button
+              mat-button
+              class="comments-cancel-btn comments-undo-resolve-btn"
+              type="button"
+              (click)="undoResolve(thread, $event)">
+              Undo
+            </button>
+          </div>
+        }
       }
 
       @for (item of visibleCommentItems(); track item.thread.id) {
@@ -231,27 +281,31 @@
                 <mat-icon aria-hidden="true">center_focus_strong</mat-icon>
               </button>
             }
-            <button
-              mat-icon-button
-              class="comments-icon-btn comments-resolve-btn"
-              type="button"
-              (click)="toggleResolve(thread, $event)"
-              [matTooltip]="thread.resolved ? 'Reopen' : 'Resolve'"
-              [attr.aria-label]="thread.resolved ? 'Reopen annotation' : 'Resolve annotation'">
-              <mat-icon aria-hidden="true">{{thread.resolved ? 'replay' : 'check_circle'}}</mat-icon>
-            </button>
-            <button
-              mat-icon-button
-              class="comments-icon-btn"
-              type="button"
-              (click)="startDelete(thread)"
-              matTooltip="Delete"
-              aria-label="Delete annotation">
-              <mat-icon aria-hidden="true">delete_outline</mat-icon>
-            </button>
+            @if (canWrite() && !loadError()) {
+              <button
+                mat-icon-button
+                class="comments-icon-btn comments-resolve-btn"
+                type="button"
+                (click)="toggleResolve(thread, $event)"
+                [matTooltip]="thread.resolved ? 'Reopen' : 'Resolve'"
+                [attr.aria-label]="thread.resolved ? 'Reopen annotation' : 'Resolve annotation'">
+                <mat-icon aria-hidden="true">{{thread.resolved ? 'replay' : 'check_circle'}}</mat-icon>
+              </button>
+            }
+            @if (item.canModify && !loadError()) {
+              <button
+                mat-icon-button
+                class="comments-icon-btn"
+                type="button"
+                (click)="startDelete(thread)"
+                matTooltip="Delete"
+                aria-label="Delete annotation">
+                <mat-icon aria-hidden="true">delete_outline</mat-icon>
+              </button>
+            }
           </div>
 
-          @if (deletingId() === thread.id) {
+          @if (deletingId() === thread.id && item.canModify && !loadError()) {
             <div class="comments-confirm" role="alert">
               <span class="comments-confirm-text">
                 Delete this annotation{{thread.replies.length > 0 ? ' and its replies' : ''}}?
@@ -297,6 +351,12 @@
           }
 
           @if (editingId() === thread.id) {
+            @if (editConflict() !== undefined) {
+              <div class="comments-warning comments-edit-conflict" role="alert">
+                {{editConflict() ? 'Someone else changed this note to “' + editConflict() + '”.' : 'Someone else cleared this note.'}}
+                Saving replaces it.
+              </div>
+            }
             <div class="comments-reply-box">
               <textarea
                 class="comments-reply-input comments-edit-note-input"
@@ -318,7 +378,7 @@
                 mat-flat-button
                 class="comments-send-btn"
                 type="button"
-                [disabled]="!canSaveEditNote(thread)"
+                [disabled]="!item.canModify || !!loadError() || !canSaveEditNote(thread)"
                 (click)="saveEditNote(thread)">
                 Save
               </button>
@@ -326,18 +386,20 @@
           } @else if (thread.text) {
             <div class="comments-text-row">
               <div class="comments-text">{{thread.text}}</div>
-              <button
-                mat-icon-button
-                class="comments-edit-note-btn"
-                [attr.data-thread-id]="thread.id"
-                type="button"
-                matTooltip="Edit note"
-                aria-label="Edit note"
-                (click)="startEditNote(thread)">
-                <mat-icon aria-hidden="true">edit_note</mat-icon>
-              </button>
+              @if (item.canModify && !loadError()) {
+                <button
+                  mat-icon-button
+                  class="comments-edit-note-btn"
+                  [attr.data-thread-id]="thread.id"
+                  type="button"
+                  matTooltip="Edit note"
+                  aria-label="Edit note"
+                  (click)="startEditNote(thread)">
+                  <mat-icon aria-hidden="true">edit_note</mat-icon>
+                </button>
+              }
             </div>
-          } @else {
+          } @else if (item.canModify && !loadError()) {
             <button
               class="comments-add-note-btn"
               [attr.data-thread-id]="thread.id"
@@ -369,7 +431,7 @@
                 mat-flat-button
                 class="comments-send-btn"
                 type="button"
-                [disabled]="!replyText().trim()"
+                [disabled]="!canWrite() || !!loadError() || !replyText().trim()"
                 (click)="submitReply(thread)">
                 Reply
               </button>
@@ -383,7 +445,7 @@
                 <mat-icon aria-hidden="true">close</mat-icon>
               </button>
             </div>
-          } @else {
+          } @else if (canWrite() && !loadError()) {
             <button
               class="comments-reply-link"
               type="button"
@@ -402,18 +464,20 @@
           }
         </div>
       }
-    } @else {
+    } @else if (sessionSettled() && !loadError()) {
       <div class="comments-empty">
         <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
         <div class="comments-empty-title">No annotations yet</div>
         <div class="comments-muted">{{bookmarksEnabled() ? 'Select an event, draw a time range, or press B to bookmark.' : 'Select an event or draw a time range.'}}</div>
-        <button
-          mat-button
-          class="comments-cancel-btn comments-start-btn"
-          type="button"
-          (click)="focusComposer()">
-          {{anchor() ? 'Annotate current selection' : 'Annotate current view'}}
-        </button>
+        @if (canWrite() && !loadError()) {
+          <button
+            mat-button
+            class="comments-cancel-btn comments-start-btn"
+            type="button"
+            (click)="focusComposer()">
+            {{anchor() ? 'Annotate current selection' : 'Annotate current view'}}
+          </button>
+        }
       </div>
     }
   }

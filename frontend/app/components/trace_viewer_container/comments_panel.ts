@@ -40,7 +40,7 @@ import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
-import {Observable, of, Subscription, throwError} from 'rxjs';
+import {firstValueFrom, Observable, of, Subscription, throwError} from 'rxjs';
 import {take} from 'rxjs/operators';
 import {objectUrlFromSafeSource, setAnchorHref} from 'safevalues/dom';
 import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
@@ -83,6 +83,8 @@ import {
 } from './comments_store';
 import {
   asPlainRecord,
+  MAX_ANCHOR_LABEL_LENGTH,
+  MAX_DETAIL_SNIPPET_LENGTH,
   parseValidatedAnchor,
   parseValidatedCommentThread,
 } from './comments_validation';
@@ -204,6 +206,16 @@ function writeStorageItem(key: string, value: string): boolean {
 }
 
 /** Returns whether the item was removed. */
+function listStorageKeys(prefix: string): string[] {
+  try {
+    return Object.keys(window.localStorage).filter((key) =>
+      key.startsWith(prefix),
+    );
+  } catch {
+    return [];
+  }
+}
+
 function removeStorageItem(key: string): boolean {
   try {
     window.localStorage.removeItem(key);
@@ -665,6 +677,315 @@ export function saveStoredComments(
   if (!key) return false;
   if (comments.length === 0) return removeStorageItem(key);
   return writeStorageItem(key, JSON.stringify(comments));
+}
+
+/** Storage key prefix for what was already uploaded of browser-local threads. */
+export const LEGACY_MIGRATION_RECEIPTS_PREFIX =
+  'xprof_trace_comments_migration_v1_';
+
+/** What was uploaded of a browser-local thread, without its replies. */
+declare interface UploadedThreadReceipt {
+  readonly text: string;
+  readonly anchorJson: string;
+  /** Absent while it is not known whether the server created the thread. */
+  readonly remoteThreadId?: string;
+  /**
+   * Equal threads of the same user that are not the result of this request, so
+   * a repeated upload must not take one of them for it.
+   */
+  readonly otherRemoteThreadIds?: readonly string[];
+  readonly resolvedUploaded?: boolean;
+}
+
+/** What was uploaded of a reply to a browser-local thread. */
+declare interface UploadedReplyReceipt {
+  readonly text: string;
+  /** False while it is not known whether the server added the reply. */
+  readonly uploaded: boolean;
+}
+
+/**
+ * Remembers in the browser storage what was uploaded of the local threads of a
+ * session, so that a repeated upload does not send it again. A receipt is
+ * written before and after each request. Each one has its own storage item, so
+ * that a reply does not write the receipts of all other replies again.
+ */
+class LegacyMigrationReceipts {
+  private readonly threads = new Map<string, UploadedThreadReceipt>();
+  private readonly replies = new Map<
+    string,
+    Map<string, UploadedReplyReceipt>
+  >();
+  private readonly keyPrefix: string;
+
+  constructor(sessionId: string) {
+    this.keyPrefix = `${LEGACY_MIGRATION_RECEIPTS_PREFIX}${encodeURIComponent(sessionId)}/`;
+    for (const key of listStorageKeys(this.keyPrefix)) {
+      this.read(key);
+    }
+  }
+
+  getThread(threadId: string): UploadedThreadReceipt | undefined {
+    return this.threads.get(threadId);
+  }
+
+  getReplies(threadId: string): ReadonlyMap<string, UploadedReplyReceipt> {
+    return this.replies.get(threadId) ?? new Map();
+  }
+
+  hasRemoteThread(remoteThreadId: string): boolean {
+    return Array.from(this.threads.values()).some(
+      (receipt) => receipt.remoteThreadId === remoteThreadId,
+    );
+  }
+
+  /** Returns whether the receipt was stored. */
+  saveThread(threadId: string, receipt: UploadedThreadReceipt): boolean {
+    this.threads.set(threadId, receipt);
+    return writeStorageItem(this.getKey(threadId), JSON.stringify(receipt));
+  }
+
+  /** Returns whether the receipt was stored. */
+  saveReply(
+    threadId: string,
+    replyId: string,
+    receipt: UploadedReplyReceipt,
+  ): boolean {
+    this.setReply(threadId, replyId, receipt);
+    return writeStorageItem(
+      this.getKey(threadId, replyId),
+      JSON.stringify(receipt),
+    );
+  }
+
+  removeReply(threadId: string, replyId: string): void {
+    this.replies.get(threadId)?.delete(replyId);
+    removeStorageItem(this.getKey(threadId, replyId));
+  }
+
+  /** Forgets the thread and its replies. */
+  removeThread(threadId: string): void {
+    const remoteThreadId = this.threads.get(threadId)?.remoteThreadId;
+    for (const replyId of this.getReplies(threadId).keys()) {
+      removeStorageItem(this.getKey(threadId, replyId));
+    }
+    this.replies.delete(threadId);
+    this.threads.delete(threadId);
+    removeStorageItem(this.getKey(threadId));
+    if (remoteThreadId === undefined) return;
+    // The other receipts must not claim the remote thread once this one, which
+    // tells that it is taken, is gone.
+    for (const [otherId, receipt] of this.threads) {
+      if (receipt.remoteThreadId !== undefined) continue;
+      this.saveThread(otherId, {
+        ...receipt,
+        otherRemoteThreadIds: Array.from(
+          new Set([...(receipt.otherRemoteThreadIds ?? []), remoteThreadId]),
+        ),
+      });
+    }
+  }
+
+  private getKey(...ids: readonly string[]): string {
+    return this.keyPrefix + ids.map(encodeURIComponent).join('/');
+  }
+
+  private setReply(
+    threadId: string,
+    replyId: string,
+    receipt: UploadedReplyReceipt,
+  ): void {
+    const replies = this.replies.get(threadId) ?? new Map();
+    replies.set(replyId, receipt);
+    this.replies.set(threadId, replies);
+  }
+
+  private read(key: string): void {
+    try {
+      const [threadId, replyId] = key
+        .slice(this.keyPrefix.length)
+        .split('/')
+        .map(decodeURIComponent);
+      const item = asPlainRecord(JSON.parse(readStorageItem(key) ?? ''));
+      if (!item || typeof item['text'] !== 'string') return;
+      const text = item['text'];
+      if (replyId !== undefined) {
+        this.setReply(threadId, replyId, {
+          text,
+          uploaded: item['uploaded'] === true,
+        });
+      } else if (typeof item['anchorJson'] === 'string') {
+        const remoteThreadId = item['remoteThreadId'];
+        const otherRemoteThreadIds = item['otherRemoteThreadIds'];
+        this.threads.set(threadId, {
+          text,
+          anchorJson: item['anchorJson'],
+          ...(typeof remoteThreadId === 'string' ? {remoteThreadId} : {}),
+          ...(Array.isArray(otherRemoteThreadIds)
+            ? {otherRemoteThreadIds: otherRemoteThreadIds.map(String)}
+            : {}),
+          resolvedUploaded: item['resolvedUploaded'] === true,
+        });
+      }
+    } catch {
+      // An unreadable receipt is the same as none.
+    }
+  }
+}
+
+/** Sessions whose local threads are being uploaded by any panel of this tab. */
+@Injectable({providedIn: 'root'})
+class LegacyMigrationSessions {
+  readonly active = new Set<string>();
+  /**
+   * Increases when an upload ends, so that a panel that was opened meanwhile
+   * notices that its local threads are uploaded by now.
+   */
+  readonly finishedCount = signal(0);
+}
+
+/** Returns whether the server certainly did not apply the failed request. */
+function isDefiniteRejection(err: unknown): boolean {
+  return err instanceof CommentsStoreError && err.code !== 'unavailable';
+}
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  let bytes = 0;
+  let i = 0;
+  while (i < value.length) {
+    const cp = value.codePointAt(i) ?? 0;
+    const charUnits = cp > 0xffff ? 2 : 1;
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) {
+      return value.slice(0, i);
+    }
+    bytes += charBytes;
+    i += charUnits;
+  }
+  return value;
+}
+
+function boundCanonicalAnchorEvent(
+  event: CommentAnchorEvent,
+): CommentAnchorEvent {
+  return {
+    name: truncateUtf8Bytes(event.name, MAX_ANCHOR_LABEL_LENGTH),
+    startUs: event.startUs,
+    durationUs: event.durationUs,
+    ...(event.pid !== undefined ? {pid: event.pid} : {}),
+    ...(event.trackName !== undefined
+      ? {
+          trackName: truncateUtf8Bytes(
+            event.trackName,
+            MAX_ANCHOR_LABEL_LENGTH,
+          ),
+        }
+      : {}),
+  };
+}
+
+function boundCanonicalAnchor(
+  anchor: AnnotationAnchor,
+): AnnotationAnchor | undefined {
+  const normalized = normalizeAnnotationAnchor(anchor);
+  if (!normalized) return undefined;
+  switch (normalized.kind) {
+    case 'event':
+      return {
+        kind: 'event',
+        event: boundCanonicalAnchorEvent(normalized.event),
+      };
+    case 'time_range':
+      return {
+        kind: 'time_range',
+        startUs: normalized.startUs,
+        endUs: normalized.endUs,
+      };
+    case 'bookmark':
+      return {
+        kind: 'bookmark',
+        timeUs: normalized.timeUs,
+      };
+    case 'view':
+      return {
+        kind: 'view',
+        startUs: normalized.startUs,
+        endUs: normalized.endUs,
+      };
+    case 'flow':
+      return {
+        kind: 'flow',
+        direction: normalized.direction,
+        fromEvent: boundCanonicalAnchorEvent(normalized.fromEvent),
+        toEvent: boundCanonicalAnchorEvent(normalized.toEvent),
+      };
+    case 'detail_field':
+      return {
+        kind: 'detail_field',
+        event: boundCanonicalAnchorEvent(normalized.event),
+        field: truncateUtf8Bytes(normalized.field, MAX_ANCHOR_LABEL_LENGTH),
+        ...(normalized.snippet !== undefined
+          ? {
+              snippet: truncateUtf8Bytes(
+                normalized.snippet,
+                MAX_DETAIL_SNIPPET_LENGTH,
+              ),
+            }
+          : {}),
+      };
+    case 'region':
+      return {
+        kind: 'region',
+        startUs: normalized.startUs,
+        endUs: normalized.endUs,
+        eventCount: normalized.eventCount,
+      };
+    case 'counter':
+      return {
+        kind: 'counter',
+        name: truncateUtf8Bytes(normalized.name, MAX_ANCHOR_LABEL_LENGTH),
+        timeUs: normalized.timeUs,
+        value: normalized.value,
+        valueFormatted: truncateUtf8Bytes(
+          normalized.valueFormatted,
+          MAX_ANCHOR_LABEL_LENGTH,
+        ),
+        ...(normalized.pid !== undefined ? {pid: normalized.pid} : {}),
+      };
+    default: {
+      const exhaustive: never = normalized;
+      return exhaustive;
+    }
+  }
+}
+
+function boundLegacyAnchorPayload(thread: CommentThread): {
+  readonly anchorOp: string;
+  readonly anchor: AnnotationAnchor | undefined;
+} {
+  const rawAnchor = getThreadAnchor(thread);
+  return {
+    anchorOp: truncateUtf8Bytes(thread.anchorOp, MAX_ANCHOR_LABEL_LENGTH),
+    anchor: rawAnchor ? boundCanonicalAnchor(rawAnchor) : undefined,
+  };
+}
+
+function serializeLegacyAnchor(thread: CommentThread): string {
+  const {anchorOp, anchor} = boundLegacyAnchorPayload(thread);
+  return JSON.stringify([anchorOp, anchor ?? null]);
+}
+
+function hasOrderedSubsequence(
+  haystack: readonly string[],
+  needle: readonly string[],
+): boolean {
+  let cursor = 0;
+  for (const item of needle) {
+    const idx = haystack.indexOf(item, cursor);
+    if (idx < 0) return false;
+    cursor = idx + 1;
+  }
+  return true;
 }
 
 /** Canvas-originated time range payload emitted from WASM. */
@@ -1495,6 +1816,18 @@ interface DraftAnchor {
   readonly anchor: CommentAnchor | null;
 }
 
+/** Text that the user typed and that is neither sent nor in an input. */
+interface UnsentDraft {
+  readonly kind: 'annotation' | 'reply' | 'note';
+  readonly text: string;
+  /** Thread of a reply or a note. */
+  readonly threadId?: string;
+  /** What an annotation was going to be anchored to. */
+  readonly anchor?: DraftAnchor;
+  /** The thread that the user saw when they edited its note. */
+  readonly editedThread?: CommentThread;
+}
+
 /** Text of a panel that was closed before the text was sent. */
 interface CommentDrafts {
   readonly sessionId: string;
@@ -1507,6 +1840,7 @@ interface CommentDrafts {
     readonly originalText: string;
     readonly originalResolved: boolean;
   };
+  readonly unsent?: readonly UnsentDraft[];
 }
 
 const SAVE_FAILED_MESSAGE =
@@ -2632,6 +2966,19 @@ export class CommentsPanel implements OnInit {
   });
   private editOriginalText = '';
   private editOriginalResolved = false;
+  /** The note that someone else saved while the user edits it. */
+  protected readonly editConflict = linkedSignal<string, string | undefined>({
+    source: this.sessionId,
+    computation: () => undefined,
+  });
+  /** Unsent text whose input was closed or is used for something else. */
+  protected readonly unsentDrafts = linkedSignal<
+    string,
+    readonly UnsentDraft[]
+  >({
+    source: this.sessionId,
+    computation: () => [],
+  });
 
   /** Transient status shown in the header after copying annotations. */
   protected readonly exportStatus = linkedSignal<string, string>({
@@ -2660,6 +3007,27 @@ export class CommentsPanel implements OnInit {
     source: this.sessionId,
     computation: () => undefined,
   });
+  protected readonly canWrite = signal(true);
+  /** Whether the active session has completed a successful snapshot load. */
+  protected readonly sessionSettled = signal(false);
+  protected readonly viewerId = signal<string | undefined>(undefined);
+  protected readonly readOnlyReason = signal('');
+  protected readonly loadError = signal('');
+  protected readonly writeError = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
+  protected readonly legacyLocalThreads = signal<readonly CommentThread[]>([]);
+  protected readonly legacyBannerDismissed = linkedSignal<string, boolean>({
+    source: this.sessionId,
+    computation: () => false,
+  });
+  protected readonly migratingLegacy = signal(false);
+  private readonly refreshCounter = signal(0);
+  /** ID of the session that the threads and the viewer's rights belong to. */
+  private loadedSessionId?: string;
+  /** What `writeError` is about: a thread ID, or one new annotation. */
+  private writeErrorSource?: string | symbol;
   private pendingImportMode: ImportAnnotationsMode = 'merge';
   private importReadSeq = 0;
   private exportStatusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2746,9 +3114,12 @@ export class CommentsPanel implements OnInit {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly injector = inject(Injector);
   private readonly draftStore = inject(CommentDraftStore, {optional: true});
+  private readonly migrationSessions = inject(LegacyMigrationSessions);
   private readonly commentsStore: CommentsStore =
     inject(COMMENTS_STORE_TOKEN, {optional: true}) ??
     inject(LocalStorageCommentsStore);
+  protected readonly isRemoteMode = this.commentsStore.mode === 'remote';
+  protected readonly canImportJson = !this.isRemoteMode;
 
   constructor() {
     inject(DestroyRef).onDestroy(() => {
@@ -2763,6 +3134,7 @@ export class CommentsPanel implements OnInit {
       const sessionId = this.sessionId();
       this.revision();
       this.reloadAfterStaleLoad();
+      this.refreshCounter();
       if (this.lastTrackedSessionId !== sessionId) {
         this.lastTrackedSessionId = sessionId;
         this.sessionGeneration += 1;
@@ -2772,9 +3144,27 @@ export class CommentsPanel implements OnInit {
       const readWriteRevision = this.writeRevision;
       this.hasLoadedSession = false;
       this.saveFailed.set(false);
+      this.loadError.set('');
+      if (this.loadedSessionId !== sessionId) {
+        // What belongs to another session must not be shown, exported or
+        // written to while this session loads, or if it cannot be loaded.
+        this.sessionSettled.set(false);
+        this.comments.set([]);
+        if (this.isRemoteMode) {
+          this.canWrite.set(false);
+        }
+        this.viewerId.set(undefined);
+        this.readOnlyReason.set('');
+        this.writeError.set('');
+        this.legacyLocalThreads.set([]);
+      }
+      this.loadedSessionId = sessionId;
       if (!sessionId) {
         this.comments.set([]);
+        this.canWrite.set(false);
+        this.legacyLocalThreads.set([]);
         this.hasLoadedSession = true;
+        this.sessionSettled.set(true);
         return;
       }
       const sub = this.commentsStore.load(sessionId).subscribe({
@@ -2792,16 +3182,21 @@ export class CommentsPanel implements OnInit {
           }
           this.comments.set(snapshot.threads);
           this.saveFailed.set(Boolean(snapshot.saveFailed));
+          this.canWrite.set(snapshot.canWrite);
+          this.viewerId.set(snapshot.viewerId);
+          this.readOnlyReason.set(snapshot.readOnlyReason ?? '');
           this.hasLoadedSession = true;
+          this.sessionSettled.set(true);
           this.restoreThreadDrafts(snapshot.threads);
           this.snapshotLoaded.emit(snapshot);
-          if (this.commentsStore.mode === 'remote') {
+          if (this.isRemoteMode) {
+            this.legacyLocalThreads.set(loadStoredComments(sessionId));
             // The count is read untracked. Otherwise a store that answers at
             // once would be loaded again whenever the count changes.
             this.openCountChange.emit(untracked(this.openCount));
           }
         },
-        error: () => {
+        error: (err: unknown) => {
           if (
             this.isDestroyed ||
             this.sessionGeneration !== gen ||
@@ -2813,8 +3208,19 @@ export class CommentsPanel implements OnInit {
             this.reloadAfterStaleLoad.update((n) => n + 1);
             return;
           }
-          this.comments.set([]);
           this.hasLoadedSession = true;
+          if (this.isRemoteMode) {
+            this.canWrite.set(false);
+            this.sessionSettled.set(false);
+            this.loadError.set(
+              err instanceof CommentsStoreError
+                ? err.message
+                : 'Could not load shared annotations.',
+            );
+          } else {
+            this.comments.set([]);
+            this.sessionSettled.set(true);
+          }
           this.snapshotFailed.emit();
         },
       });
@@ -2872,10 +3278,23 @@ export class CommentsPanel implements OnInit {
         {injector: this.injector},
       );
     });
+    effect(() => {
+      if (this.migrationSessions.finishedCount() === 0) return;
+      untracked(() => {
+        this.dropUploadedLegacyThreads();
+      });
+    });
     // Clear open delete/reply prompts if an external revision removed their
-    // thread (preventing stale prompts from attaching to a reused thread ID).
+    // thread (preventing stale prompts from attaching to a reused thread ID),
+    // and close non-draft confirmation/undo prompts when the panel becomes
+    // read-only or hits a load error.
     effect(() => {
       const current = this.comments();
+      const writable = this.canWrite() && !this.loadError();
+      if (!writable) {
+        if (this.deletingId() !== undefined) this.deletingId.set(undefined);
+        if (this.resolvedId() !== undefined) this.resolvedId.set(undefined);
+      }
       if (!this.hasLoadedSession) return;
       if (current.length === 0) {
         this.searchText.set('');
@@ -2895,8 +3314,9 @@ export class CommentsPanel implements OnInit {
       }
       const repId = this.replyingId();
       if (repId !== undefined && !current.some((c) => c.id === repId)) {
-        this.replyingId.set(undefined);
-        this.replyText.set('');
+        const text = untracked(this.replyText);
+        this.closeReplyBox();
+        this.keepUnsentDraft({kind: 'reply', text, threadId: repId});
       }
       const editId = this.editingId();
       if (editId !== undefined) {
@@ -2906,7 +3326,7 @@ export class CommentsPanel implements OnInit {
           edited.text !== this.editOriginalText ||
           edited.resolved !== this.editOriginalResolved
         ) {
-          this.cancelEditNote();
+          this.onEditedThreadChanged(editId, edited);
         }
       }
     });
@@ -2926,11 +3346,12 @@ export class CommentsPanel implements OnInit {
       );
     }
     this.pendingThreadDrafts = drafts;
+    this.unsentDrafts.set(drafts.unsent ?? []);
   }
 
   /**
-   * Reopens the unsent reply and note edit once the threads are loaded, unless
-   * their thread is gone or was changed in the meantime.
+   * Reopens the unsent reply and note edit once the threads are loaded. If their
+   * thread is gone or was changed in the meantime, lists their text instead.
    */
   private restoreThreadDrafts(current: readonly CommentThread[]): void {
     const drafts = this.pendingThreadDrafts;
@@ -2943,6 +3364,8 @@ export class CommentsPanel implements OnInit {
         this.replyingId.set(drafts.reply.threadId);
         this.replyText.set(drafts.reply.text);
         restoredThread = target;
+      } else {
+        this.listUnsentDraft({kind: 'reply', ...drafts.reply});
       }
     }
     if (drafts.edit) {
@@ -2957,6 +3380,9 @@ export class CommentsPanel implements OnInit {
         this.editOriginalText = drafts.edit.originalText;
         this.editOriginalResolved = drafts.edit.originalResolved;
         restoredThread = target;
+      } else {
+        const {threadId, text} = drafts.edit;
+        this.listUnsentDraft({kind: 'note', threadId, text});
       }
     }
     this.filter.set(restoredThread?.resolved ? 'resolved' : 'open');
@@ -2983,14 +3409,111 @@ export class CommentsPanel implements OnInit {
           }
         : pending?.edit;
     const text = this.draftText();
-    if (!text && !reply && !edit) return;
+    const unsent = this.unsentDrafts();
+    if (!text && !reply && !edit && unsent.length === 0) return;
     this.draftStore?.save({
       sessionId: this.sessionId(),
       text,
       anchor: this.draftAnchor(),
       reply,
       edit,
+      unsent,
     });
+  }
+
+  /** Lists text that is in no input, so that it does not get lost. */
+  private listUnsentDraft(draft: UnsentDraft): void {
+    if (!draft.text.trim()) return;
+    this.unsentDrafts.update((drafts) => [...drafts, draft]);
+  }
+
+  /** Puts unsent text back into its input, or lists it if that is in use. */
+  private keepUnsentDraft(draft: UnsentDraft): void {
+    if (draft.text.trim() && !this.reopenDraft(draft)) {
+      this.listUnsentDraft(draft);
+    }
+  }
+
+  /**
+   * Puts `draft` into the box of its thread, or into the composer if it has
+   * none. Returns false if that input is in use or could not be submitted.
+   */
+  private reopenDraft(draft: UnsentDraft): boolean {
+    if (!untracked(() => this.canReopenDraft(draft))) return false;
+    const thread = untracked(this.comments).find(
+      (c) => c.id === draft.threadId,
+    );
+    if (!thread) {
+      this.draftText.set(draft.text);
+      if (draft.kind === 'annotation') this.draftAnchor.set(draft.anchor);
+      return true;
+    }
+    if (draft.kind === 'reply') {
+      this.replyingId.set(thread.id);
+      this.replyText.set(draft.text);
+      return true;
+    }
+    const original = draft.editedThread ?? thread;
+    this.editingId.set(thread.id);
+    this.editText.set(draft.text);
+    this.editOriginalText = original.text;
+    this.editOriginalResolved = original.resolved;
+    return true;
+  }
+
+  /** Whether the input that `draft` belongs to can take it now. */
+  protected canReopenDraft(draft: UnsentDraft): boolean {
+    if (!this.canWrite() || Boolean(this.loadError())) return false;
+    const thread = this.comments().find((c) => c.id === draft.threadId);
+    if (!thread) return !this.draftText().trim();
+    return draft.kind === 'reply'
+      ? this.replyingId() === undefined
+      : this.canModifyThread(thread) && this.editingId() === undefined;
+  }
+
+  protected editUnsentDraft(draft: UnsentDraft): void {
+    // The list shows the thread as it is now, so its note can be replaced.
+    if (!this.reopenDraft({...draft, editedThread: undefined})) return;
+    this.discardUnsentDraft(draft);
+    const thread = this.comments().find((c) => c.id === draft.threadId);
+    if (thread) this.filter.set(thread.resolved ? 'resolved' : 'open');
+  }
+
+  protected discardUnsentDraft(draft: UnsentDraft): void {
+    this.unsentDrafts.update((drafts) => drafts.filter((d) => d !== draft));
+  }
+
+  /**
+   * Keeps the typed note when someone else has changed or deleted its thread. In
+   * remote mode, the edit box stays open and shows the note of the other person.
+   */
+  private onEditedThreadChanged(
+    threadId: string,
+    edited: CommentThread | undefined,
+  ): void {
+    const text = untracked(this.editText);
+    const isUnsaved =
+      text !== this.editOriginalText && text.trim() !== edited?.text;
+    if (isUnsaved && edited && this.isRemoteMode) {
+      if (edited.text !== this.editOriginalText) {
+        this.editConflict.set(edited.text);
+      }
+      this.editOriginalText = edited.text;
+      this.editOriginalResolved = edited.resolved;
+      // The thread is listed under the other filter if it was resolved or
+      // reopened. `setFilter` is not used, because it closes the edit box.
+      this.filter.set(edited.resolved ? 'resolved' : 'open');
+      return;
+    }
+    this.cancelEditNote();
+    if (!isUnsaved) return;
+    if (!this.isRemoteMode) {
+      this.listUnsentDraft({kind: 'note', text, threadId});
+      return;
+    }
+    this.keepUnsentDraft({kind: 'note', text, threadId});
+    this.writeErrorSource = threadId;
+    this.writeError.set('This annotation was deleted by another collaborator.');
   }
 
   /** Whether the browser exposes the async Clipboard API in this context. */
@@ -3032,7 +3555,344 @@ export class CommentsPanel implements OnInit {
     }
   }
 
-  protected readonly canImportJson = this.commentsStore.mode === 'local';
+  /** Reloads annotations from the active store (e.g., Refresh or Retry). */
+  protected refreshComments(): void {
+    this.writeError.set('');
+    this.refreshCounter.update((n) => n + 1);
+  }
+
+  /** Downloads legacy browser-local annotations as JSON before migration. */
+  protected exportLegacyJson(): void {
+    const sessionId = this.sessionId();
+    const legacy = this.legacyLocalThreads();
+    if (!sessionId || legacy.length === 0) return;
+    const portability = checkAnnotationsExportPortability(sessionId, legacy);
+    if ('error' in portability) {
+      this.writeError.set(portability.error);
+      return;
+    }
+    this.triggerFileDownload(
+      exportAnnotationsToJson(sessionId, legacy),
+      formatAnnotationsJsonFilename(sessionId),
+    );
+  }
+
+  protected async uploadLegacyComments(): Promise<void> {
+    const sid = this.sessionId();
+    if (
+      !sid ||
+      !this.isRemoteMode ||
+      !this.canWrite() ||
+      Boolean(this.loadError()) ||
+      !this.legacyLocalThreads().length ||
+      this.migratingLegacy()
+    ) {
+      return;
+    }
+    this.writeError.set('');
+    // The upload goes on when the panel is closed, so another panel must not
+    // send the same threads.
+    if (this.migrationSessions.active.has(sid)) {
+      this.writeError.set('These annotations are already being uploaded.');
+      return;
+    }
+    // Another panel or tab may have uploaded threads since they were listed.
+    const legacy = loadStoredComments(sid);
+    this.legacyLocalThreads.set(legacy);
+    if (legacy.length === 0) {
+      this.refreshCounter.update((n) => n + 1);
+      return;
+    }
+    this.migrationSessions.active.add(sid);
+    this.migratingLegacy.set(true);
+    const migrationGen = this.sessionGeneration;
+    // Capture the exact serialized snapshot of each local thread we intend to
+    // upload so concurrent edits in another tab are never deleted on cleanup.
+    const originalById = new Map<string, string>(
+      legacy.map((t) => [t.id, JSON.stringify(t)]),
+    );
+    const receipts = new LegacyMigrationReceipts(sid);
+    const acknowledgedIds = new Set<string>();
+    let failedCount = 0;
+    let ambiguousCount = 0;
+    let checkpointFailed = false;
+    let abortReason = '';
+    let remoteReadOnly = false;
+    let remoteReadOnlyReason = '';
+    try {
+      const remoteSnapshot = await firstValueFrom(this.commentsStore.load(sid));
+      if (!remoteSnapshot.canWrite) {
+        abortReason = 'this session is read-only.';
+        remoteReadOnly = true;
+        remoteReadOnlyReason = remoteSnapshot.readOnlyReason ?? '';
+      } else if (!remoteSnapshot.viewerId) {
+        // Uploaded threads could not be told apart from those of others.
+        abortReason = 'the server did not say who you are.';
+      } else {
+        const remoteById = new Map(
+          remoteSnapshot.threads.map((t): [string, CommentThread] => [t.id, t]),
+        );
+        for (const thread of legacy) {
+          try {
+            const outcome = await this.uploadLegacyThread(
+              sid,
+              thread,
+              remoteSnapshot.viewerId,
+              remoteById,
+              receipts,
+            );
+            if (outcome === 'acknowledged') {
+              acknowledgedIds.add(thread.id);
+            } else if (outcome === 'checkpoint_failed') {
+              checkpointFailed = true;
+              break;
+            } else {
+              ambiguousCount += 1;
+            }
+          } catch {
+            failedCount += 1;
+          }
+        }
+      }
+    } catch {
+      failedCount = legacy.length;
+    } finally {
+      this.migrationSessions.active.delete(sid);
+      if (!this.isDestroyed) {
+        this.migratingLegacy.set(false);
+      }
+    }
+    if (abortReason) {
+      if (
+        !this.isDestroyed &&
+        this.sessionGeneration === migrationGen &&
+        this.sessionId() === sid
+      ) {
+        if (remoteReadOnly) {
+          this.canWrite.set(false);
+          this.readOnlyReason.set(remoteReadOnlyReason);
+        }
+        this.writeError.set(
+          `Could not upload local annotations: ${abortReason}`,
+        );
+      }
+      return;
+    }
+    // Remove ONLY explicitly acknowledged, unchanged originals from the latest
+    // local storage list so concurrent edits in another tab are preserved.
+    let cleanupFailed = false;
+    let remainingLocal = loadStoredComments(sid);
+    if (acknowledgedIds.size > 0) {
+      const removedIds = new Set<string>();
+      const nextLocal = remainingLocal.filter((t) => {
+        if (
+          acknowledgedIds.has(t.id) &&
+          originalById.get(t.id) === JSON.stringify(t)
+        ) {
+          removedIds.add(t.id);
+          return false;
+        }
+        return true;
+      });
+      if (removedIds.size > 0) {
+        if (saveStoredComments(sid, nextLocal)) {
+          for (const id of removedIds) {
+            receipts.removeThread(id);
+          }
+          remainingLocal = nextLocal;
+        } else {
+          cleanupFailed = true;
+        }
+      }
+      this.migrationSessions.finishedCount.update((n) => n + 1);
+    }
+    if (
+      this.isDestroyed ||
+      this.sessionGeneration !== migrationGen ||
+      this.sessionId() !== sid
+    ) {
+      return;
+    }
+    this.legacyLocalThreads.set(remainingLocal);
+    const errors: string[] = [];
+    if (checkpointFailed) {
+      errors.push(
+        'Could not save migration progress in browser storage; remaining items kept locally.',
+      );
+    }
+    if (failedCount > 0) {
+      errors.push(
+        `Could not upload ${failedCount} local annotations; remaining items kept locally.`,
+      );
+    }
+    if (ambiguousCount > 0) {
+      errors.push(
+        `Kept ${ambiguousCount} ambiguous local ${ambiguousCount === 1 ? 'annotation' : 'annotations'} locally.`,
+      );
+    }
+    if (cleanupFailed) {
+      errors.push(
+        'Uploaded annotations could not be removed from browser storage.',
+      );
+    }
+    if (errors.length > 0) {
+      this.writeError.set(errors.join(' '));
+    }
+    this.refreshCounter.update((n) => n + 1);
+  }
+
+  /** Updates the panel if another one uploaded some of its local threads. */
+  private dropUploadedLegacyThreads(): void {
+    const shown = this.legacyLocalThreads();
+    if (shown.length === 0) return;
+    const stored = loadStoredComments(this.sessionId());
+    if (shown.every((t) => stored.some((s) => s.id === t.id))) return;
+    this.legacyLocalThreads.set(stored);
+    this.refreshCounter.update((n) => n + 1);
+  }
+
+  /**
+   * Uploads what is missing of a browser-local thread. The receipts are stored
+   * before and after each request. If the answer to a request got lost, the
+   * threads of the server tell whether it has to be sent again.
+   */
+  private async uploadLegacyThread(
+    sid: string,
+    thread: CommentThread,
+    viewerId: string,
+    remoteById: Map<string, CommentThread>,
+    receipts: LegacyMigrationReceipts,
+  ): Promise<'acknowledged' | 'ambiguous' | 'checkpoint_failed'> {
+    const text = thread.text;
+    const {anchorOp, anchor} = boundLegacyAnchorPayload(thread);
+    const anchorJson = JSON.stringify([anchorOp, anchor ?? null]);
+    const saved = receipts.getThread(thread.id);
+    let remote: CommentThread | undefined;
+    if (saved) {
+      const candidates = Array.from(remoteById.values()).filter((c) =>
+        saved.remoteThreadId !== undefined
+          ? c.id === saved.remoteThreadId
+          : !receipts.hasRemoteThread(c.id) &&
+            !saved.otherRemoteThreadIds?.includes(c.id) &&
+            c.author === viewerId &&
+            c.text === saved.text &&
+            serializeLegacyAnchor(c) === saved.anchorJson,
+      );
+      remote = candidates[0];
+      if (
+        candidates.length > 1 ||
+        (!remote && saved.remoteThreadId !== undefined) ||
+        (remote &&
+          (remote.author !== viewerId ||
+            remote.text !== saved.text ||
+            serializeLegacyAnchor(remote) !== saved.anchorJson ||
+            text !== saved.text ||
+            anchorJson !== saved.anchorJson)) ||
+        (saved.resolvedUploaded && !thread.resolved)
+      ) {
+        return 'ambiguous';
+      }
+    }
+    if (!remote) {
+      const otherRemoteThreadIds = Array.from(remoteById.values())
+        .filter(
+          (c) =>
+            c.author === viewerId &&
+            c.text === text &&
+            serializeLegacyAnchor(c) === anchorJson,
+        )
+        .map((c) => c.id);
+      if (
+        !receipts.saveThread(thread.id, {
+          text,
+          anchorJson,
+          ...(otherRemoteThreadIds.length > 0 ? {otherRemoteThreadIds} : {}),
+        })
+      ) {
+        return 'checkpoint_failed';
+      }
+      try {
+        remote = await firstValueFrom(
+          this.commentsStore.createThread(sid, {
+            anchorOp,
+            anchor,
+            text,
+          }),
+        );
+      } catch (err) {
+        if (isDefiniteRejection(err)) receipts.removeThread(thread.id);
+        throw err;
+      }
+    }
+    remoteById.set(remote.id, remote);
+    const receipt = {...saved, text, anchorJson, remoteThreadId: remote.id};
+    if (
+      saved?.remoteThreadId === undefined &&
+      !receipts.saveThread(thread.id, receipt)
+    ) {
+      return 'checkpoint_failed';
+    }
+
+    const savedReplies = receipts.getReplies(thread.id);
+    const localTextById = new Map(thread.replies.map((r) => [r.id, r.text]));
+    for (const [id, reply] of savedReplies) {
+      if (reply.uploaded && localTextById.get(id) !== reply.text) {
+        return 'ambiguous';
+      }
+    }
+    const remoteTexts = remote.replies
+      .filter((r) => r.author === viewerId)
+      .map((r) => r.text);
+    const uploadedTexts: string[] = [];
+    for (const {id, text: replyText} of thread.replies) {
+      const savedReply = savedReplies.get(id);
+      const isOnServer =
+        savedReply !== undefined &&
+        hasOrderedSubsequence(remoteTexts, [...uploadedTexts, savedReply.text]);
+      if (savedReply?.uploaded && !isOnServer) return 'ambiguous';
+      if (isOnServer && savedReply.text === replyText) {
+        uploadedTexts.push(replyText);
+        if (
+          !savedReply.uploaded &&
+          !receipts.saveReply(thread.id, id, {text: replyText, uploaded: true})
+        ) {
+          return 'checkpoint_failed';
+        }
+        continue;
+      }
+      if (
+        !receipts.saveReply(thread.id, id, {text: replyText, uploaded: false})
+      ) {
+        return 'checkpoint_failed';
+      }
+      try {
+        remote = await firstValueFrom(
+          this.commentsStore.addReply(sid, remote.id, replyText),
+        );
+      } catch (err) {
+        if (isDefiniteRejection(err)) receipts.removeReply(thread.id, id);
+        throw err;
+      }
+      remoteById.set(remote.id, remote);
+      if (
+        !receipts.saveReply(thread.id, id, {text: replyText, uploaded: true})
+      ) {
+        return 'checkpoint_failed';
+      }
+    }
+    if (thread.resolved && !saved?.resolvedUploaded && !remote.resolved) {
+      remote = await firstValueFrom(
+        this.commentsStore.setResolved(sid, remote.id, true, remote.version),
+      );
+      remoteById.set(remote.id, remote);
+      if (
+        !receipts.saveThread(thread.id, {...receipt, resolvedUploaded: true})
+      ) {
+        return 'checkpoint_failed';
+      }
+    }
+    return 'acknowledged';
+  }
 
   /** Downloads the session's annotations as a versioned `.json` file. */
   protected downloadJson(): void {
@@ -3511,7 +4371,14 @@ export class CommentsPanel implements OnInit {
   protected addComment(): boolean {
     const rawDraft = this.draftText();
     const text = rawDraft.trim();
-    if (!text || !this.sessionId()) return false;
+    if (
+      !text ||
+      !this.sessionId() ||
+      !this.canWrite() ||
+      Boolean(this.loadError())
+    ) {
+      return false;
+    }
     const savedDraftAnchor = this.draftAnchor();
     this.draftText.set('');
     // The new thread is open, so leave the resolved threads to show it.
@@ -3587,28 +4454,40 @@ export class CommentsPanel implements OnInit {
       },
       {
         onRemoteRestoreDraft: () => {
-          if (!this.draftText().trim()) {
-            this.draftText.set(rawDraft);
-            this.draftAnchor.set(savedDraftAnchor);
-          }
+          this.keepUnsentDraft({
+            kind: 'annotation',
+            text: rawDraft,
+            anchor: savedDraftAnchor,
+          });
         },
       },
     );
     return true;
   }
 
-  protected readonly visibleCommentItems = computed(() =>
-    this.visibleComments().map((thread) => {
+  private canModifyThread(thread: CommentThread): boolean {
+    if (!this.canWrite() || Boolean(this.loadError())) return false;
+    const viewer = this.viewerId();
+    return !this.isRemoteMode || (!!viewer && thread.author === viewer);
+  }
+
+  protected readonly visibleCommentItems = computed(() => {
+    const canWriteNow = this.canWrite();
+    const viewer = this.viewerId();
+    return this.visibleComments().map((thread) => {
       const anchor = getThreadAnchor(thread);
+      const isAuthor =
+        !this.isRemoteMode || (!!viewer && thread.author === viewer);
       return {
         thread,
         anchor,
+        canModify: canWriteNow && isAuthor,
         chipLabel:
           thread.anchorOp || (anchor ? formatAnnotationLabel(anchor) : ''),
         chipIcon: anchor ? annotationAnchorIcon(anchor.kind) : undefined,
       };
-    }),
-  );
+    });
+  });
 
   protected locate(thread: CommentThread): void {
     const anchor = getThreadAnchor(thread);
@@ -3636,6 +4515,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected toggleResolve(thread: CommentThread, event: Event): void {
+    if (!this.canWrite() || Boolean(this.loadError())) return;
     this.locatedId.set(undefined);
     // Compute index before closing any open reply/edit/delete box, because
     // closing a box on a non-matching thread during an active search removes
@@ -3714,6 +4594,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected undoResolve(thread: CommentThread, event: Event): void {
+    if (!this.canWrite() || Boolean(this.loadError())) return;
     const button = event.currentTarget;
     const hadFocus =
       button instanceof HTMLElement && button.contains(document.activeElement);
@@ -3744,6 +4625,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected deleteThread(thread: CommentThread): void {
+    if (!this.canModifyThread(thread)) return;
     const sessionId = this.sessionId();
     this.locatedId.set(undefined);
     this.deletingId.set(undefined);
@@ -3869,6 +4751,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected startEditNote(thread: CommentThread): void {
+    this.editConflict.set(undefined);
     this.resolvedId.set(undefined);
     this.locatedId.set(undefined);
     this.closeReplyBox();
@@ -3891,6 +4774,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected cancelEditNote(restoreFocusThreadId?: string): void {
+    this.editConflict.set(undefined);
     this.editingId.set(undefined);
     this.editText.set('');
     this.editOriginalText = '';
@@ -3918,6 +4802,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected saveEditNote(thread: CommentThread): void {
+    if (!this.canModifyThread(thread)) return;
     const sessionId = this.sessionId();
     const rawEdit = this.editText();
     const nextText = rawEdit.trim();
@@ -3962,12 +4847,12 @@ export class CommentsPanel implements OnInit {
       {
         threadId: thread.id,
         onRemoteRestoreDraft: () => {
-          if (this.editingId() === undefined && !this.editText().trim()) {
-            this.editingId.set(thread.id);
-            this.editText.set(rawEdit);
-            this.editOriginalText = thread.text;
-            this.editOriginalResolved = thread.resolved;
-          }
+          this.keepUnsentDraft({
+            kind: 'note',
+            text: rawEdit,
+            threadId: thread.id,
+            editedThread: thread,
+          });
         },
       },
     );
@@ -4013,7 +4898,7 @@ export class CommentsPanel implements OnInit {
     const sessionId = this.sessionId();
     const rawReply = this.replyText();
     const text = rawReply.trim();
-    if (!text) return;
+    if (!text || !this.canWrite() || Boolean(this.loadError())) return;
     this.closeReplyBox();
     this.runStoreMutation(
       sessionId,
@@ -4048,10 +4933,11 @@ export class CommentsPanel implements OnInit {
       {
         threadId: thread.id,
         onRemoteRestoreDraft: () => {
-          if (this.replyingId() === undefined && !this.replyText().trim()) {
-            this.replyingId.set(thread.id);
-            this.replyText.set(rawReply);
-          }
+          this.keepUnsentDraft({
+            kind: 'reply',
+            text: rawReply,
+            threadId: thread.id,
+          });
         },
       },
     );
@@ -4188,6 +5074,7 @@ export class CommentsPanel implements OnInit {
     },
   ): void {
     const gen = this.sessionGeneration;
+    const errorSource = options?.threadId ?? Symbol();
     const restoreDraft =
       this.commentsStore.mode === 'remote'
         ? options?.onRemoteRestoreDraft
@@ -4235,6 +5122,10 @@ export class CommentsPanel implements OnInit {
               this.sessionGeneration === gen &&
               this.sessionId() === sessionId
             ) {
+              // An error about something else must stay visible.
+              if (this.writeErrorSource === errorSource) {
+                this.writeError.set('');
+              }
               onSuccess(result);
             }
             settle();
@@ -4246,13 +5137,31 @@ export class CommentsPanel implements OnInit {
               this.sessionId() === sessionId
             ) {
               if (
-                this.commentsStore.mode === 'local' &&
+                !this.isRemoteMode &&
                 err instanceof CommentsStoreError &&
                 err.code === 'storage_failed'
               ) {
                 onLocalFallback(toStoredId);
               } else {
                 options?.onRemoteRestoreDraft?.();
+                this.writeErrorSource = errorSource;
+                if (
+                  err instanceof CommentsStoreError &&
+                  err.code === 'conflict'
+                ) {
+                  this.writeError.set(
+                    this.isRemoteMode
+                      ? 'Updated by another collaborator — refreshed latest annotations.'
+                      : err.message,
+                  );
+                  this.refreshCounter.update((n) => n + 1);
+                } else {
+                  this.writeError.set(
+                    err instanceof CommentsStoreError
+                      ? err.message
+                      : 'Could not save annotation. Please try again.',
+                  );
+                }
               }
             }
             settle();

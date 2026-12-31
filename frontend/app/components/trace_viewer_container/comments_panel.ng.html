@@ -17,7 +17,7 @@
         aria-label="Export annotations">
         <mat-icon aria-hidden="true">download</mat-icon>
       </button>
-      <mat-menu #exportMenu="matMenu">
+      <mat-menu #exportMenu="matMenu" [class]="darkTheme() ? 'dark-theme' : ''">
         @if (canCopy) {
           <button
             mat-menu-item
@@ -124,7 +124,7 @@
           <span>{{filter() === 'resolved' ? 'Resolved' : 'Open'}}</span>
           <mat-icon iconPositionEnd aria-hidden="true">arrow_drop_down</mat-icon>
         </button>
-        <mat-menu #filterMenu="matMenu">
+        <mat-menu #filterMenu="matMenu" [class]="darkTheme() ? 'dark-theme' : ''">
           <!--
             The menu is rendered outside of this component, so its items need
             the key handlers of the host element themselves.
@@ -151,7 +151,7 @@
           <span>{{sortLabel()}}</span>
           <mat-icon iconPositionEnd aria-hidden="true">sort</mat-icon>
         </button>
-        <mat-menu #sortMenu="matMenu">
+        <mat-menu #sortMenu="matMenu" [class]="darkTheme() ? 'dark-theme' : ''">
           @for (option of sortOptions; track option.sort) {
             <button
               mat-menu-item

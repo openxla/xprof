@@ -1436,6 +1436,9 @@ export class CommentDraftStore {
   templateUrl: './comments_panel.ng.html',
   styleUrls: ['./comments_panel.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: {
+    '[class.dark-theme]': 'darkTheme()',
+  },
   hostDirectives: [ButtonKeyboardActivationDirective],
   imports: [
     ButtonKeyboardActivationDirective,
@@ -1454,6 +1457,8 @@ export class CommentsPanel implements OnInit {
   readonly revision = input(0);
   /** Whether the bookmarks feature flag is enabled (controls empty-state hint). */
   readonly bookmarksEnabled = input(false);
+  /** Whether the surrounding trace viewer is using a dark theme/palette. */
+  readonly darkTheme = input(false);
   /** Monotonic counter bumped when the host wants to focus the composer. */
   readonly focusComposerRequest = input(0);
   /** What a new comment is anchored to, or null for the trace view itself. */

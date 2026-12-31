@@ -9,7 +9,7 @@ export type {AdjacentNodeInfo, AdjacentNodesResponse};
 
 /** Represents an item in the metrics array of events selection data. */
 export declare interface MetricsItem {
-  [key: string]: string | number | undefined;
+  [key: string]: unknown;
   name: string;
   eventIndex?: number;
   startUs?: number;
@@ -18,6 +18,16 @@ export declare interface MetricsItem {
   wallTimeUs: number;
   selfTimeUs: number;
   avgWallDurationUs: number;
+  // Optional duration statistics and occurrences of the group. They stay
+  // `unknown` until they are parsed, because a malformed value must only drop
+  // its own field instead of the whole payload.
+  minDurationUs?: unknown;
+  maxDurationUs?: unknown;
+  stdDurationUs?: unknown;
+  p50DurationUs?: unknown;
+  p90DurationUs?: unknown;
+  histogramBins?: unknown;
+  instances?: unknown;
 }
 
 /** Represents an item in the counters array of events selection data. */

@@ -48,6 +48,7 @@ xprof_ng_module(
         "hlo_mini_graph.ts",
         "hlo_pretty_printer.ts",
         "right_side_panel_rail.ts",
+        "selected_event_occurrence.ts",
         "trace_undo_stack.ts",
         "trace_viewer_container.ts",
         "trace_viewer_utils.ts",

@@ -1,4 +1,7 @@
-import {RawEventItem} from 'org_xprof/frontend/app/components/trace_viewer_container/trace_viewer_container';
+import {
+  RawEventItem,
+  SelectedEventOccurrence,
+} from 'org_xprof/frontend/app/components/trace_viewer_container/trace_viewer_container';
 import {getStoredFeatureFlag} from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
 import {
   parseBooleanParam,
@@ -97,6 +100,71 @@ function isMetricsItemArray(data: unknown): data is MetricsItem[] {
   return Array.isArray(data) && data.every(isMetricsItem);
 }
 
+/** Keys of the optional duration statistics of a metrics item. */
+const DURATION_STAT_KEYS = [
+  'minDurationUs',
+  'maxDurationUs',
+  'stdDurationUs',
+  'p50DurationUs',
+  'p90DurationUs',
+] as const;
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0;
+}
+
+function isSelectedEventOccurrence(
+  item: unknown,
+): item is SelectedEventOccurrence {
+  if (typeof item !== 'object' || item === null) return false;
+  const record = item as Record<string, unknown>;
+  return (
+    isNonNegativeNumber(record['eventIndex']) &&
+    Number.isInteger(record['eventIndex']) &&
+    isFiniteNumber(record['startUs']) &&
+    isNonNegativeNumber(record['durationUs']) &&
+    (record['selfTimeUs'] === undefined ||
+      isNonNegativeNumber(record['selfTimeUs'])) &&
+    (record['track'] === undefined || typeof record['track'] === 'string')
+  );
+}
+
+/**
+ * Copies the optional duration statistics and occurrences of a metrics item to
+ * its aggregated property. A malformed value only drops its own field, so that
+ * it cannot hide the rest of the selection.
+ */
+function addGroupDetails(
+  prop: AggregatedEventProperty,
+  item: MetricsItem,
+): void {
+  for (const key of DURATION_STAT_KEYS) {
+    const value = item[key];
+    if (isNonNegativeNumber(value)) {
+      prop[key] = value;
+    }
+  }
+  const histogramBins = item['histogramBins'];
+  if (
+    Array.isArray(histogramBins) &&
+    histogramBins.length > 0 &&
+    histogramBins.every(isNonNegativeNumber)
+  ) {
+    prop.histogramBins = histogramBins;
+  }
+  const instances = item['instances'];
+  if (Array.isArray(instances)) {
+    const occurrences = instances.filter(isSelectedEventOccurrence);
+    if (occurrences.length > 0) {
+      prop.instances = occurrences;
+    }
+  }
+}
+
 /**
  * Parses events selected data JSON string and returns aggregated properties and formatted time ranges.
  * @param dataString The JSON string containing events selected data.
@@ -167,6 +235,7 @@ export function parseEventsSelectedData(dataString: string): {
       if (typeof item['durationUs'] === 'number') {
         prop.durationUs = item['durationUs'];
       }
+      addGroupDetails(prop, item);
       properties.push(prop);
     }
 

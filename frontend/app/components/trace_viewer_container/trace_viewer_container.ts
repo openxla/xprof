@@ -120,6 +120,7 @@ import {
   RightSidePanelRail,
   type RightSidePanelTab,
 } from './right_side_panel_rail';
+import {type SelectedEventOccurrence} from './selected_event_occurrence';
 import {
   canvasAfterCommentsChange,
   type CanvasMirror,
@@ -187,6 +188,7 @@ export type {
   HloMiniGraphNodeRole,
   RightSidePanelTab,
   SelectedEventDependenciesDetail,
+  SelectedEventOccurrence,
   ValidatedMiniGraphAdjacentNodes,
 };
 
@@ -858,7 +860,26 @@ export declare interface SelectedEventProperty {
   startUs?: number;
   durationUs?: number;
   occurrences?: number;
-  [key: string]: string | number | undefined;
+  /** Shortest duration in a group of events that share a name. */
+  minDurationUs?: number;
+  maxDurationUs?: number;
+  /** Population standard deviation of the durations in the group. */
+  stdDurationUs?: number;
+  p50DurationUs?: number;
+  p90DurationUs?: number;
+  /**
+   * Number of events in each of the equal-width duration bins that span
+   * `minDurationUs` to `maxDurationUs`.
+   */
+  histogramBins?: readonly number[];
+  /** Occurrences of the group by start time. Long groups are truncated. */
+  instances?: readonly SelectedEventOccurrence[];
+  [key: string]:
+    | string
+    | number
+    | readonly number[]
+    | readonly SelectedEventOccurrence[]
+    | undefined;
 }
 
 /** Represents a single trace event parsed from WASM rawEvents responses for Drill-down. */

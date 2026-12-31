@@ -311,6 +311,24 @@
       <as-split-area [size]="timelineHeightPercent">
         <div class="canvas-container" #canvasContainer>
           <ng-content select="[canvasTopBar]"></ng-content>
+          @if (opCategoryLegendItems.length > 0) {
+            <div
+              class="op-category-legend"
+              [class.dark-theme]="isDarkPalette"
+              role="region"
+              aria-label="XLA Ops category color legend">
+              <span class="op-category-legend-title">XLA Ops</span>
+              @for (item of opCategoryLegendItems; track item.id) {
+                <span class="op-category-legend-item">
+                  <span
+                    class="op-category-legend-swatch"
+                    [style.background-color]="item.color"
+                    aria-hidden="true"></span>
+                  <span class="op-category-legend-label">{{item.label}}</span>
+                </span>
+              }
+            </div>
+          }
           <kernel-minimap
             *ngIf="enableMinimap && !disableMinimap && !projectedMinimap"
             [showFitButton]="false"

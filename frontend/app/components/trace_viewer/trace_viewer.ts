@@ -38,6 +38,7 @@ import {
 } from 'rxjs/operators';
 
 import {
+  ALL_HOSTS,
   API_PREFIX,
   LLO_DEBUG_TAG,
   PLUGIN_NAME,
@@ -67,6 +68,15 @@ import {
   getStoredFeatureFlag,
   saveFeatureFlag,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
+import {
+  buildOpCategoryLegendItems,
+  extractOpNameCategoriesFromHloStats,
+  isDarkTracePaletteName,
+  OP_CATEGORY_COLORING_FLAG_ID,
+  type OpCategoryLegendItem,
+  type OpNameCategoryMapping,
+  resolveOpCategoryColoringEnabled,
+} from 'org_xprof/frontend/app/components/trace_viewer_v2/op_category_coloring';
 import {
   DETAILS_RECEIVED_EVENT_NAME,
   filterSupportedDetails,
@@ -266,6 +276,7 @@ const QUERY_OVERRIDABLE_FLAG_IDS: ReadonlySet<string> = new Set([
   'use_pb',
   'enable_right_side_panel',
   GM3_QUERY_PARAM,
+  OP_CATEGORY_COLORING_FLAG_ID,
 ]);
 
 /**
@@ -393,6 +404,29 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         .getAll(SIDE_PANEL_FLAG_ID)
         .pop(),
   );
+  opCategoryColoringEnabled = resolveOpCategoryColoringEnabled(
+    this.dataService
+      .getSearchParams?.()
+      ?.getAll(OP_CATEGORY_COLORING_FLAG_ID)
+      .pop() ??
+      new URLSearchParams(window.location.search)
+        .getAll(OP_CATEGORY_COLORING_FLAG_ID)
+        .pop(),
+  );
+  opCategoryLegendItems: readonly OpCategoryLegendItem[] = [];
+  private appliedDarkPalette = false;
+  private hasOpCategoryMapping = false;
+  private activeOpCategoryCacheKey = '';
+  private cachedOpCategorySessionKey = '';
+  private readonly opNameCategoriesCache = new Map<
+    string,
+    OpNameCategoryMapping
+  >();
+  private readonly pendingOpCategoryFetches = new Set<string>();
+
+  get isDarkSelectedPalette(): boolean {
+    return this.appliedDarkPalette;
+  }
   activeRightSidePanelTab: string | null = null;
   traceViewerModule: TraceViewerV2Module | null = null;
   selectedEvent: SelectedEvent | null = null;
@@ -739,6 +773,17 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
             : (searchParams?.getAll(SIDE_PANEL_FLAG_ID).pop() ??
                 urlSearchParams.getAll(SIDE_PANEL_FLAG_ID).pop()),
         );
+        const rawOpCategoryParam: unknown =
+          queryParams[OP_CATEGORY_COLORING_FLAG_ID];
+        const opCategoryParam: unknown = Array.isArray(rawOpCategoryParam)
+          ? rawOpCategoryParam[rawOpCategoryParam.length - 1]
+          : rawOpCategoryParam;
+        this.opCategoryColoringEnabled = resolveOpCategoryColoringEnabled(
+          opCategoryParam != null
+            ? String(opCategoryParam)
+            : (searchParams?.getAll(OP_CATEGORY_COLORING_FLAG_ID).pop() ??
+                urlSearchParams.getAll(OP_CATEGORY_COLORING_FLAG_ID).pop()),
+        );
         this.navigationEvent = {...params, ...queryParams};
         this.update(this.navigationEvent);
       });
@@ -891,6 +936,12 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
           this.advanceDatasetGeneration();
           this.resetPerDatasetState();
           this.resetTraceDetailsState();
+          this.cachedOpCategorySessionKey = '';
+          this.opNameCategoriesCache.clear();
+          // Clear any stale WASM op-category mapping without wiping the
+          // uploaded dataset; disable first to avoid a double recolor.
+          this.traceViewerModule?.SetOpCategoryColoringEnabled?.(false);
+          this.traceViewerModule?.SetOpNameCategories?.([], []);
           this.currentJsonUrl = '';
           this.isUploadMode = true;
           // The uploaded trace does not belong to the session shown before.
@@ -930,8 +981,14 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         this.applyCustomColors();
       } else if (this.traceViewerModule) {
         this.selectedPalette = activePalette;
+        this.appliedDarkPalette = isDarkTracePaletteName(activePalette);
         this.traceViewerModule?.SetPalette?.(activePalette);
       }
+
+      this.traceViewerModule?.SetOpCategoryColoringEnabled?.(
+        this.opCategoryColoringEnabled,
+      );
+      this.refreshOpCategoryLegend();
 
       this.loadGeneralSettings();
       this.applyNavigationSpeeds();
@@ -996,6 +1053,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     const tag = event.tag || '';
     const runPath = event.run_path || '';
     const sessionPath = event.session_path || '';
+    const opCategorySessionKey = `${run}|${sessionPath}|${runPath}`;
+    if (opCategorySessionKey !== this.cachedOpCategorySessionKey) {
+      this.cachedOpCategorySessionKey = opCategorySessionKey;
+      this.opNameCategoriesCache.clear();
+    }
     this.queryString = `run=${run}&tag=${tag}`;
 
     if (sessionPath) {
@@ -1025,7 +1087,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
     if (this.useTraceViewerV2) {
       if (this.traceViewerModule && this.traceViewerModule.loadTraceData) {
+        this.traceViewerModule.SetOpCategoryColoringEnabled?.(
+          this.opCategoryColoringEnabled,
+        );
         if (this.currentJsonUrl === traceDataUrl) {
+          this.maybeFetchOpNameCategories(run, sessionPath, runPath);
           return;
         }
         const loadToken = this.advanceDatasetGeneration();
@@ -1039,6 +1105,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
             this.updateFlowCategories();
             this.updateWasmFlowCategories();
             this.updateWasmProcessMappings();
+            this.maybeFetchOpNameCategories(run, sessionPath, runPath);
             this.container?.updateSearchResultCountText();
           },
           () => {
@@ -1233,6 +1300,10 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.eventArgsCache.clear();
     this.hloAdjacentNodesCache.clear();
     this.neighborPreviews.clear();
+    this.hasOpCategoryMapping = false;
+    this.opCategoryLegendItems = [];
+    this.activeOpCategoryCacheKey = '';
+    this.pendingOpCategoryFetches.clear();
   }
 
   private clearActiveViewer(): void {
@@ -2046,6 +2117,98 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     );
   }
 
+  private refreshOpCategoryLegend(): void {
+    if (
+      !this.opCategoryColoringEnabled ||
+      !this.useTraceViewerV2 ||
+      !this.hasOpCategoryMapping
+    ) {
+      this.opCategoryLegendItems = [];
+      return;
+    }
+    this.opCategoryLegendItems = buildOpCategoryLegendItems(
+      this.traceViewerModule?.GetOpCategoryLegendColors?.(),
+    );
+  }
+
+  private applyOpNameCategories(mapping: OpNameCategoryMapping): void {
+    if (!this.opCategoryColoringEnabled || !this.traceViewerModule) {
+      return;
+    }
+    this.hasOpCategoryMapping = mapping.opNames.length > 0;
+    this.traceViewerModule.SetOpCategoryColoringEnabled?.(true);
+    this.traceViewerModule.SetOpNameCategories?.(
+      mapping.opNames,
+      mapping.categoryIds,
+    );
+    this.refreshOpCategoryLegend();
+  }
+
+  private maybeFetchOpNameCategories(
+    run: string = this.navigationEvent.run ?? '',
+    sessionPath: string = this.navigationEvent.session_path ?? '',
+    runPath: string = this.navigationEvent.run_path ?? '',
+  ): void {
+    if (
+      !this.opCategoryColoringEnabled ||
+      !this.useTraceViewerV2 ||
+      !this.traceViewerModule ||
+      !run ||
+      this.isUploadMode
+    ) {
+      this.traceViewerModule?.SetOpCategoryColoringEnabled?.(false);
+      this.activeOpCategoryCacheKey = '';
+      this.hasOpCategoryMapping = false;
+      this.refreshOpCategoryLegend();
+      return;
+    }
+    const cacheKey = `${run}|${sessionPath}|${runPath}`;
+    this.activeOpCategoryCacheKey = cacheKey;
+    const cached = this.opNameCategoriesCache.get(cacheKey);
+    if (cached !== undefined) {
+      this.applyOpNameCategories(cached);
+      return;
+    }
+    if (this.pendingOpCategoryFetches.has(cacheKey)) {
+      return;
+    }
+    this.pendingOpCategoryFetches.add(cacheKey);
+    const hloParams = new Map<string, string>();
+    if (sessionPath) {
+      hloParams.set('session_path', sessionPath);
+    } else if (runPath) {
+      hloParams.set('run_path', runPath);
+    }
+    this.dataService
+      .getData(run, HLO_OP_STATS_TOOL_NAME[0], ALL_HOSTS, hloParams, {
+        ignoreError: true,
+        updateSearchParams: false,
+      })
+      .pipe(
+        takeUntil(this.datasetReset),
+        takeUntil(this.destroyed),
+        catchError((error: unknown) => {
+          console.warn(
+            'Failed to fetch HLO Op Stats for category coloring:',
+            error,
+          );
+          return of(null);
+        }),
+        finalize(() => {
+          this.pendingOpCategoryFetches.delete(cacheKey);
+        }),
+      )
+      .subscribe((data) => {
+        const mapping = extractOpNameCategoriesFromHloStats(data);
+        if (data != null) {
+          this.opNameCategoriesCache.set(cacheKey, mapping);
+        }
+        if (this.activeOpCategoryCacheKey === cacheKey) {
+          this.applyOpNameCategories(mapping);
+        }
+      });
+  }
+
   // END Trace Viewer V2 WASM App Methods
 
   switchToOldFrontend(showSurvey = true): void {
@@ -2488,9 +2651,13 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
           this.saveCustomColors();
           this.applyCustomColors();
         } else {
+          this.appliedDarkPalette = isDarkTracePaletteName(result);
           this.traceViewerModule?.SetPalette?.(result);
         }
+        this.refreshOpCategoryLegend();
         window.localStorage.setItem(COLOR_PALETTE_STORAGE_KEY, result);
+      } else if (!result) {
+        this.selectedPalette = this.initialSelectedPalette;
       }
       this.loadGeneralSettings();
       this.loadCustomColors();
@@ -2503,8 +2670,10 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       this.saveCustomColors();
       this.applyCustomColors();
     } else if (this.traceViewerModule) {
+      this.appliedDarkPalette = isDarkTracePaletteName(this.selectedPalette);
       this.traceViewerModule?.SetPalette?.(this.selectedPalette);
     }
+    this.refreshOpCategoryLegend();
     window.localStorage.setItem(
       COLOR_PALETTE_STORAGE_KEY,
       this.selectedPalette,

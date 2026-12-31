@@ -51,6 +51,7 @@ import {
 } from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_minimap';
 import {TimelinePlayer} from 'org_xprof/frontend/app/components/timeline_player/timeline_player';
 import {getDefaultFeatureFlag} from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
+import {OpCategoryLegendItem} from 'org_xprof/frontend/app/components/trace_viewer_v2/op_category_coloring';
 import {
   getMouseModeStatusConfig,
   MOUSE_MODE_DEFINITIONS,
@@ -1306,6 +1307,15 @@ export class TraceViewerContainer
 
   /** Whether the timeline overview minimap bar is enabled via feature flag. */
   enableMinimap = false;
+
+  /**
+   * Compact 5-swatch category legend rendered above the canvas when semantic
+   * op-category coloring is active. Empty when disabled.
+   */
+  @Input() opCategoryLegendItems: readonly OpCategoryLegendItem[] = [];
+
+  /** Whether the active Trace Viewer v2 canvas palette is dark-themed. */
+  @Input() isDarkPalette = false;
 
   /**
    * Opts a host (such as a live-streaming host) out of the built-in overview

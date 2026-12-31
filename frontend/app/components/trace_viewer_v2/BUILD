@@ -205,6 +205,7 @@ ts_library(
         "help_dialog.ts",
         "htv_load_state.ts",
         "main.ts",
+        "op_category_coloring.ts",
         "shortcuts.ts",
         "trace_stream_worker.ts",
     ],

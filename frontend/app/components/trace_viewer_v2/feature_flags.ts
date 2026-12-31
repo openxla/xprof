@@ -74,6 +74,13 @@ const FEATURE_FLAG_CONFIGS = [
       'For multi-host RL traces with hierarchical track hints, group processes under role headers, pin overview tracks, and load other tracks on click.',
     default: false,
   },
+  {
+    id: 'enable_op_category_coloring',
+    name: 'Enable Op Category Coloring',
+    description:
+      'Color XLA Ops tracks by semantic op category (Compute, Collectives, Data movement, Waiting, Other) using HLO Op Stats.',
+    default: false,
+  },
 ] as const;
 
 /**

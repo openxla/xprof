@@ -677,12 +677,23 @@
             </div>
 
             <ng-template #metricsTable>
-              <table mat-table matSort class="event-detail-table" [dataSource]="metricsDataSource">
+              <table mat-table matSort multiTemplateDataRows #groupsTable="matTable" class="event-detail-table" [dataSource]="metricsDataSource">
                 <ng-container *ngFor="let col of metricsColumns" [matColumnDef]="col">
                   <th mat-header-cell *matHeaderCellDef mat-sort-header style="resize: horizontal; overflow: hidden; padding-right: 16px;">
                     {{ getColumnHeader(col) }}
                   </th>
                   <td mat-cell *matCellDef="let element" style="word-break: break-word;">
+                    @if (col === 'name' && isExpandableGroup(element)) {
+                      <button
+                        xprofButtonKeyboardActivation
+                        type="button"
+                        class="group-toggle"
+                        [attr.aria-expanded]="element === expandedGroup"
+                        [attr.aria-label]="'Details of ' + element.name"
+                        (click)="toggleGroup(element, groupsTable)">
+                        <mat-icon aria-hidden="true">{{ element === expandedGroup ? 'expand_more' : 'chevron_right' }}</mat-icon>
+                      </button>
+                    }
                     <span *ngIf="isEventLink(col, element)"
                           class="event-name-link"
                           role="button"
@@ -700,9 +711,18 @@
                     <ng-container *ngIf="col === 'avgWallDuration'"><strong>{{ (getTotal('wallDuration', metricsDataSource) / (getTotal('occurrences', metricsDataSource) || 1)) | number:'1.2-2' }}us</strong></ng-container>
                   </td>
                 </ng-container>
+                <ng-container matColumnDef="groupDetails">
+                  <td mat-cell *matCellDef="let group" class="group-details-cell" [attr.colspan]="metricsColumns.length">
+                    <div class="group-details">
+                      <duration-histogram [metric]="group"></duration-histogram>
+                      <multi-select-occurrences [group]="group" (occurrenceSelected)="onOccurrenceSelected(group, $event)"></multi-select-occurrences>
+                    </div>
+                  </td>
+                </ng-container>
 
                 <tr mat-header-row *matHeaderRowDef="metricsColumns; sticky: true"></tr>
                 <tr mat-row *matRowDef="let row; columns: metricsColumns;"></tr>
+                <tr mat-row *matRowDef="let row; columns: ['groupDetails']; when: isExpandedGroup"></tr>
                 <tr mat-footer-row *matFooterRowDef="metricsColumns; sticky: true"></tr>
               </table>
             </ng-template>

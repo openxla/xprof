@@ -1552,6 +1552,13 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.searchQuery.next(query);
   }
 
+  /** Selects the event that the details of a selection drill down to. */
+  onDrillDownEvent(eventIndex: number): void {
+    if (!this.traceViewerModule) return;
+    const app = this.traceViewerModule.application.instance();
+    app.selectEvent(eventIndex);
+  }
+
   onInitializeWasm() {
     setTimeout(() => {
       this.initializeWasmApp();

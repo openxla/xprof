@@ -1577,6 +1577,66 @@ button.overflow-menu-btn.mat-mdc-icon-button {
       color: var(--mat-sys-primary);
       text-decoration: underline;
     }
+
+    // A group with details has a toggle in front of its name. All names are
+    // indented by the width of the toggle, so that they stay aligned.
+    &:has(.group-toggle) .mat-column-name {
+      padding-left: 40px;
+    }
+
+    // Smaller than a Material icon button, whose touch target would reach into
+    // the rows above and below. The vertical margins are negative, so that the
+    // toggle does not make the line of its name higher than a row.
+    .group-toggle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      margin: -2px 4px -2px -28px;
+      padding: 0;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: inherit;
+      vertical-align: middle;
+      cursor: pointer;
+
+      &:hover,
+      &:focus-visible {
+        background: var(--mat-sys-surface-container-high);
+      }
+
+      mat-icon {
+        width: 18px;
+        height: 18px;
+        font-size: 18px;
+      }
+    }
+
+    // The details paint their own surface, so that their colors do not depend
+    // on the theme of the table around them.
+    td.group-details-cell {
+      padding: 8px 16px 12px 40px;
+      background: var(--mat-sys-surface-container-low);
+    }
+
+    .group-details {
+      // Keep the nested occurrences sticky header in a local stacking context
+      // beneath the outer metrics table sticky header and Totals footer.
+      isolation: isolate;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 24px;
+
+      duration-histogram {
+        flex: 1 1 320px;
+      }
+
+      multi-select-occurrences {
+        flex: 2 1 360px;
+      }
+    }
   }
 
   .single-event-details {

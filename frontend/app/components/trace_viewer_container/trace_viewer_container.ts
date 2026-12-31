@@ -31,7 +31,11 @@ import {MatProgressBarModule} from '@angular/material/progress-bar';
 import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
 import {MatSidenavModule} from '@angular/material/sidenav';
 import {MatSort, MatSortModule} from '@angular/material/sort';
-import {MatTableDataSource, MatTableModule} from '@angular/material/table';
+import {
+  MatTable,
+  MatTableDataSource,
+  MatTableModule,
+} from '@angular/material/table';
 import {MatTabsModule} from '@angular/material/tabs';
 import {
   MAT_TOOLTIP_DEFAULT_OPTIONS,
@@ -91,6 +95,7 @@ import {
   truncateAnnotationSnippet,
   updateCanvasAnnotationNoteWithResult,
 } from './comments_panel';
+import {DurationHistogram} from './duration_histogram';
 import {
   type FeatureOnboardingStep,
   FeatureOnboardingTour,
@@ -117,6 +122,7 @@ import {
   formatHloArgsForJsonTree,
   prettyPrintHloStackTrace,
 } from './hlo_pretty_printer';
+import {MultiSelectOccurrences} from './multi_select_occurrences';
 import {
   RightSidePanelRail,
   type RightSidePanelTab,
@@ -1271,6 +1277,8 @@ declare interface TfTraceViewer {
     NgxJsonViewerModule,
     CommentsPanel,
     ButtonKeyboardActivationDirective,
+    DurationHistogram,
+    MultiSelectOccurrences,
     RightSidePanelRail,
   ],
 })
@@ -1560,6 +1568,20 @@ export class TraceViewerContainer
     );
   }
 
+  private revealOrDrillDown(
+    eventIndex: number,
+    name: string,
+    startUs: number,
+    durationUs: number,
+  ): void {
+    const app = this.traceViewerModule?.application?.instance();
+    if (app?.revealEvent) {
+      app.revealEvent(eventIndex, name, startUs, durationUs);
+      return;
+    }
+    this.drillDownEvent.emit(eventIndex);
+  }
+
   onMetricsEventClick(element: SelectedEventProperty): void {
     if (
       element.eventIndex === undefined ||
@@ -1570,14 +1592,63 @@ export class TraceViewerContainer
     ) {
       return;
     }
-    this.traceViewerModule?.application
-      ?.instance()
-      ?.revealEvent?.(
-        element.eventIndex,
-        element.name,
-        element.startUs,
-        element.durationUs,
-      );
+    this.revealOrDrillDown(
+      element.eventIndex,
+      element.name,
+      element.startUs,
+      element.durationUs,
+    );
+  }
+
+  /** The group of selected events whose details are shown below its row. */
+  protected expandedGroup?: SelectedEventProperty;
+
+  /** Row predicate of the details row, which only the expanded group has. */
+  protected readonly isExpandedGroup = (
+    index: number,
+    group: SelectedEventProperty,
+  ): boolean => group === this.expandedGroup;
+
+  /**
+   * Returns whether a group of several events has a duration distribution or
+   * occurrences to show.
+   */
+  protected isExpandableGroup(group: SelectedEventProperty): boolean {
+    return (
+      (group.occurrences ?? 0) > 1 &&
+      (group.minDurationUs !== undefined || group.instances !== undefined)
+    );
+  }
+
+  /** Expands the details of a group, or collapses them if they are shown. */
+  protected toggleGroup(
+    group: SelectedEventProperty,
+    table: MatTable<SelectedEventProperty>,
+  ): void {
+    this.expandedGroup = this.expandedGroup === group ? undefined : group;
+    // The details row depends on the expanded group, which is not table data.
+    table.renderRows();
+  }
+
+  /**
+   * Goes to an occurrence of a group. The viewer finds the event by its name
+   * and time as well as its index, because a refetch of the trace can move
+   * the event to another index. A viewer that cannot do so gets the index.
+   */
+  protected onOccurrenceSelected(
+    group: SelectedEventProperty,
+    occurrence: SelectedEventOccurrence,
+  ): void {
+    if (group.name === undefined) {
+      this.drillDownEvent.emit(occurrence.eventIndex);
+      return;
+    }
+    this.revealOrDrillDown(
+      occurrence.eventIndex,
+      group.name,
+      occurrence.startUs,
+      occurrence.durationUs,
+    );
   }
 
   leftSideProperties: SelectedEventProperty[] = [];
@@ -1646,6 +1717,12 @@ export class TraceViewerContainer
     const metrics = data.filter((prop) => prop.hasOwnProperty('occurrences'));
     const counters = data.filter((prop) => prop.hasOwnProperty('counter'));
 
+    // A selection of events that all share one name shows its details at once.
+    // This is set before the table data, which renders the rows.
+    this.expandedGroup =
+      metrics.length === 1 && this.isExpandableGroup(metrics[0])
+        ? metrics[0]
+        : undefined;
     this.metricsDataSource.data = metrics;
     this.countersDataSource.data = counters;
 

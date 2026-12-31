@@ -85,6 +85,7 @@
                         [activeRightSidePanelTab]="activeRightSidePanelTab"
                         [commentsSessionId]="commentsSessionId"
                         (activeRightSidePanelTabChange)="activeRightSidePanelTab = $event"
+                        (drillDownEvent)="onDrillDownEvent($event)"
                         (requestHoveredEventArgs)="onRequestHoveredEventArgs($event)"
                         (eventSelected)="onEventSelected($event)"
                         (eventsSelected)="onEventsSelected($event)"

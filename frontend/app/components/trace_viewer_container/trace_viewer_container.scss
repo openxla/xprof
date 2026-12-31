@@ -60,6 +60,27 @@ $search-bar-height: 56px;
   ::ng-deep as-split > .as-split-gutter .as-split-gutter-icon {
     filter: invert(0.82);
   }
+
+  .drawer {
+    border: 1px solid var(--mat-sys-outline-variant);
+
+    table.mat-mdc-table {
+      th.mat-mdc-header-cell,
+      td.mat-mdc-cell,
+      td.mat-mdc-footer-cell {
+        border-bottom: 1px solid var(--mat-sys-outline-variant);
+      }
+
+      tr.mat-mdc-row:hover {
+        background-color: var(--mat-sys-surface-container-high);
+      }
+    }
+
+    .single-event-details .json-event-details {
+      --ngx-json-string: var(--mat-sys-tertiary);
+      --ngx-json-boolean: var(--mat-sys-warning);
+    }
+  }
 }
 
 :host:fullscreen {

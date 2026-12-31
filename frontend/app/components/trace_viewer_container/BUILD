@@ -17,6 +17,7 @@ xprof_ng_module(
     srcs = [
         "button_keyboard_activation.ts",
         "comments_panel.ts",
+        "comments_store.ts",
     ],
     assets = [
         ":comments_panel_css",
@@ -27,6 +28,7 @@ xprof_ng_module(
         ":time_utils",
         "//:node_modules/@angular/core",
         "//:node_modules/@angular/forms",
+        "//:node_modules/rxjs",
         "//:node_modules/safevalues",  # Provides safevalues/dom in OSS.
         "@org_xprof//frontend/app/common/angular:angular_material_button",
         "@org_xprof//frontend/app/common/angular:angular_material_icon",

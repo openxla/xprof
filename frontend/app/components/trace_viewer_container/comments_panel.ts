@@ -46,9 +46,56 @@ import {
   CANVAS_MATCH_TOLERANCE_US,
   normalizeCanvasTimeRange,
 } from './canvas_match';
+import {
+  type AnnotationAnchor,
+  type AnnotationAnchorKind,
+  type BookmarkAnnotationAnchor,
+  type CommentAnchorEvent,
+  type CommentReply,
+  type CommentsSnapshot,
+  type CommentsStore,
+  COMMENTS_STORE_TOKEN,
+  CommentsStoreError,
+  type CommentsStoreErrorCode,
+  type CommentThread,
+  type CounterAnnotationAnchor,
+  type CreateThreadInput,
+  type DetailFieldAnnotationAnchor,
+  type EventAnnotationAnchor,
+  type FlowAnnotationAnchor,
+  type RegionAnnotationAnchor,
+  type ReplaceAllResult,
+  type TimeRangeAnnotationAnchor,
+  type UpdateThreadInput,
+  type ViewAnnotationAnchor,
+} from './comments_store';
 import {formatTimeUs} from './time_utils';
 
 export {CANVAS_MATCH_TOLERANCE_US, normalizeCanvasTimeRange};
+
+export {
+  COMMENTS_STORE_TOKEN,
+  CommentsStoreError,
+  type AnnotationAnchor,
+  type AnnotationAnchorKind,
+  type BookmarkAnnotationAnchor,
+  type CommentAnchorEvent,
+  type CommentReply,
+  type CommentsSnapshot,
+  type CommentsStore,
+  type CommentsStoreErrorCode,
+  type CommentThread,
+  type CounterAnnotationAnchor,
+  type CreateThreadInput,
+  type DetailFieldAnnotationAnchor,
+  type EventAnnotationAnchor,
+  type FlowAnnotationAnchor,
+  type RegionAnnotationAnchor,
+  type ReplaceAllResult,
+  type TimeRangeAnnotationAnchor,
+  type UpdateThreadInput,
+  type ViewAnnotationAnchor,
+};
 
 /** Which threads the Comments panel lists. */
 export type CommentFilter = 'open' | 'resolved';
@@ -74,118 +121,6 @@ const SORT_OPTIONS: ReadonlyArray<{
   {sort: 'timeline', label: 'Timeline'},
 ];
 
-/**
- * Reply entry inside a timeline comment thread.
- *
- * Part of the JSON stored in `localStorage`, so it is a `declare interface` to
- * keep its property names from being renamed by the compiler.
- */
-export declare interface CommentReply {
-  readonly id: string;
-  readonly author: string;
-  readonly createdAtMs: number;
-  readonly updatedAtMs?: number;
-  readonly text: string;
-}
-
-/**
- * The timeline event a comment is anchored to. Its name and time identify the
- * event, because its index changes when trace data is reloaded.
- *
- * Part of the JSON stored in `localStorage`, so it is a `declare interface` to
- * keep its property names from being renamed by the compiler.
- */
-export declare interface CommentAnchorEvent {
-  readonly name: string;
-  readonly startUs: number;
-  readonly durationUs: number;
-  /**
-   * Process and track of the event. They are stored so that events with the
-   * same name and time on different tracks can be told apart.
-   */
-  readonly pid?: number;
-  readonly trackName?: string;
-}
-
-/**
- * Typed anchor for a timeline annotation.
- *
- * Part of the JSON stored in `localStorage`, so each variant is a `declare
- * interface` to keep its property names from being renamed by the compiler.
- */
-export declare interface EventAnnotationAnchor {
-  readonly kind: 'event';
-  readonly event: CommentAnchorEvent;
-}
-
-/** Selected time range on the timeline. */
-export declare interface TimeRangeAnnotationAnchor {
-  readonly kind: 'time_range';
-  readonly startUs: number;
-  readonly endUs: number;
-}
-
-/** Vertical bookmark dropped at a timestamp on the timeline. */
-export declare interface BookmarkAnnotationAnchor {
-  readonly kind: 'bookmark';
-  readonly timeUs: number;
-}
-
-/** Visible viewport time range captured when posting with nothing selected. */
-export declare interface ViewAnnotationAnchor {
-  readonly kind: 'view';
-  readonly startUs: number;
-  readonly endUs: number;
-}
-
-/** Flow edge between two timeline events picked from the details drawer. */
-export declare interface FlowAnnotationAnchor {
-  readonly kind: 'flow';
-  readonly direction: 'incoming' | 'outgoing';
-  readonly fromEvent: CommentAnchorEvent;
-  readonly toEvent: CommentAnchorEvent;
-}
-
-/** Specific field or selected JSON snippet in an event's details view. */
-export declare interface DetailFieldAnnotationAnchor {
-  readonly kind: 'detail_field';
-  readonly event: CommentAnchorEvent;
-  readonly field: string;
-  readonly snippet?: string;
-}
-
-/** Box-selected time span in Select mode. */
-export declare interface RegionAnnotationAnchor {
-  readonly kind: 'region';
-  readonly startUs: number;
-  readonly endUs: number;
-  readonly eventCount: number;
-}
-
-/** Counter sample clicked on a counter track. */
-export declare interface CounterAnnotationAnchor {
-  readonly kind: 'counter';
-  readonly name: string;
-  readonly timeUs: number;
-  readonly value: number;
-  readonly valueFormatted: string;
-  readonly pid?: number;
-}
-
-/** Discriminated union of all annotation anchor targets. */
-export type AnnotationAnchor =
-  | EventAnnotationAnchor
-  | TimeRangeAnnotationAnchor
-  | BookmarkAnnotationAnchor
-  | ViewAnnotationAnchor
-  | FlowAnnotationAnchor
-  | DetailFieldAnnotationAnchor
-  | RegionAnnotationAnchor
-  | CounterAnnotationAnchor;
-
-/** Discriminant tag of an `AnnotationAnchor`. */
-export type AnnotationAnchorKind = AnnotationAnchor['kind'];
-
 /** What a new comment or annotation is anchored to. */
 export type CommentAnchor =
   | {
@@ -203,30 +138,6 @@ export type CommentAnchor =
       readonly event?: never;
       readonly selectionId?: never;
     };
-
-/**
- * Timeline comment thread anchored to an operation or trace view.
- *
- * Part of the JSON stored in `localStorage`, so it is a `declare interface` to
- * keep its property names from being renamed by the compiler.
- */
-export declare interface CommentThread {
-  readonly id: string;
-  readonly author: string;
-  readonly initials: string;
-  readonly createdAtMs: number;
-  readonly updatedAtMs?: number;
-  readonly version?: number;
-  readonly anchorOp: string;
-  /** The event the comment is anchored to, if it is anchored to one. */
-  readonly anchorEvent?: CommentAnchorEvent;
-  /** Typed annotation anchor; takes precedence over legacy `anchorEvent`. */
-  readonly anchor?: AnnotationAnchor;
-  readonly text: string;
-  readonly resolved: boolean;
-  readonly resolvedBy?: string;
-  readonly replies: readonly CommentReply[];
-}
 
 /** LocalStorage key prefix for per-session comments. */
 export const COMMENTS_STORAGE_PREFIX = 'xprof_trace_comments_v1_';

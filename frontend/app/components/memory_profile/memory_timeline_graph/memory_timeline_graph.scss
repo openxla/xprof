@@ -1,5 +1,6 @@
 /** CSS for a memory timeline graph view component. */
 
+@use '@angular/material' as mat;
 @use 'frontend/app/styles/common';
 
 :host {
@@ -72,4 +73,55 @@ mat-card-title {
 
 mat-form-field {
   margin: 0 8px;
+}
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  border-bottom-color: var(--mat-sys-outline-variant);
+  border-right-color: var(--mat-sys-outline-variant);
+
+  mat-card {
+    background-color: var(--mat-sys-surface-container-low);
+    border: 1px solid var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-card-title {
+    background-color: transparent;
+    color: var(--mat-sys-on-surface);
+  }
+
+  // Keep legacy stroked sort buttons readable on the dark card when GM3 is off.
+  .hlo-title-bar button[mat-stroked-button] {
+    @include mat.button-overrides((
+      outlined-label-text-color: var(--mat-sys-primary),
+      outlined-outline-color: var(--mat-sys-outline),
+      outlined-state-layer-color: var(--mat-sys-primary),
+    ));
+  }
+
+  .hlo-table th,
+  .hlo-table td {
+    border-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .hlo-table th {
+    background-color: var(--mat-sys-surface-container-high);
+  }
+
+  .hlo-table tbody tr:hover {
+    background-color: var(--mat-sys-surface-container-high);
+  }
+
+  .hlo-table tbody tr.selected {
+    background-color: var(--mat-sys-primary-container);
+    color: var(--mat-sys-on-primary-container);
+  }
+
+  .hlo-table tbody tr.selected td {
+    color: var(--mat-sys-on-primary-container);
+  }
 }

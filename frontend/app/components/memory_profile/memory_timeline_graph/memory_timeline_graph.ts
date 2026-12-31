@@ -25,6 +25,10 @@ import {
 } from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {GM3_ROOT_CLASS} from 'org_xprof/frontend/app/common/utils/gm3_flag';
 import {
+  applyChartThemeOptions,
+  observeDarkThemeChanges,
+} from 'org_xprof/frontend/app/common/utils/chart_theme';
+import {
   bytesToGiBs,
   loadGoogleChartPackages,
   picoToMilli,
@@ -100,6 +104,11 @@ export class MemoryTimelineGraph
   ngAfterViewInit() {
     this.loadGoogleChart();
     this.syncSortButtons();
+    this.destroyRef.onDestroy(
+      observeDarkThemeChanges(() => {
+        this.drawChart();
+      }, this.chartRef?.nativeElement),
+    );
   }
 
   ngAfterViewChecked() {
@@ -333,10 +342,11 @@ export class MemoryTimelineGraph
         maxZoomOut: 10,
       },
     };
-    this.chart.draw(
-      dataTable,
+    const themedOptions = applyChartThemeOptions(
       options as google.visualization.AreaChartOptions,
+      this.chartRef.nativeElement,
     );
+    this.chart.draw(dataTable, themedOptions);
     return dataTable;
   }
 

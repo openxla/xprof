@@ -320,9 +320,9 @@
     },
     "theme.gm3_light_and_dark:02_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eef3270ff0d83753",
-      "rationale": "Intentional Material 3 RackTooltip migration on the 5 Memory Profile Summary info triggers when enable_gm3=true (9,856 px, 0.8556%, +1/-1 DOM lines); 0 flag-off or network diff.",
-      "timestamp": "2026-12-30T22:43:00+00:00"
+      "diff_hash": "e49bac161c626369",
+      "rationale": "Intentional dark-mode Material 3 styling on Memory Profile summary cards, tables, and transparent AreaChart SVG in theme.gm3_light_and_dark (469,820 px, 40.7830%, +1/-1 DOM lines); 0 flag-off or network diff.",
+      "timestamp": "2026-12-30T23:55:00+00:00"
     },
     "theme.gm3_light_and_dark:03_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",

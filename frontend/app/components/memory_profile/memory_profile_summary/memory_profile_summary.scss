@@ -63,3 +63,38 @@ ul {
   cursor: pointer;
 }
 
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  border-bottom-color: var(--mat-sys-outline-variant);
+  border-right-color: var(--mat-sys-outline-variant);
+
+  mat-card {
+    background-color: var(--mat-sys-surface-container-low);
+    border: 1px solid var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-card-title {
+    background-color: transparent;
+    color: var(--mat-sys-on-surface);
+  }
+
+  .primary-content {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .description {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .flops-utilization-tooltip-target {
+    border-bottom-color: var(--mat-sys-warning);
+    color: var(--mat-sys-warning);
+  }
+
+  .tooltip-icon {
+    color: var(--mat-sys-warning);
+  }
+}

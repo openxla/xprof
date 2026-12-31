@@ -1,5 +1,6 @@
 /** CSS for a memory profile component. */
 
+@use '@angular/material' as mat;
 @use 'frontend/app/styles/common';
 
 :host {
@@ -69,4 +70,47 @@ mat-form-field {
 
 .mat-mdc-form-field {
   padding-left: 10px;
+}
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context([data-theme='dark']) {
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+  // Stretch the dark host surface across flex-column and full-height block
+  // shells without altering default Light-mode host sizing.
+  flex: 1 0 auto;
+  min-height: 100%;
+
+  // Theme outlined Host/Memory selectors when dark mode is active without
+  // .xprof-gm3, keeping trigger text, arrow, and outline readable against the
+  // dark surface.
+  @include mat.form-field-overrides((
+    outlined-outline-color: var(--mat-sys-outline),
+    outlined-hover-outline-color: var(--mat-sys-on-surface),
+    outlined-focus-outline-color: var(--mat-sys-primary),
+    outlined-label-text-color: var(--mat-sys-on-surface-variant),
+    outlined-input-text-color: var(--mat-sys-on-surface),
+    enabled-select-arrow-color: var(--mat-sys-on-surface-variant),
+    focus-select-arrow-color: var(--mat-sys-primary),
+  ));
+  @include mat.select-overrides((
+    enabled-trigger-text-color: var(--mat-sys-on-surface),
+    enabled-arrow-color: var(--mat-sys-on-surface-variant),
+    focused-arrow-color: var(--mat-sys-primary),
+    placeholder-text-color: var(--mat-sys-on-surface-variant),
+  ));
+
+  .description {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .error-message {
+    color: var(--mat-sys-error);
+  }
+
+  .full-column {
+    border-right-color: var(--mat-sys-outline-variant);
+  }
 }

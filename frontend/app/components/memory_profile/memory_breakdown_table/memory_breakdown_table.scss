@@ -19,3 +19,9 @@ mat-icon {
 .table {
   margin: 0 -20px;
 }
+
+:host-context(.xprof-gm3) {
+  mat-icon {
+    color: var(--mat-sys-on-surface-variant);
+  }
+}

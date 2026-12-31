@@ -1304,5 +1304,219 @@ TEST_F(InputHandlerTest, HandleWheelIgnoresNonFiniteDeltas) {
   ImGui::EndFrame();
 }
 
+EM_JS(void, FocusHloMiniGraphForTest, (), {
+  let root = document.getElementById('test-hlo-mini-graph');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'test-hlo-mini-graph';
+    root.className = 'hlo-mini-graph-section';
+    const node = document.createElement('button');
+    node.id = 'test-hlo-mini-graph-node';
+    node.className = 'mini-graph-node-group';
+    root.appendChild(node);
+    const backBtn = document.createElement('button');
+    backBtn.id = 'test-hlo-mini-graph-back';
+    root.appendChild(backBtn);
+    document.body.appendChild(root);
+  }
+  document.getElementById('test-hlo-mini-graph-node').focus();
+});
+
+EM_JS(void, FocusHloMiniGraphBackButtonForTest, (), {
+  const backBtn = document.getElementById('test-hlo-mini-graph-back');
+  if (backBtn) backBtn.focus();
+});
+
+EM_JS(void, FocusMinimapLensForTest, (), {
+  let lens = document.getElementById('test-minimap-lens');
+  if (!lens) {
+    lens = document.createElement('div');
+    lens.id = 'test-minimap-lens';
+    lens.className = 'minimap-lens';
+    lens.tabIndex = 0;
+    document.body.appendChild(lens);
+  }
+  lens.focus();
+});
+
+EM_JS(void, SetHloMiniGraphFocusVisibleForTest, (int focus_visible), {
+  const node = document.getElementById('test-hlo-mini-graph-node');
+  if (node) {
+    node.matches = () => Boolean(focus_visible);
+  }
+});
+
+EM_JS(void, ClearFocusedArrowKeyWidgetsForTest, (), {
+  for (const id of ['test-hlo-mini-graph', 'test-minimap-lens']) {
+    const el = document.getElementById(id);
+    if (el) el.remove();
+  }
+});
+
+TEST_F(InputHandlerTest, HandleKeyDownAndKeyUpRespectFocusedHloMiniGraph) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.WantCaptureKeyboard = true;
+
+  // Press ArrowLeft while focus is outside the mini graph.
+  EmscriptenKeyboardEvent arrow_left = {};
+  strncpy(arrow_left.code, "ArrowLeft", sizeof(arrow_left.code) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &arrow_left, nullptr));
+  RunFrame();
+  ASSERT_TRUE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+
+  FocusHloMiniGraphForTest();
+
+  // Releasing ArrowLeft after focus moved into the mini graph must still
+  // release the ImGui key so it cannot stick down, while returning false.
+  io.WantCaptureKeyboard = true;
+  EXPECT_FALSE(HandleKeyUp(0, &arrow_left, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+
+  // Unmodified arrow keys do not queue into ImGui while mini graph is focused.
+  io.WantCaptureKeyboard = true;
+  for (const char* code :
+       {"ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"}) {
+    EmscriptenKeyboardEvent ev = {};
+    strncpy(ev.code, code, sizeof(ev.code) - 1);
+    EXPECT_FALSE(HandleKeyDown(0, &ev, nullptr)) << code;
+  }
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_RightArrow));
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_UpArrow));
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_DownArrow));
+
+  // Shift+ArrowLeft, Alt+ArrowLeft, and non-arrow keys still reach ImGui.
+  io.WantCaptureKeyboard = true;
+  EmscriptenKeyboardEvent shift_left = {};
+  shift_left.shiftKey = true;
+  strncpy(shift_left.code, "ArrowLeft", sizeof(shift_left.code) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &shift_left, nullptr));
+  RunFrame();
+  EXPECT_TRUE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+  io.WantCaptureKeyboard = true;
+  EXPECT_TRUE(HandleKeyUp(0, &shift_left, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+
+  io.WantCaptureKeyboard = true;
+  EmscriptenKeyboardEvent alt_left = {};
+  alt_left.altKey = true;
+  strncpy(alt_left.code, "ArrowLeft", sizeof(alt_left.code) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &alt_left, nullptr));
+  RunFrame();
+  EXPECT_TRUE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+  io.WantCaptureKeyboard = true;
+  EXPECT_TRUE(HandleKeyUp(0, &alt_left, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+
+  io.WantCaptureKeyboard = true;
+  EmscriptenKeyboardEvent key_a = {};
+  strncpy(key_a.code, "KeyA", sizeof(key_a.code) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &key_a, nullptr));
+  RunFrame();
+  EXPECT_TRUE(ImGui::IsKeyDown(ImGuiKey_A));
+
+  // Mouse-focused mini-graph node (not `:focus-visible`) leaves unmodified
+  // arrow keys to the timeline.
+  SetHloMiniGraphFocusVisibleForTest(/*focus_visible=*/0);
+  io.WantCaptureKeyboard = true;
+  EXPECT_TRUE(HandleKeyDown(0, &arrow_left, nullptr));
+  RunFrame();
+  EXPECT_TRUE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+  io.WantCaptureKeyboard = true;
+  EXPECT_TRUE(HandleKeyUp(0, &arrow_left, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+
+  ClearFocusedArrowKeyWidgetsForTest();
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownAndKeyUpRespectFocusedMinimapLens) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.WantCaptureKeyboard = true;
+
+  EmscriptenKeyboardEvent arrow_right = {};
+  strncpy(arrow_right.code, "ArrowRight", sizeof(arrow_right.code) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &arrow_right, nullptr));
+  RunFrame();
+  ASSERT_TRUE(ImGui::IsKeyDown(ImGuiKey_RightArrow));
+
+  FocusMinimapLensForTest();
+
+  // KeyUp releases a previously held arrow key even when lens has focus.
+  io.WantCaptureKeyboard = true;
+  EXPECT_FALSE(HandleKeyUp(0, &arrow_right, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_RightArrow));
+
+  // Unmodified and Shift+arrow keys, Digit0, and Tab stay with the minimap lens.
+  io.WantCaptureKeyboard = true;
+  EXPECT_FALSE(HandleKeyDown(0, &arrow_right, nullptr));
+  EmscriptenKeyboardEvent shift_arrow_right = {};
+  shift_arrow_right.shiftKey = true;
+  strncpy(shift_arrow_right.code, "ArrowRight",
+          sizeof(shift_arrow_right.code) - 1);
+  EXPECT_FALSE(HandleKeyDown(0, &shift_arrow_right, nullptr));
+  EmscriptenKeyboardEvent digit_zero = {};
+  strncpy(digit_zero.code, "Digit0", sizeof(digit_zero.code) - 1);
+  EXPECT_FALSE(HandleKeyDown(0, &digit_zero, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_RightArrow));
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_0));
+
+  ClearFocusedArrowKeyWidgetsForTest();
+}
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownDefersTabOnFocusedDomControlAndArrowsOnlyOnMiniGraphNode) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.WantCaptureKeyboard = true;
+
+  // Press Tab while focus is on body so ImGui captures it.
+  EmscriptenKeyboardEvent tab_event = {};
+  strncpy(tab_event.code, "Tab", sizeof(tab_event.code) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &tab_event, nullptr));
+  RunFrame();
+  ASSERT_TRUE(ImGui::IsKeyDown(ImGuiKey_Tab));
+
+  // Focus a non-node button inside `.hlo-mini-graph-section` (e.g. Back).
+  FocusHloMiniGraphForTest();
+  FocusHloMiniGraphBackButtonForTest();
+
+  // KeyUp releases a previously held Tab without capturing.
+  io.WantCaptureKeyboard = true;
+  EXPECT_FALSE(HandleKeyUp(0, &tab_event, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_Tab));
+
+  // Tab and Shift+Tab do not queue into ImGui while a DOM control has focus.
+  io.WantCaptureKeyboard = true;
+  EXPECT_FALSE(HandleKeyDown(0, &tab_event, nullptr));
+  EmscriptenKeyboardEvent shift_tab = {};
+  shift_tab.shiftKey = true;
+  strncpy(shift_tab.code, "Tab", sizeof(shift_tab.code) - 1);
+  EXPECT_FALSE(HandleKeyDown(0, &shift_tab, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_Tab));
+
+  // Unmodified arrows on a non-node button inside `.hlo-mini-graph-section`
+  // still reach the timeline.
+  io.WantCaptureKeyboard = true;
+  EmscriptenKeyboardEvent arrow_left = {};
+  strncpy(arrow_left.code, "ArrowLeft", sizeof(arrow_left.code) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &arrow_left, nullptr));
+  RunFrame();
+  EXPECT_TRUE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+  io.WantCaptureKeyboard = true;
+  EXPECT_TRUE(HandleKeyUp(0, &arrow_left, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_LeftArrow));
+
+  ClearFocusedArrowKeyWidgetsForTest();
+}
+
 }  // namespace
 }  // namespace traceviewer

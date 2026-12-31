@@ -188,6 +188,12 @@ export type {
  */
 export type TemporaryHighlightSource = 'mini_graph' | 'annotation';
 
+function miniGraphNodeKey(
+  node: Pick<HloMiniGraphNode, 'role' | 'name'>,
+): string {
+  return `${node.role}:${node.name}`;
+}
+
 const DEPRECATED_STORAGE_KEYS = [
   'trace_viewer_timing_prompted',
   'xprof_ff_enable_customization',
@@ -1451,6 +1457,7 @@ export class TraceViewerContainer
     const prevHloTextProp = this.rightSideProperties.find(
       (p) => p.property === 'HLO Text',
     );
+    const hadFocusInMiniGraph = this.isFocusInsideMiniGraph();
     this.selectedEventPropertiesDataSource.data = data;
 
     const metrics = data.filter((prop) => prop.hasOwnProperty('occurrences'));
@@ -1507,6 +1514,20 @@ export class TraceViewerContainer
       // Switching or remounting the mini graph outlet destroys the `<svg>`
       // without firing `mouseleave` or `blur`.
       this.clearMiniGraphHighlight();
+      if (hadFocusInMiniGraph && this.miniGraph) {
+        const prevCenterName = this.miniGraph.nodes.find(
+          (n) => n.role === 'selected',
+        )?.name;
+        const expectedEventId = this.lastMiniGraphSelectedEventId;
+        this.scheduleMiniGraphFocusRestore(
+          prevCenterName,
+          expectedEventId,
+          (graph) =>
+            graph.nodes.find(
+              (n) => miniGraphNodeKey(n) === this.activeMiniGraphNodeKey,
+            ) ?? graph.nodes.find((n) => n.role === 'selected'),
+        );
+      }
     }
   }
 
@@ -1581,15 +1602,23 @@ export class TraceViewerContainer
     this.traceViewerModule?.ClearTemporaryHighlight?.();
   }
 
-  onMiniGraphNodeClick(node: HloMiniGraphNode): void {
+  onMiniGraphNodeClick(node: HloMiniGraphNode, fromKeyboard = false): void {
     if (!node.clickable) {
       return;
     }
-    if (node.role === 'operand') {
-      this.traceViewerModule?.SelectAdjacentEvent?.(node.name, true);
-    } else if (node.role === 'consumer') {
-      this.traceViewerModule?.SelectAdjacentEvent?.(node.name, false);
+    this.activeMiniGraphNodeKey = miniGraphNodeKey(node);
+    if (node.role === 'operand' || node.role === 'consumer') {
+      if (fromKeyboard && this.isFocusInsideMiniGraph()) {
+        this.pendingMiniGraphFocusTargetName = node.name;
+      } else {
+        this.pendingMiniGraphFocusTargetName = undefined;
+      }
+      this.traceViewerModule?.SelectAdjacentEvent?.(
+        node.name,
+        node.role === 'operand',
+      );
     } else if (node.role === 'selected' && this.selectedEventIndex >= 0) {
+      this.pendingMiniGraphFocusTargetName = undefined;
       this.traceViewerModule?.application
         ?.instance()
         ?.revealEvent?.(this.selectedEventIndex);
@@ -1597,11 +1626,175 @@ export class TraceViewerContainer
   }
 
   onMiniGraphNodeKeydown(event: Event, node: HloMiniGraphNode): void {
-    if (!node.clickable) {
+    if (
+      !(event instanceof KeyboardEvent) ||
+      event.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    ) {
       return;
     }
-    event.preventDefault();
-    this.onMiniGraphNodeClick(node);
+    const key = event.key;
+    if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat || !node.clickable) {
+        return;
+      }
+      this.onMiniGraphNodeClick(node, /*fromKeyboard=*/ true);
+      return;
+    }
+    if (
+      key === 'ArrowUp' ||
+      key === 'ArrowDown' ||
+      key === 'ArrowLeft' ||
+      key === 'ArrowRight' ||
+      key === 'Home' ||
+      key === 'End'
+    ) {
+      // Align with `HasFocusedArrowKeyWidget()` in `input_handler.cc`:
+      // mouse-focused nodes without `:focus-visible` leave arrow keys to the
+      // timeline so panning continues to work after clicking a persistent node.
+      if (
+        key !== 'Home' &&
+        key !== 'End' &&
+        event.target instanceof Element &&
+        !event.target.matches(':focus-visible')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const target = this.findAdjacentMiniGraphNode(node, key);
+      if (target) {
+        this.focusMiniGraphNode(target);
+      }
+    }
+  }
+
+  /** Key (`role:name`) of the node holding the roving tabindex in the graph. */
+  private activeMiniGraphNodeKey?: string;
+  /**
+   * Target op name awaiting focus restore after activating an operand/consumer
+   * node while focus is inside the mini graph.
+   */
+  private pendingMiniGraphFocusTargetName?: string;
+  /** Last `getSelectedEventId(selectedEvent)` committed to `miniGraph`. */
+  private lastMiniGraphSelectedEventId?: string;
+  /** Monotonic generation counter that invalidates stale queued focus restores. */
+  private miniGraphFocusRestoreSeq = 0;
+
+  getMiniGraphNodeTabIndex(node: HloMiniGraphNode): number {
+    if (!this.miniGraph) {
+      return -1;
+    }
+    const key = miniGraphNodeKey(node);
+    if (this.activeMiniGraphNodeKey !== undefined) {
+      return this.activeMiniGraphNodeKey === key ? 0 : -1;
+    }
+    return node.role === 'selected' ? 0 : -1;
+  }
+
+  private getMiniGraphElement(): HTMLElement | null {
+    // Keep the `.hlo-mini-graph-section` selector in sync with
+    // `HasFocusedArrowKeyWidget()` in `trace_viewer_v2/input_handler.cc`.
+    return this.el.nativeElement.querySelector(
+      '.hlo-mini-graph-section',
+    ) as HTMLElement | null;
+  }
+
+  private isFocusInsideMiniGraph(): boolean {
+    const active = document.activeElement;
+    const graphEl = this.getMiniGraphElement();
+    return active !== null && graphEl !== null && graphEl.contains(active);
+  }
+
+  /**
+   * Returns true if focus is inside the mini graph or fell back to
+   * `document.body` (which happens when Angular destroys the focused `<g>`
+   * element while re-rendering a hopped graph).
+   */
+  private isFocusInsideMiniGraphOrBody(): boolean {
+    const active = document.activeElement;
+    return (
+      active === null ||
+      active === document.body ||
+      this.isFocusInsideMiniGraph()
+    );
+  }
+
+  private findAdjacentMiniGraphNode(
+    current: HloMiniGraphNode,
+    key: string,
+  ): HloMiniGraphNode | undefined {
+    const nodes = this.miniGraph?.nodes;
+    if (!nodes?.length) return undefined;
+    const currentKey = miniGraphNodeKey(current);
+    const columns = [
+      nodes.filter((n) => n.role === 'operand'),
+      nodes.filter((n) => n.role === 'selected'),
+      nodes.filter((n) => n.role === 'consumer'),
+    ].filter((col) => col.length > 0);
+    const colIdx = columns.findIndex((col) =>
+      col.some((n) => miniGraphNodeKey(n) === currentKey),
+    );
+    if (colIdx === -1) return undefined;
+    const col = columns[colIdx];
+    const rowIdx = col.findIndex((n) => miniGraphNodeKey(n) === currentKey);
+    if (key === 'ArrowUp') return col[Math.max(0, rowIdx - 1)];
+    if (key === 'ArrowDown') return col[Math.min(col.length - 1, rowIdx + 1)];
+    if (key === 'Home') return col[0];
+    if (key === 'End') return col[col.length - 1];
+    const nextCol = columns[key === 'ArrowLeft' ? colIdx - 1 : colIdx + 1];
+    if (!nextCol) return undefined;
+    return nextCol.reduce((best, item) =>
+      Math.abs(item.y - current.y) < Math.abs(best.y - current.y) ? item : best,
+    );
+  }
+
+  private focusMiniGraphNode(node: HloMiniGraphNode): void {
+    const graphEl = this.getMiniGraphElement();
+    if (!graphEl) return;
+    const els = graphEl.querySelectorAll(
+      '.mini-graph-node-group',
+    ) as NodeListOf<SVGGElement>;
+    for (const el of Array.from(els)) {
+      if (
+        el.getAttribute('data-role') === node.role &&
+        el.getAttribute('data-name') === node.name
+      ) {
+        this.activeMiniGraphNodeKey = miniGraphNodeKey(node);
+        this.cdRef.markForCheck();
+        el.focus();
+        break;
+      }
+    }
+  }
+
+  private scheduleMiniGraphFocusRestore(
+    expectedCenterName: string | undefined,
+    expectedEventId: string | undefined,
+    resolveTarget: (graph: HloMiniGraph) => HloMiniGraphNode | undefined,
+  ): void {
+    const seq = ++this.miniGraphFocusRestoreSeq;
+    queueMicrotask(() => {
+      if (
+        seq !== this.miniGraphFocusRestoreSeq ||
+        !this.miniGraph ||
+        !this.isFocusInsideMiniGraphOrBody() ||
+        this.lastMiniGraphSelectedEventId !== expectedEventId ||
+        this.miniGraph.nodes.find((n) => n.role === 'selected')?.name !==
+          expectedCenterName
+      ) {
+        return;
+      }
+      const target = resolveTarget(this.miniGraph);
+      if (target) {
+        this.focusMiniGraphNode(target);
+      }
+    });
   }
 
   /**
@@ -1628,8 +1821,9 @@ export class TraceViewerContainer
   /** Called without a node when the focused node loses the focus. */
   onMiniGraphNodeFocus(node?: HloMiniGraphNode): void {
     this.focusedMiniGraphNode = node;
-    if (
-      node === undefined &&
+    if (node) {
+      this.activeMiniGraphNodeKey = miniGraphNodeKey(node);
+    } else if (
       this.temporaryHighlightSource !== undefined &&
       this.temporaryHighlightSource !== 'mini_graph'
     ) {
@@ -1644,6 +1838,7 @@ export class TraceViewerContainer
    * without firing `mouseleave` or `blur`).
    */
   private clearMiniGraphHighlight(): void {
+    ++this.miniGraphFocusRestoreSeq;
     this.hoveredMiniGraphNode = undefined;
     this.focusedMiniGraphNode = undefined;
     this.clearTemporaryHighlight('mini_graph');
@@ -1682,11 +1877,47 @@ export class TraceViewerContainer
   }
 
   trackByMiniGraphNode(index: number, node: HloMiniGraphNode): string {
-    return `${node.role}:${node.name}`;
+    return miniGraphNodeKey(node);
   }
 
   trackByMiniGraphEdge(index: number, edge: HloMiniGraphEdge): string {
     return edge.id;
+  }
+
+  /**
+   * Maintains the roving tabindex and restores focus to the hopped center node
+   * once Angular finishes rendering the updated `<g>` elements.
+   */
+  private syncMiniGraphKeyboardFocus(): void {
+    const center = this.miniGraph?.nodes.find((n) => n.role === 'selected');
+    const hasActiveNode =
+      this.activeMiniGraphNodeKey !== undefined &&
+      this.miniGraph?.nodes.some(
+        (n) => miniGraphNodeKey(n) === this.activeMiniGraphNodeKey,
+      ) === true;
+    if (!hasActiveNode) {
+      this.activeMiniGraphNodeKey = center
+        ? miniGraphNodeKey(center)
+        : undefined;
+    }
+    if (this.pendingMiniGraphFocusTargetName === undefined) {
+      return;
+    }
+    if (!this.isFocusInsideMiniGraphOrBody()) {
+      this.pendingMiniGraphFocusTargetName = undefined;
+      return;
+    }
+    if (!center || center.name !== this.pendingMiniGraphFocusTargetName) {
+      return;
+    }
+    this.pendingMiniGraphFocusTargetName = undefined;
+    this.activeMiniGraphNodeKey = miniGraphNodeKey(center);
+    // Defer focusing until Angular commits the new SVG `<g>` elements.
+    this.scheduleMiniGraphFocusRestore(
+      center.name,
+      this.lastMiniGraphSelectedEventId,
+      (graph) => graph.nodes.find((n) => n.role === 'selected'),
+    );
   }
 
   private updateMiniGraph(): void {
@@ -1708,6 +1939,7 @@ export class TraceViewerContainer
     );
     const focused = this.findMiniGraphNode(this.focusedMiniGraphNode);
     this.focusedMiniGraphNode = focused?.clickable ? focused : undefined;
+    this.syncMiniGraphKeyboardFocus();
     if (
       this.temporaryHighlightSource === undefined ||
       this.temporaryHighlightSource === 'mini_graph'
@@ -2585,10 +2817,15 @@ export class TraceViewerContainer
   @ViewChild('tvIframe') tvIframe?: ElementRef<HTMLIFrameElement>;
   @ViewChild('searchContainer') searchContainer?: ElementRef<HTMLElement>;
   @ViewChild('searchBox') searchBox?: ElementRef<HTMLInputElement>;
-  @ViewChild('selectBtn') selectBtn?: ElementRef<HTMLButtonElement>;
-  @ViewChild('panBtn') panBtn?: ElementRef<HTMLButtonElement>;
-  @ViewChild('zoomBtn') zoomBtn?: ElementRef<HTMLButtonElement>;
-  @ViewChild('timingBtn') timingBtn?: ElementRef<HTMLButtonElement>;
+  // Without `read`, a reference on a Material button is its component.
+  @ViewChild('selectBtn', {read: ElementRef})
+  selectBtn?: ElementRef<HTMLButtonElement>;
+  @ViewChild('panBtn', {read: ElementRef})
+  panBtn?: ElementRef<HTMLButtonElement>;
+  @ViewChild('zoomBtn', {read: ElementRef})
+  zoomBtn?: ElementRef<HTMLButtonElement>;
+  @ViewChild('timingBtn', {read: ElementRef})
+  timingBtn?: ElementRef<HTMLButtonElement>;
   @ViewChild('zoomOutBtn') zoomOutBtn?: ElementRef<HTMLButtonElement>;
   @ViewChild('zoomInBtn') zoomInBtn?: ElementRef<HTMLButtonElement>;
   @ViewChild('resetViewBtn') resetViewBtn?: ElementRef<HTMLButtonElement>;
@@ -2959,6 +3196,7 @@ export class TraceViewerContainer
     window.removeEventListener('keydown', this.keyDownEventListener);
     window.removeEventListener('mouseup', this.mouseUpEventListener);
     this.isMouseUpListenerAttached = false;
+    ++this.miniGraphFocusRestoreSeq;
     this.resetTemporaryHighlight();
     // Unsubscribes all pending subscriptions.
     this.destroyed.next();
@@ -2983,6 +3221,9 @@ export class TraceViewerContainer
       this.temporaryHighlightSource = undefined;
       this.hoveredMiniGraphNode = undefined;
       this.focusedMiniGraphNode = undefined;
+      this.pendingMiniGraphFocusTargetName = undefined;
+      this.lastMiniGraphSelectedEventId = undefined;
+      ++this.miniGraphFocusRestoreSeq;
       // A new WASM module starts with an empty view history.
       this.canGoToPreviousView = false;
       this.canGoToNextView = false;
@@ -3191,7 +3432,10 @@ export class TraceViewerContainer
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
       if (currId === undefined || currId !== prevId) {
         this.commentAnchorOverride = null;
+        this.activeMiniGraphNodeKey = undefined;
+        ++this.miniGraphFocusRestoreSeq;
       }
+      this.lastMiniGraphSelectedEventId = currId;
       this.commentAnchor =
         this.commentAnchorOverride ??
         this.resolveSelectionCommentAnchor(eventAnchor);
@@ -3204,6 +3448,7 @@ export class TraceViewerContainer
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
         this.resolvedConsumerNames = undefined;
+        this.pendingMiniGraphFocusTargetName = undefined;
       }
       this.selectedEventJson = this.buildSelectedEventJson();
       this.updateMiniGraph();
@@ -3590,6 +3835,10 @@ export class TraceViewerContainer
     this.commentAnchorOverride = null;
     this.commentAnchor = null;
     this.selectedJsonSnippet = '';
+    this.activeMiniGraphNodeKey = undefined;
+    this.pendingMiniGraphFocusTargetName = undefined;
+    this.lastMiniGraphSelectedEventId = undefined;
+    ++this.miniGraphFocusRestoreSeq;
     this.hoveredEvent = null;
     this.minimapSelectedIndicator = undefined;
     this.updateMiniGraph();
@@ -4327,6 +4576,8 @@ export class TraceViewerContainer
   }
 
   blurActiveElement(event?: MouseEvent): void {
+    this.pendingMiniGraphFocusTargetName = undefined;
+    ++this.miniGraphFocusRestoreSeq;
     // Read before blurring: `el.blur()` triggers `(blur)` -> commit (one retry)
     // and may reopen the editor with `saveFailed`, which must not be dismissed
     // by this same click.
@@ -4358,22 +4609,29 @@ export class TraceViewerContainer
       this.traceViewerModule?.application.instance().setMouseMode(mode);
       saveMouseMode(mode);
     }
-    // Sync focus to the corresponding button
+    // Sync focus to the corresponding button, but only from another button of
+    // the group. After a 1-4 shortcut on the canvas the focus stays there, so
+    // that Tab keeps stepping through events.
+    const button = this.getMouseModeButton(mode);
+    if (
+      button?.closest('.mouse-mode-container')?.contains(document.activeElement)
+    ) {
+      button.focus();
+    }
+  }
+
+  private getMouseModeButton(mode: MouseMode): HTMLButtonElement | undefined {
     switch (mode) {
       case MouseMode.SELECT:
-        this.selectBtn?.nativeElement?.focus();
-        break;
+        return this.selectBtn?.nativeElement;
       case MouseMode.PAN:
-        this.panBtn?.nativeElement?.focus();
-        break;
+        return this.panBtn?.nativeElement;
       case MouseMode.ZOOM:
-        this.zoomBtn?.nativeElement?.focus();
-        break;
+        return this.zoomBtn?.nativeElement;
       case MouseMode.TIMING:
-        this.timingBtn?.nativeElement?.focus();
-        break;
+        return this.timingBtn?.nativeElement;
       default:
-        break;
+        return undefined;
     }
   }
 

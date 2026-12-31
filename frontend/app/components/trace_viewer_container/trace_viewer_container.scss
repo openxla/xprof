@@ -1914,6 +1914,7 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         display: block;
         width: 100%;
         height: auto;
+        overflow: visible;
         font-family: 'Roboto Mono', monospace;
         user-select: none;
       }
@@ -1930,6 +1931,7 @@ button.overflow-menu-btn.mat-mdc-icon-button {
 
       .mini-graph-node-group {
         cursor: default;
+        outline: none;
 
         .diagram-node {
           fill: #fff;
@@ -1944,9 +1946,13 @@ button.overflow-menu-btn.mat-mdc-icon-button {
           }
         }
 
+        &:focus-visible .diagram-node {
+          outline: 2px solid #1a73e8;
+          outline-offset: 2px;
+        }
+
         &.clickable {
           cursor: pointer;
-          outline: none;
         }
 
         &.selected-node .diagram-node {

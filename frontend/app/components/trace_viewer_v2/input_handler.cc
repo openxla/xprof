@@ -219,6 +219,91 @@ bool HasActiveEditableInput() {
   // clang-format on
 }
 
+bool IsArrowKey(absl::string_view code) {
+  return code == "ArrowUp" || code == "ArrowDown" || code == "ArrowLeft" ||
+         code == "ArrowRight";
+}
+
+// Returns true if keyboard focus is currently inside a DOM widget that owns
+// arrow keys (unmodified arrows for focus-visible `.mini-graph-node-group`
+// elements, or unmodified and Shift+arrow keys for `.minimap-lens`) so arrow
+// keys do not also pan/scroll or step events on the WASM timeline.
+// Keep `.mini-graph-node-group` in sync with `trace_viewer_container.ng.html`.
+bool HasFocusedArrowKeyWidget(bool shift_key) {
+  // clang-format off
+  return EM_ASM_INT({
+    let activeElement = document.activeElement;
+    while (activeElement && activeElement.shadowRoot &&
+           activeElement.shadowRoot.activeElement) {
+      activeElement = activeElement.shadowRoot.activeElement;
+    }
+    if (!activeElement || typeof activeElement.closest !== 'function') {
+      return 0;
+    }
+    if (activeElement.closest('.minimap-lens') !== null) {
+      return 1;
+    }
+    if ($0 || activeElement.closest('.mini-graph-node-group') === null) {
+      return 0;
+    }
+    return typeof activeElement.matches !== 'function' ||
+                   activeElement.matches(':focus-visible')
+               ? 1
+               : 0;
+  }, shift_key ? 1 : 0) != 0;
+  // clang-format on
+}
+
+// Returns true if keyboard focus is currently on `.minimap-lens` (or inside it).
+bool HasFocusedMinimapLens() {
+  // clang-format off
+  return EM_ASM_INT({
+    let activeElement = document.activeElement;
+    while (activeElement && activeElement.shadowRoot &&
+           activeElement.shadowRoot.activeElement) {
+      activeElement = activeElement.shadowRoot.activeElement;
+    }
+    return activeElement && typeof activeElement.closest === 'function' &&
+                   activeElement.closest('.minimap-lens') !== null
+               ? 1
+               : 0;
+  }) != 0;
+  // clang-format on
+}
+
+// Returns true if keyboard focus is on an interactive DOM control outside the
+// canvas (such as `.hlo-mini-graph-section`, `.minimap-lens`, or buttons), so
+// Tab / Shift+Tab moves DOM focus instead of stepping timeline events.
+bool HasFocusedDomControlOutsideCanvas() {
+  // clang-format off
+  return EM_ASM_INT({
+    let activeElement = document.activeElement;
+    while (activeElement && activeElement.shadowRoot &&
+           activeElement.shadowRoot.activeElement) {
+      activeElement = activeElement.shadowRoot.activeElement;
+    }
+    if (!activeElement || activeElement === document.body ||
+        activeElement === document.documentElement) {
+      return 0;
+    }
+    const tag = activeElement.tagName ? activeElement.tagName.toLowerCase() : "";
+    return tag === 'canvas' ? 0 : 1;
+  }) != 0;
+  // clang-format on
+}
+
+bool IsKeyOwnedByFocusedWidget(const EmscriptenKeyboardEvent& event) {
+  const absl::string_view code(event.code);
+  if (code == "Tab") {
+    return HasFocusedDomControlOutsideCanvas();
+  }
+  if (!event.altKey && !event.shiftKey && code == "Digit0") {
+    return HasFocusedMinimapLens();
+  }
+  return !event.altKey && IsArrowKey(code) &&
+         HasFocusedArrowKeyWidget(event.shiftKey);
+}
+
 }  // namespace
 
 // Returns true if an input element (including inside open Shadow DOM) has focus
@@ -321,12 +406,19 @@ EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
 
   // Always let the browser/Angular handle Slash for search box focus toggle
   // and Semicolon for settings dialog toggle.
-  if (absl::string_view(event->code) == "Slash" ||
-      absl::string_view(event->code) == "Semicolon") {
+  const absl::string_view code(event->code);
+  if (code == "Slash" || code == "Semicolon") {
     return false;
   }
 
-  ImGuiKey key = TranslateKey(event->code);
+  // Let focused DOM widgets handle keys they own (arrows on mini graph nodes
+  // or minimap lens, `0` on minimap lens, Tab/Shift+Tab on DOM controls outside
+  // the canvas) without also acting on the WASM timeline.
+  if (IsKeyOwnedByFocusedWidget(*event)) {
+    return false;
+  }
+
+  ImGuiKey key = TranslateKey(code);
   if (key != ImGuiKey_None) {
     ImGui::GetIO().AddKeyEvent(key, true);
   }
@@ -353,16 +445,16 @@ EM_BOOL HandleKeyUp(int, const EmscriptenKeyboardEvent* event, void*) {
 
   // Always let the browser/Angular handle Slash for search box focus toggle
   // and Semicolon for settings dialog toggle.
-  if (absl::string_view(event->code) == "Slash" ||
-      absl::string_view(event->code) == "Semicolon") {
+  const absl::string_view code(event->code);
+  if (code == "Slash" || code == "Semicolon") {
     return false;
   }
 
-  ImGuiKey key = TranslateKey(event->code);
+  ImGuiKey key = TranslateKey(code);
   if (key != ImGuiKey_None) {
     ImGui::GetIO().AddKeyEvent(key, false);
   }
-  if (HasOpenModalDialog()) {
+  if (HasOpenModalDialog() || IsKeyOwnedByFocusedWidget(*event)) {
     return false;
   }
   return ImGui::GetIO().WantCaptureKeyboard;

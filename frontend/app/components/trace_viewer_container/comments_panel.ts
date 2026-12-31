@@ -1363,6 +1363,12 @@ function allocateThreadId(comments: readonly CommentThread[] = []): number {
   return lastAllocatedThreadId;
 }
 
+/**
+ * How the host located an annotation: on its original event or time, on the
+ * time of an event that was not found, or not at all.
+ */
+export type LocateOutcome = 'exact' | 'time_fallback' | 'not_found';
+
 /** Payload emitted when a canvas-backed annotation is resolved or reopened. */
 export interface ResolveAnnotationEvent {
   readonly anchor: AnnotationAnchor;
@@ -1462,6 +1468,8 @@ export class CommentsPanel implements OnInit {
       ) => boolean)
     | undefined
   >(undefined);
+  /** How the host handled the last `locateAnnotation`. */
+  readonly locateOutcome = input<LocateOutcome | undefined>(undefined);
   /** Emits the typed anchor of an annotation when the user locates it. */
   readonly locateAnnotation = output<AnnotationAnchor>();
   /** Emits the typed anchor of an annotation deleted from the panel. */
@@ -1550,6 +1558,25 @@ export class CommentsPanel implements OnInit {
   protected readonly deletingId = linkedSignal<string, number | undefined>({
     source: this.sessionId,
     computation: () => undefined,
+  });
+  /** ID of the thread that `locateOutcome` is about. */
+  protected readonly locatedId = linkedSignal<number | undefined>(() => {
+    this.sessionId();
+    this.filter();
+    this.sort();
+    this.searchText();
+    return undefined;
+  });
+  /** Says why the timeline does not show the located annotation itself. */
+  protected readonly locateMessage = computed(() => {
+    switch (this.locateOutcome()) {
+      case 'time_fallback':
+        return 'Not found in the loaded trace data. Showing its time instead.';
+      case 'not_found':
+        return 'Not found in the loaded trace data.';
+      default:
+        return '';
+    }
   });
   protected readonly replyingId = linkedSignal<string, number | undefined>({
     source: this.sessionId,
@@ -1978,6 +2005,7 @@ export class CommentsPanel implements OnInit {
     this.setFilter('open');
     this.searchText.set('');
     this.searchRetained.set(false);
+    this.locatedId.set(undefined);
     const anchorInput = this.composerAnchor();
     const rawAnchor = toAnnotationAnchor(anchorInput);
     let typedAnchor = rawAnchor
@@ -2038,6 +2066,7 @@ export class CommentsPanel implements OnInit {
   protected locate(thread: CommentThread): void {
     const anchor = getThreadAnchor(thread);
     if (!anchor) return;
+    this.locatedId.set(thread.id);
     this.locateAnnotation.emit(anchor);
   }
 
@@ -2059,6 +2088,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected toggleResolve(thread: CommentThread, event: Event): void {
+    this.locatedId.set(undefined);
     // Compute index before closing any open reply/edit/delete box, because
     // closing a box on a non-matching thread during an active search removes
     // it from `visibleComments()`.
@@ -2093,11 +2123,13 @@ export class CommentsPanel implements OnInit {
   }
 
   protected startDelete(thread: CommentThread): void {
+    this.locatedId.set(undefined);
     if (this.editingId() === thread.id) this.cancelEditNote();
     this.deletingId.set(thread.id);
   }
 
   protected deleteThread(thread: CommentThread): void {
+    this.locatedId.set(undefined);
     this.deletingId.set(undefined);
     if (this.replyingId() === thread.id) this.closeReplyBox();
     if (this.editingId() === thread.id) this.cancelEditNote();
@@ -2116,6 +2148,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected startReply(threadId: number): void {
+    this.locatedId.set(undefined);
     this.cancelEditNote();
     this.replyingId.set(threadId);
     this.replyText.set('');
@@ -2144,6 +2177,7 @@ export class CommentsPanel implements OnInit {
   }
 
   protected startEditNote(thread: CommentThread): void {
+    this.locatedId.set(undefined);
     this.closeReplyBox();
     this.deletingId.set(undefined);
     this.editingId.set(thread.id);

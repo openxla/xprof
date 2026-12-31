@@ -1936,7 +1936,8 @@ class Timeline {
   // loading, when `time_us` falls outside the loaded slice, pans to `time_us`
   // and defers selection until the fetched slice arrives. Returns `true` when
   // either selected immediately or deferred for incremental loading; `false`
-  // when `time_us` is non-finite or no matching counter track/sample exists.
+  // when `time_us` is non-finite or outside the time range of the loaded trace,
+  // or no matching counter track/sample exists.
   bool RevealCounterSample(absl::string_view name, Microseconds time_us,
                            std::optional<ProcessId> pid = std::nullopt);
 

@@ -129,6 +129,14 @@ button.comments-send-btn.mat-mdc-unelevated-button {
   font-size: 11px;
 }
 
+.comments-locate-message {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mat-sys-surface-container, #f1f3f4);
+  color: var(--mat-sys-on-surface, #202124);
+  font-size: 11px;
+}
+
 button.comments-filter-btn.mat-mdc-button {
   margin-left: auto;
 }

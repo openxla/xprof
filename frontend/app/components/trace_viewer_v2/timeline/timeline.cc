@@ -7405,6 +7405,7 @@ bool Timeline::RevealCounterSampleInternal(absl::string_view name,
     if (redraw_callback_) redraw_callback_();
     return true;
   }
+  if (data_time_range_.duration() > 0.0 && !in_data_range) return false;
   if (matched_group == -1) return false;
 
   const auto it =
@@ -7477,24 +7478,20 @@ void Timeline::MaybeResolvePendingCounterReveal() {
       return;
     }
     if (!data_time_range_.Contains(target)) {
-      if (!last_fetch_request_range_.Contains(data_time_range_)) {
-        pending_counter_reveal_.reset();
-        return;
-      }
-      // Fall through to resolve to the nearest sample when the entire data
-      // range is already covered.
-    } else {
-      // The initial load may have started before the trace bounds were known.
-      // Its final URL window can also replace an earlier focus.
-      // Focus once to request the missing window without undoing later pans.
-      if (pending_counter_reveal_->needs_focus) {
-        pending_counter_reveal_->needs_focus = false;
-        if (!visible_range_target().Contains(target)) {
-          FocusTimeRange(target);
-        }
-      }
+      // The trace has no sample at the target, see RevealCounterSample().
+      pending_counter_reveal_.reset();
       return;
     }
+    // The initial load may have started before the trace bounds were known.
+    // Its final URL window can also replace an earlier focus.
+    // Focus once to request the missing window without undoing later pans.
+    if (pending_counter_reveal_->needs_focus) {
+      pending_counter_reveal_->needs_focus = false;
+      if (!visible_range_target().Contains(target)) {
+        FocusTimeRange(target);
+      }
+    }
+    return;
   }
   const PendingCounterReveal pending = std::move(*pending_counter_reveal_);
   pending_counter_reveal_.reset();

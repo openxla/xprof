@@ -1,9 +1,16 @@
 # bazel configurations for tensorboard plugin build.
 build --repo_env=TF_PYTHON_VERSION=3.10
 build --experimental_repo_remote_exec
-build --cxxopt=-std=c++17
-build --host_cxxopt=-std=c++17
+build --cxxopt=-std=c++20
+build --host_cxxopt=-std=c++20
 build --noenable_bzlmod
+build --enable_platform_specific_config
+
+# Add LLVM 22 and libc++ static linking flags for C++20 on Linux.
+build:linux --repo_env=LLVM_VERSION=22
+build:linux --repo_env=SYSROOT_DIST=linux_glibc_2_27
+build:linux --@rules_ml_toolchain//common:stdlib=libc++
+build:linux --@rules_ml_toolchain//common:static_libcxx=true
 
 build --incompatible_enable_cc_toolchain_resolution
 build --repo_env USE_HERMETIC_CC_TOOLCHAIN=1
@@ -46,6 +53,9 @@ build:windows --copt=-DNOGDI
 build:windows --host_copt=-DNOGDI
 build:windows --incompatible_strict_action_env=true
 build:windows --action_env=PATH
+# Inject MSVC C++20 flags via _CL_ so emcc seamlessly ignores them during WASM cross-compilation.
+build:windows --action_env=_CL_="/std:c++20 /Zc:__cplusplus"
+build:windows --host_action_env=_CL_="/std:c++20 /Zc:__cplusplus"
 
 # Windows x86 CI configs
 build:ci_windows_amd64 --crosstool_top="@xla//tools/toolchains/win2022/20241118:toolchain"
@@ -54,12 +64,9 @@ build:ci_windows_amd64 --color=yes
 build:ci_windows_amd64 --enable_runfiles
 
 
-# Fixes C++17 and /FORCE:MULTIPLE for clang-cl without passing raw MSVC flags into WASM cross-compilation toolchain.
-# Inject MSVC flags via environment variables that emcc seamlessly ignores
-build:ci_windows_amd64 --action_env=_CL_="/std:c++17 /Zc:__cplusplus"
-build:ci_windows_amd64 --host_action_env=_CL_="/std:c++17 /Zc:__cplusplus"
 build:ci_windows_amd64 --copt=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
 build:ci_windows_amd64 --host_copt=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+# Inject /FORCE:MULTIPLE via _LINK_ for clang-cl without affecting WASM cross-compilation.
 build:ci_windows_amd64 --action_env=_LINK_="/FORCE:MULTIPLE"
 build:ci_windows_amd64 --host_action_env=_LINK_="/FORCE:MULTIPLE"
 
@@ -149,8 +156,6 @@ build:wasm --cpu=wasm
 build:wasm --host_crosstool_top=@bazel_tools//tools/cpp:toolchain
 build:wasm --copt=-msimd128
 build:wasm --copt=-Wno-unused-command-line-argument
-build:wasm --cxxopt=-std=c++17
-build:wasm --host_cxxopt=-std=c++17
 
 # #############################################################################
 # Cache options below.

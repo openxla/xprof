@@ -1,15 +1,15 @@
-diff -ruN xla-827c753271865ea2739c5ed8f4023dc186672457/tools/toolchains/python/python_repo.bzl xla-827c753271865ea2739c5ed8f4023dc186672457/tools/toolchains/python/python_repo.bzl
---- xla-827c753271865ea2739c5ed8f4023dc186672457/tools/toolchains/python/python_repo.bzl	2026-10-23 22:25:40.000000000 +0000
-+++ xla-827c753271865ea2739c5ed8f4023dc186672457/tools/toolchains/python/python_repo.bzl	2026-10-26 17:45:41.139495714 +0000
+diff -ruN xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/tools/toolchains/python/python_repo.bzl xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/tools/toolchains/python/python_repo.bzl
+--- xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/tools/toolchains/python/python_repo.bzl	2026-12-11 20:10:48.000000000 +0100
++++ xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/tools/toolchains/python/python_repo.bzl	2026-12-16 19:46:20.238738877 +0100
 @@ -55,3 +55,5 @@
      implementation = _python_repository_impl,
      environ = ["TF_PYTHON_VERSION", "WHEEL_NAME", "WHEEL_COLLAB"],
  )
 +
 +USE_PYWRAP_RULES = "False"
-diff -ruN xla-827c753271865ea2739c5ed8f4023dc186672457/xla/tsl/platform/cloud/BUILD xla-827c753271865ea2739c5ed8f4023dc186672457/xla/tsl/platform/cloud/BUILD
---- xla-827c753271865ea2739c5ed8f4023dc186672457/xla/tsl/platform/cloud/BUILD	2026-10-23 22:25:40.000000000 +0000
-+++ xla-827c753271865ea2739c5ed8f4023dc186672457/xla/tsl/platform/cloud/BUILD	2026-10-26 17:45:41.139929994 +0000
+diff -ruN xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/xla/tsl/platform/cloud/BUILD xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/xla/tsl/platform/cloud/BUILD
+--- xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/xla/tsl/platform/cloud/BUILD	2026-12-11 20:10:48.000000000 +0100
++++ xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60/xla/tsl/platform/cloud/BUILD	2026-12-16 19:46:20.246788773 +0100
 @@ -241,6 +241,10 @@
      srcs = ["curl_http_request.cc"],
      hdrs = ["curl_http_request.h"],

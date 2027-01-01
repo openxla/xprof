@@ -68,3 +68,15 @@ ts_library(
         "//:node_modules/@types/google.visualization",
     ],
 )
+
+ts_library(
+    name = "perfetto_controller",
+    srcs = [
+        "perfetto_controller.ts",
+    ],
+    deps = [
+        ":utils",
+        "//:node_modules/@ngrx/store",
+        "@org_xprof//frontend/app/store",
+    ],
+)

@@ -99,8 +99,26 @@ class ProfileFileSystem(abc.ABC):
     """Checks if the directory contains any .xplane.pb files."""
 
   @abc.abstractmethod
-  def get_all_basenames(self, dir_path: str) -> Sequence[str]:
-    """Returns a list of all base filenames in the given path."""
+  def get_all_basenames(
+      self, dir_path: str, *, raise_on_error: bool = False
+  ) -> Sequence[str]:
+    """Returns a list of all base filenames in the given path.
+
+    Args:
+      dir_path: Directory path to list.
+      raise_on_error: If False, logs listing failures and returns an empty list.
+        If True, propagates underlying filesystem listing errors (such as
+        `OSError` for local paths or storage client exceptions for GCS paths).
+
+    Returns:
+      Base filenames in `dir_path`, or an empty sequence on error when
+      `raise_on_error` is False.
+
+    Raises:
+      OSError: If listing a local directory fails and `raise_on_error` is True.
+      Exception: If listing a remote filesystem (e.g. GCS) fails and
+        `raise_on_error` is True.
+    """
 
   @abc.abstractmethod
   def get_session_paths(self, dir_path: str) -> Mapping[str, str]:
@@ -198,11 +216,15 @@ class GcsFileSystem(ProfileFileSystem):
       )
       return False
 
-  def get_all_basenames(self, dir_path: str) -> list[str]:
+  def get_all_basenames(
+      self, dir_path: str, *, raise_on_error: bool = False
+  ) -> list[str]:
     try:
       blobs, _, _ = _list_gcs_dir(self._storage_client, dir_path)
       return [os.path.basename(blob.name) for blob in blobs]
     except Exception as e:  # pylint: disable=broad-except
+      if raise_on_error:
+        raise
       logger.warning(
           'Error listing GCS directory %s: %r', dir_path, e, exc_info=True
       )
@@ -364,11 +386,15 @@ class LocalFileSystem(ProfileFileSystem):
     except OSError:
       return False
 
-  def get_all_basenames(self, dir_path: str) -> list[str]:
+  def get_all_basenames(
+      self, dir_path: str, *, raise_on_error: bool = False
+  ) -> list[str]:
     path = self._epath.Path(dir_path)
     try:
       return [f.name for f in path.iterdir()]
     except OSError as e:
+      if raise_on_error:
+        raise
       logger.warning(
           'Cannot read asset directory: %s, Error %r',
           dir_path,

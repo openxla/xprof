@@ -316,6 +316,7 @@ def xspace_to_tool_data(
         'program_id': params.get('program_id'),
         'view_memory_allocation_timeline': view_memory_allocation_timeline,
         'memory_space': params.get('memory_space', ''),
+        'use_saved_result': params.get('use_saved_result', True),
     }
     raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
     if success:
@@ -326,6 +327,7 @@ def xspace_to_tool_data(
     options = {
         'host_name': params.get('host'),
         'perfetto': params.get('perfetto', False),
+        'use_saved_result': params.get('use_saved_result', True),
     }
     if 'group_tiny_events' in params:
       options['group_tiny_events'] = params['group_tiny_events']

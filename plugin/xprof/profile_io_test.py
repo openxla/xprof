@@ -124,6 +124,18 @@ class LocalFileSystemTest(absltest.TestCase):
     fs = profile_io.LocalFileSystem(epath_module=mock_epath)
     self.assertEqual(fs.get_all_basenames('/some/path'), [])
 
+  def test_get_all_basenames_oserror_raises(self):
+    """Checks that raise_on_error propagates OSError in get_all_basenames."""
+    mock_epath = mock.create_autospec(profile_io.epath, spec_set=True)
+    mock_path = mock.create_autospec(
+        profile_io.epath.Path, instance=True, spec_set=True
+    )
+    mock_epath.Path.return_value = mock_path
+    mock_path.iterdir.side_effect = OSError('permission denied')
+    fs = profile_io.LocalFileSystem(epath_module=mock_epath)
+    with self.assertRaisesRegex(OSError, 'permission denied'):
+      fs.get_all_basenames('/some/path', raise_on_error=True)
+
   def test_get_session_paths(self):
     """Checks that session paths are correctly detected."""
     session1 = self.temp_dir.mkdir('session1')
@@ -359,6 +371,12 @@ class GcsFileSystemTest(absltest.TestCase):
     """Checks Exception handling in get_all_basenames."""
     self.mock_client.list_blobs.side_effect = Exception('network error')
     self.assertEqual(self.fs.get_all_basenames('gs://bucket/path'), [])
+
+  def test_get_all_basenames_exception_raises(self):
+    """Checks that raise_on_error propagates exceptions in get_all_basenames."""
+    self.mock_client.list_blobs.side_effect = RuntimeError('network error')
+    with self.assertRaisesRegex(RuntimeError, 'network error'):
+      self.fs.get_all_basenames('gs://bucket/path', raise_on_error=True)
 
   def test_get_session_paths(self):
     """Checks getting session paths on GCS."""

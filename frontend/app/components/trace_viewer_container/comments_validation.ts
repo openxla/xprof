@@ -39,6 +39,119 @@ export function utf8ByteLength(value: string): number {
   return UTF8_ENCODER.encode(value).length;
 }
 
+/** Truncates `value` on a Unicode code-point boundary to at most `maxBytes` UTF-8 bytes. */
+export function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  let bytes = 0;
+  let i = 0;
+  while (i < value.length) {
+    const cp = value.codePointAt(i) ?? 0;
+    const charUnits = cp > 0xffff ? 2 : 1;
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) {
+      return value.slice(0, i);
+    }
+    bytes += charBytes;
+    i += charUnits;
+  }
+  return value;
+}
+
+function boundCanonicalAnchorEvent(
+  event: CommentAnchorEvent,
+): CommentAnchorEvent {
+  return {
+    name: truncateUtf8Bytes(event.name, MAX_ANCHOR_LABEL_LENGTH),
+    startUs: event.startUs,
+    durationUs: event.durationUs,
+    ...(event.pid !== undefined ? {pid: event.pid} : {}),
+    ...(event.trackName !== undefined
+      ? {
+          trackName: truncateUtf8Bytes(
+            event.trackName,
+            MAX_ANCHOR_LABEL_LENGTH,
+          ),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Returns a canonically ordered copy of `anchor` with string fields truncated
+ * to wire UTF-8 byte limits.
+ */
+export function boundAnnotationAnchor(
+  anchor: AnnotationAnchor,
+): AnnotationAnchor {
+  switch (anchor.kind) {
+    case 'event':
+      return {
+        kind: 'event',
+        event: boundCanonicalAnchorEvent(anchor.event),
+      };
+    case 'time_range':
+      return {
+        kind: 'time_range',
+        startUs: anchor.startUs,
+        endUs: anchor.endUs,
+      };
+    case 'bookmark':
+      return {
+        kind: 'bookmark',
+        timeUs: anchor.timeUs,
+      };
+    case 'view':
+      return {
+        kind: 'view',
+        startUs: anchor.startUs,
+        endUs: anchor.endUs,
+      };
+    case 'flow':
+      return {
+        kind: 'flow',
+        direction: anchor.direction,
+        fromEvent: boundCanonicalAnchorEvent(anchor.fromEvent),
+        toEvent: boundCanonicalAnchorEvent(anchor.toEvent),
+      };
+    case 'detail_field':
+      return {
+        kind: 'detail_field',
+        event: boundCanonicalAnchorEvent(anchor.event),
+        field: truncateUtf8Bytes(anchor.field, MAX_ANCHOR_LABEL_LENGTH),
+        ...(anchor.snippet !== undefined
+          ? {
+              snippet: truncateUtf8Bytes(
+                anchor.snippet,
+                MAX_DETAIL_SNIPPET_LENGTH,
+              ),
+            }
+          : {}),
+      };
+    case 'region':
+      return {
+        kind: 'region',
+        startUs: anchor.startUs,
+        endUs: anchor.endUs,
+        eventCount: anchor.eventCount,
+      };
+    case 'counter':
+      return {
+        kind: 'counter',
+        name: truncateUtf8Bytes(anchor.name, MAX_ANCHOR_LABEL_LENGTH),
+        timeUs: anchor.timeUs,
+        value: anchor.value,
+        valueFormatted: truncateUtf8Bytes(
+          anchor.valueFormatted,
+          MAX_ANCHOR_LABEL_LENGTH,
+        ),
+        ...(anchor.pid !== undefined ? {pid: anchor.pid} : {}),
+      };
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+}
+
 /** Returns `value` as a plain object if free of prototype-pollution keys. */
 export function asPlainRecord(
   value: unknown,

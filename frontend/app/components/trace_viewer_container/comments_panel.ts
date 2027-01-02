@@ -83,10 +83,11 @@ import {
 } from './comments_store';
 import {
   asPlainRecord,
+  boundAnnotationAnchor,
   MAX_ANCHOR_LABEL_LENGTH,
-  MAX_DETAIL_SNIPPET_LENGTH,
   parseValidatedAnchor,
   parseValidatedCommentThread,
+  truncateUtf8Bytes,
 } from './comments_validation';
 import {formatTimeUs} from './time_utils';
 
@@ -849,114 +850,11 @@ function isDefiniteRejection(err: unknown): boolean {
   return err instanceof CommentsStoreError && err.code !== 'unavailable';
 }
 
-function truncateUtf8Bytes(value: string, maxBytes: number): string {
-  let bytes = 0;
-  let i = 0;
-  while (i < value.length) {
-    const cp = value.codePointAt(i) ?? 0;
-    const charUnits = cp > 0xffff ? 2 : 1;
-    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    if (bytes + charBytes > maxBytes) {
-      return value.slice(0, i);
-    }
-    bytes += charBytes;
-    i += charUnits;
-  }
-  return value;
-}
-
-function boundCanonicalAnchorEvent(
-  event: CommentAnchorEvent,
-): CommentAnchorEvent {
-  return {
-    name: truncateUtf8Bytes(event.name, MAX_ANCHOR_LABEL_LENGTH),
-    startUs: event.startUs,
-    durationUs: event.durationUs,
-    ...(event.pid !== undefined ? {pid: event.pid} : {}),
-    ...(event.trackName !== undefined
-      ? {
-          trackName: truncateUtf8Bytes(
-            event.trackName,
-            MAX_ANCHOR_LABEL_LENGTH,
-          ),
-        }
-      : {}),
-  };
-}
-
 function boundCanonicalAnchor(
   anchor: AnnotationAnchor,
 ): AnnotationAnchor | undefined {
   const normalized = normalizeAnnotationAnchor(anchor);
-  if (!normalized) return undefined;
-  switch (normalized.kind) {
-    case 'event':
-      return {
-        kind: 'event',
-        event: boundCanonicalAnchorEvent(normalized.event),
-      };
-    case 'time_range':
-      return {
-        kind: 'time_range',
-        startUs: normalized.startUs,
-        endUs: normalized.endUs,
-      };
-    case 'bookmark':
-      return {
-        kind: 'bookmark',
-        timeUs: normalized.timeUs,
-      };
-    case 'view':
-      return {
-        kind: 'view',
-        startUs: normalized.startUs,
-        endUs: normalized.endUs,
-      };
-    case 'flow':
-      return {
-        kind: 'flow',
-        direction: normalized.direction,
-        fromEvent: boundCanonicalAnchorEvent(normalized.fromEvent),
-        toEvent: boundCanonicalAnchorEvent(normalized.toEvent),
-      };
-    case 'detail_field':
-      return {
-        kind: 'detail_field',
-        event: boundCanonicalAnchorEvent(normalized.event),
-        field: truncateUtf8Bytes(normalized.field, MAX_ANCHOR_LABEL_LENGTH),
-        ...(normalized.snippet !== undefined
-          ? {
-              snippet: truncateUtf8Bytes(
-                normalized.snippet,
-                MAX_DETAIL_SNIPPET_LENGTH,
-              ),
-            }
-          : {}),
-      };
-    case 'region':
-      return {
-        kind: 'region',
-        startUs: normalized.startUs,
-        endUs: normalized.endUs,
-        eventCount: normalized.eventCount,
-      };
-    case 'counter':
-      return {
-        kind: 'counter',
-        name: truncateUtf8Bytes(normalized.name, MAX_ANCHOR_LABEL_LENGTH),
-        timeUs: normalized.timeUs,
-        value: normalized.value,
-        valueFormatted: truncateUtf8Bytes(
-          normalized.valueFormatted,
-          MAX_ANCHOR_LABEL_LENGTH,
-        ),
-        ...(normalized.pid !== undefined ? {pid: normalized.pid} : {}),
-      };
-    default: {
-      const exhaustive: never = normalized;
-      return exhaustive;
-    }
-  }
+  return normalized ? boundAnnotationAnchor(normalized) : undefined;
 }
 
 function boundLegacyAnchorPayload(thread: CommentThread): {
@@ -1857,11 +1755,17 @@ function dirtyLimitError(): Observable<never> {
   );
 }
 
+interface IdRenameMaps {
+  readonly threadIds: ReadonlyMap<string, string>;
+  readonly replyIds: ReadonlyMap<string, ReadonlyMap<string, string>>;
+}
+
 interface DirtyLocalSessionState {
   readonly diskRaw: string | undefined;
   readonly baseThreads: readonly CommentThread[];
   readonly threads: readonly CommentThread[];
   readonly blockedDiskRaw?: string;
+  readonly unreadRenames?: IdRenameMaps;
 }
 
 const MAX_DIRTY_LOCAL_SESSIONS = 10;
@@ -1874,7 +1778,12 @@ type LocalCommitResult =
       readonly reconciled: boolean;
     }
   | {
-      readonly status: 'staged' | 'merge_blocked';
+      readonly status: 'staged';
+      readonly threads: readonly CommentThread[];
+      readonly reconciled: boolean;
+    }
+  | {
+      readonly status: 'merge_blocked';
       readonly threads: readonly CommentThread[];
     }
   | {readonly status: 'dirty_limit'};
@@ -1882,6 +1791,38 @@ type LocalCommitResult =
 interface ReconcileIdRenames {
   readonly threadIds: Map<string, string>;
   readonly replyIds: Map<string, Map<string, string>>;
+}
+
+function composeIdRenames(
+  prev: IdRenameMaps | undefined,
+  next?: IdRenameMaps,
+): IdRenameMaps | undefined {
+  if (!prev?.threadIds.size && !prev?.replyIds.size) {
+    return next?.threadIds.size || next?.replyIds.size ? next : undefined;
+  }
+  if (!next?.threadIds.size && !next?.replyIds.size) return prev;
+  const threadIds = new Map<string, string>();
+  for (const [k, v] of prev.threadIds) {
+    threadIds.set(k, next.threadIds.get(v) ?? v);
+  }
+  for (const [k, v] of next.threadIds) {
+    if (!threadIds.has(k)) threadIds.set(k, v);
+  }
+  const replyIds = new Map<string, Map<string, string>>();
+  for (const [tid, map] of prev.replyIds) {
+    const nextTid = next.threadIds.get(tid) ?? tid;
+    const nextMap = next.replyIds.get(nextTid);
+    replyIds.set(
+      nextTid,
+      new Map(Array.from(map, ([k, v]) => [k, nextMap?.get(v) ?? v])),
+    );
+  }
+  for (const [tid, map] of next.replyIds) {
+    const merged = replyIds.get(tid) ?? new Map<string, string>();
+    for (const [k, v] of map) if (!merged.has(k)) merged.set(k, v);
+    replyIds.set(tid, merged);
+  }
+  return {threadIds, replyIds};
 }
 
 function allocateDistinctId(usedIds: Set<string>): string {
@@ -2243,7 +2184,9 @@ export class LocalStorageCommentsStore implements CommentsStore {
       baseThreads,
       currentDiskRaw,
       blockedExternalThreads,
-    } = this.readCurrentThreads(sessionId);
+      renamedThreadIds,
+      renamedReplyIds,
+    } = this.readCurrentThreads(sessionId, /* persistReconciliation= */ false);
     const anchorEvent = anchor?.kind === 'event' ? anchor.event : undefined;
     const thread: CommentThread = {
       id: allocateThreadId(current),
@@ -2266,6 +2209,10 @@ export class LocalStorageCommentsStore implements CommentsStore {
         hasCurrentDiskRaw: true,
         currentDiskRaw,
         blockedExternalThreads,
+        unreadRenames: {
+          threadIds: renamedThreadIds,
+          replyIds: renamedReplyIds,
+        },
       },
     );
     return this.commitResultToObservable(commit, (saved) => {
@@ -2298,6 +2245,19 @@ export class LocalStorageCommentsStore implements CommentsStore {
     threadId: string,
     patch: UpdateThreadInput,
   ): Observable<CommentThread> {
+    const validatedAnchor =
+      patch.anchor !== undefined
+        ? normalizeAnnotationAnchor(patch.anchor)
+        : undefined;
+    if (patch.anchor !== undefined && !validatedAnchor) {
+      return throwError(
+        () =>
+          new CommentsStoreError(
+            'invalid_argument',
+            'Invalid annotation anchor.',
+          ),
+      );
+    }
     return this.mutateThread(sessionId, threadId, (thread) => {
       const {
         anchorEvent: existingAnchorEvent,
@@ -2305,15 +2265,7 @@ export class LocalStorageCommentsStore implements CommentsStore {
         ...rest
       } = thread;
       const nextAnchor =
-        patch.anchor !== undefined
-          ? normalizeAnnotationAnchor(patch.anchor)
-          : existingAnchor;
-      if (patch.anchor !== undefined && !nextAnchor) {
-        throw new CommentsStoreError(
-          'invalid_argument',
-          'Invalid annotation anchor.',
-        );
-      }
+        patch.anchor !== undefined ? validatedAnchor : existingAnchor;
       const nextAnchorEvent =
         patch.anchor !== undefined
           ? nextAnchor?.kind === 'event'
@@ -2354,7 +2306,8 @@ export class LocalStorageCommentsStore implements CommentsStore {
       currentDiskRaw,
       blockedExternalThreads,
       renamedThreadIds,
-    } = this.readCurrentThreads(sessionId);
+      renamedReplyIds,
+    } = this.readCurrentThreads(sessionId, /* persistReconciliation= */ false);
     const effectiveThreadId = renamedThreadIds.get(threadId) ?? threadId;
     const remaining = current.filter((c) => c.id !== effectiveThreadId);
     if (remaining.length === current.length) {
@@ -2371,6 +2324,10 @@ export class LocalStorageCommentsStore implements CommentsStore {
         hasCurrentDiskRaw: true,
         currentDiskRaw,
         blockedExternalThreads,
+        unreadRenames: {
+          threadIds: renamedThreadIds,
+          replyIds: renamedReplyIds,
+        },
       },
     );
     return this.commitResultToObservable(commit, () => undefined);
@@ -2414,12 +2371,14 @@ export class LocalStorageCommentsStore implements CommentsStore {
       {
         hasCurrentDiskRaw: true,
         currentDiskRaw,
+        unreadRenames: dirty?.unreadRenames,
+        consumeRenamesOnStage: true,
       },
     );
     if (commit.status === 'dirty_limit') return {status: 'rejected'};
-    if (commit.status === 'saved') {
+    if (commit.status === 'saved' || commit.status === 'staged') {
       return {
-        status: 'saved',
+        status: commit.status,
         threads: commit.threads,
         reconciled: commit.reconciled,
       };
@@ -2531,7 +2490,10 @@ export class LocalStorageCommentsStore implements CommentsStore {
     return false;
   }
 
-  private readCurrentThreads(sessionId: string): {
+  private readCurrentThreads(
+    sessionId: string,
+    persistReconciliation = true,
+  ): {
     readonly threads: CommentThread[];
     readonly diskRaw: string | undefined;
     readonly baseThreads: readonly CommentThread[];
@@ -2556,13 +2518,24 @@ export class LocalStorageCommentsStore implements CommentsStore {
       };
     }
     if (dirty.diskRaw === diskRaw) {
+      const unread = dirty.unreadRenames;
+      if (persistReconciliation && unread) {
+        this.dirtySessions.set(sessionId, {
+          diskRaw: dirty.diskRaw,
+          baseThreads: dirty.baseThreads,
+          threads: dirty.threads,
+          ...(dirty.blockedDiskRaw !== undefined
+            ? {blockedDiskRaw: dirty.blockedDiskRaw}
+            : {}),
+        });
+      }
       return {
         threads: [...dirty.threads],
         diskRaw: dirty.diskRaw,
         baseThreads: dirty.baseThreads,
         currentDiskRaw: diskRaw,
-        renamedThreadIds: emptyThreadRenames,
-        renamedReplyIds: emptyReplyRenames,
+        renamedThreadIds: unread?.threadIds ?? emptyThreadRenames,
+        renamedReplyIds: unread?.replyIds ?? emptyReplyRenames,
       };
     }
     const externalThreads = parseStoredComments(diskRaw);
@@ -2577,7 +2550,11 @@ export class LocalStorageCommentsStore implements CommentsStore {
     );
     if (!reconciled) {
       // Both versions are kept: the unsaved one here, the other one in storage.
-      if (diskRaw !== undefined && dirty.blockedDiskRaw !== diskRaw) {
+      if (
+        persistReconciliation &&
+        diskRaw !== undefined &&
+        dirty.blockedDiskRaw !== diskRaw
+      ) {
         this.dirtySessions.set(sessionId, {...dirty, blockedDiskRaw: diskRaw});
       }
       return {
@@ -2586,26 +2563,29 @@ export class LocalStorageCommentsStore implements CommentsStore {
         baseThreads: dirty.baseThreads,
         currentDiskRaw: diskRaw,
         blockedExternalThreads: externalThreads,
-        renamedThreadIds: emptyThreadRenames,
-        renamedReplyIds: emptyReplyRenames,
+        renamedThreadIds: dirty.unreadRenames?.threadIds ?? emptyThreadRenames,
+        renamedReplyIds: dirty.unreadRenames?.replyIds ?? emptyReplyRenames,
       };
     }
-    if (threadsListEqual(reconciled, externalThreads)) {
-      this.dirtySessions.delete(sessionId);
-    } else {
-      this.setDirtySession(sessionId, {
-        diskRaw,
-        baseThreads: externalThreads,
-        threads: reconciled,
-      });
+    const mergedRenames = composeIdRenames(dirty.unreadRenames, renames);
+    if (persistReconciliation) {
+      if (threadsListEqual(reconciled, externalThreads)) {
+        this.dirtySessions.delete(sessionId);
+      } else {
+        this.setDirtySession(sessionId, {
+          diskRaw,
+          baseThreads: externalThreads,
+          threads: reconciled,
+        });
+      }
     }
     return {
       threads: reconciled,
       diskRaw,
       baseThreads: externalThreads,
       currentDiskRaw: diskRaw,
-      renamedThreadIds: renames.threadIds,
-      renamedReplyIds: renames.replyIds,
+      renamedThreadIds: mergedRenames?.threadIds ?? emptyThreadRenames,
+      renamedReplyIds: mergedRenames?.replyIds ?? emptyReplyRenames,
     };
   }
 
@@ -2618,6 +2598,8 @@ export class LocalStorageCommentsStore implements CommentsStore {
       readonly hasCurrentDiskRaw?: boolean;
       readonly currentDiskRaw?: string | undefined;
       readonly blockedExternalThreads?: readonly CommentThread[];
+      readonly unreadRenames?: IdRenameMaps;
+      readonly consumeRenamesOnStage?: boolean;
     },
   ): LocalCommitResult {
     const trimmed = trimStoredThreads(nextThreads);
@@ -2631,20 +2613,25 @@ export class LocalStorageCommentsStore implements CommentsStore {
     // Storage differs from `diskRaw` if changes of another tab did not fit so
     // far. They must not be overwritten, but this edit may have made room.
     const reconciledExternal = latestDiskRaw !== diskRaw;
-    const threadsToSave = !reconciledExternal
-      ? trimmed
-      : reconcileDirtyLocalThreads(
-          {diskRaw, baseThreads, threads: trimmed},
-          options?.blockedExternalThreads ??
-            parseStoredComments(latestDiskRaw),
-          renames,
-        );
+    const externalThreads = reconciledExternal
+      ? (options?.blockedExternalThreads ?? parseStoredComments(latestDiskRaw))
+      : undefined;
+    const threadsToSave =
+      !reconciledExternal || externalThreads === undefined
+        ? trimmed
+        : reconcileDirtyLocalThreads(
+            {diskRaw, baseThreads, threads: trimmed},
+            externalThreads,
+            renames,
+          );
     if (!threadsToSave) {
+      const unreadRenames = composeIdRenames(options?.unreadRenames);
       return this.setDirtySession(sessionId, {
         diskRaw,
         baseThreads,
         threads: trimmed,
         ...(latestDiskRaw !== undefined ? {blockedDiskRaw: latestDiskRaw} : {}),
+        ...(unreadRenames ? {unreadRenames} : {}),
       })
         ? {status: 'merge_blocked', threads: trimmed}
         : {status: 'dirty_limit'};
@@ -2658,12 +2645,36 @@ export class LocalStorageCommentsStore implements CommentsStore {
         reconciled: reconciledExternal,
       };
     }
+    if (
+      reconciledExternal &&
+      externalThreads !== undefined &&
+      threadsListEqual(threadsToSave, externalThreads)
+    ) {
+      this.dirtySessions.delete(sessionId);
+      return {
+        status: 'saved',
+        threads: threadsToSave,
+        renamedThreadIds: renames.threadIds,
+        reconciled: true,
+      };
+    }
+    const unreadRenames = options?.consumeRenamesOnStage
+      ? undefined
+      : composeIdRenames(options?.unreadRenames, renames);
     return this.setDirtySession(sessionId, {
-      diskRaw,
-      baseThreads,
-      threads: trimmed,
+      diskRaw: reconciledExternal ? latestDiskRaw : diskRaw,
+      baseThreads:
+        reconciledExternal && externalThreads !== undefined
+          ? externalThreads
+          : baseThreads,
+      threads: threadsToSave,
+      ...(unreadRenames ? {unreadRenames} : {}),
     })
-      ? {status: 'staged', threads: trimmed}
+      ? {
+          status: 'staged',
+          threads: threadsToSave,
+          reconciled: reconciledExternal,
+        }
       : {status: 'dirty_limit'};
   }
 
@@ -2703,7 +2714,7 @@ export class LocalStorageCommentsStore implements CommentsStore {
       blockedExternalThreads,
       renamedThreadIds,
       renamedReplyIds,
-    } = this.readCurrentThreads(sessionId);
+    } = this.readCurrentThreads(sessionId, /* persistReconciliation= */ false);
     const effectiveThreadId = renamedThreadIds.get(threadId) ?? threadId;
     const idx = current.findIndex((c) => c.id === effectiveThreadId);
     if (idx < 0) {
@@ -2726,6 +2737,10 @@ export class LocalStorageCommentsStore implements CommentsStore {
       hasCurrentDiskRaw: true,
       currentDiskRaw,
       blockedExternalThreads,
+      unreadRenames: {
+        threadIds: renamedThreadIds,
+        replyIds: renamedReplyIds,
+      },
     });
     return this.commitResultToObservable(commit, (saved) => {
       const savedId =

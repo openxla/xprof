@@ -350,6 +350,31 @@
               </div>
             </div>
           </div>
+        } @else if (visual === 'same_name_selection') {
+          <div class="tour-visual visual-same-name" aria-hidden="true">
+            <div class="mini-timeline-frame">
+              <svg class="mini-same-name-svg" viewBox="0 0 276 62" fill="none">
+                <text x="2" y="21" class="same-name-track">Ops A</text>
+                <rect x="44" y="10" width="46" height="16" rx="3" class="same-name-slice matched" />
+                <text x="67" y="21" text-anchor="middle" class="same-name-lbl matched">MatMul</text>
+                <rect x="96" y="10" width="38" height="16" rx="3" class="same-name-slice muted" />
+                <rect x="140" y="10" width="48" height="16" rx="3" class="same-name-slice matched" />
+                <text x="164" y="21" text-anchor="middle" class="same-name-lbl matched">MatMul</text>
+                <rect x="194" y="10" width="24" height="16" rx="3" class="same-name-slice muted" />
+                <rect x="224" y="10" width="48" height="16" rx="3" class="same-name-slice matched" />
+                <text x="248" y="21" text-anchor="middle" class="same-name-lbl matched">MatMul</text>
+                <text x="2" y="47" class="same-name-track">Ops B</text>
+                <rect x="44" y="36" width="52" height="16" rx="3" class="same-name-slice muted" />
+                <text x="70" y="47" text-anchor="middle" class="same-name-lbl">MatMul</text>
+                <rect x="104" y="36" width="66" height="16" rx="3" class="same-name-slice muted" />
+                <rect x="178" y="36" width="60" height="16" rx="3" class="same-name-slice muted" />
+              </svg>
+              <div class="mini-range-footer">
+                <span class="mini-hint-pill">Same track · In view</span>
+                <span class="mini-kbd-chip">3 matches</span>
+              </div>
+            </div>
+          </div>
           }
         }
 

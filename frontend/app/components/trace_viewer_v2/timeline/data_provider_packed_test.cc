@@ -39,6 +39,7 @@ namespace traceviewer {
 namespace {
 
 using ::testing::AllOf;
+using ::testing::AnyWith;
 using ::testing::Contains;
 using ::testing::DoubleEq;
 using ::testing::ElementsAre;
@@ -1463,6 +1464,61 @@ TEST_F(DataProviderPackedTest,
   EXPECT_EQ(async_args.at("uid"), "88");
   EXPECT_EQ(async_args.at("hlo_op"), "fusion_op.1");
   EXPECT_EQ(async_args.at("hlo_module"), "main_mod(1)");
+}
+
+TEST_F(DataProviderPackedTest, SelectionPreservesZeroAndCollidingSerials) {
+  xprof::TraceDataResponse response;
+  AddInternedStrings(response, {"", "unique", "parent", "child"});
+  AddProtoProcess(response, 1, "device", {{1, "TraceMe"}});
+  // The first event at each timestamp has serial zero, so only the child
+  // needs an entry in the sparse metadata on the wire.
+  xprof::TraceEventSeries* series = AddProtoCompleteSeries(
+      response, 1, 1, /*name_ref=*/0, {1'100'000'000, 400'000'000, 0},
+      {200'000'000, 200'000'000, 100'000'000});
+  series->add_name_refs(1);
+  series->add_name_refs(2);
+  series->add_name_refs(3);
+  series->add_event_metadata_indices(2);
+  series->add_event_metadata()->set_serial(1);
+  ASSERT_TRUE(data_provider_.ProcessCompressedTraceEvents(
+      CompressWire(response.SerializeAsString()), timeline_));
+  std::vector<EventData> selections;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventSelected) selections.push_back(detail);
+      });
+
+  timeline_.RevealEvent(0);
+  timeline_.RevealEvent(1);
+  timeline_.RevealEvent(2);
+
+  const auto has_selection = [](const char* name, const char* uid) {
+    return AllOf(Contains(Pair("name", AnyWith<std::string>(name))),
+                 Contains(Pair("uid", AnyWith<std::string>(uid))));
+  };
+  EXPECT_THAT(selections, ElementsAre(has_selection("unique", "0"),
+                                      has_selection("parent", "0"),
+                                      has_selection("child", "1")));
+}
+
+TEST_F(DataProviderPackedTest, SelectionKeepsInlineArgsWithoutInventingUid) {
+  TraceEvent event = CreateCompleteEvent(1, 1, "trace_value");
+  event.args["value_0"] = "42";
+  ParsedTraceEvents trace;
+  trace.flame_events = {CreateProcessEvent(1, "device"),
+                        CreateThreadEvent(1, 1, "TraceMe"), event};
+  data_provider_.ProcessTraceEvents(trace, timeline_);
+  EventData selected;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventSelected) selected = detail;
+      });
+
+  timeline_.RevealEvent(0);
+
+  EXPECT_FALSE(selected.contains(kEventSelectedUid));
+  const auto has_value = Contains(Pair("value_0", AnyWith<std::string>("42")));
+  EXPECT_THAT(selected, Contains(Pair("args", AnyWith<EventData>(has_value))));
 }
 
 TEST_F(DataProviderPackedTest, SparseAndDenseMetadataParity) {

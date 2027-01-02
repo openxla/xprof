@@ -83,10 +83,11 @@ import {
 } from './comments_store';
 import {
   asPlainRecord,
+  boundAnnotationAnchor,
   MAX_ANCHOR_LABEL_LENGTH,
-  MAX_DETAIL_SNIPPET_LENGTH,
   parseValidatedAnchor,
   parseValidatedCommentThread,
+  truncateUtf8Bytes,
 } from './comments_validation';
 import {formatTimeUs} from './time_utils';
 
@@ -849,114 +850,11 @@ function isDefiniteRejection(err: unknown): boolean {
   return err instanceof CommentsStoreError && err.code !== 'unavailable';
 }
 
-function truncateUtf8Bytes(value: string, maxBytes: number): string {
-  let bytes = 0;
-  let i = 0;
-  while (i < value.length) {
-    const cp = value.codePointAt(i) ?? 0;
-    const charUnits = cp > 0xffff ? 2 : 1;
-    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    if (bytes + charBytes > maxBytes) {
-      return value.slice(0, i);
-    }
-    bytes += charBytes;
-    i += charUnits;
-  }
-  return value;
-}
-
-function boundCanonicalAnchorEvent(
-  event: CommentAnchorEvent,
-): CommentAnchorEvent {
-  return {
-    name: truncateUtf8Bytes(event.name, MAX_ANCHOR_LABEL_LENGTH),
-    startUs: event.startUs,
-    durationUs: event.durationUs,
-    ...(event.pid !== undefined ? {pid: event.pid} : {}),
-    ...(event.trackName !== undefined
-      ? {
-          trackName: truncateUtf8Bytes(
-            event.trackName,
-            MAX_ANCHOR_LABEL_LENGTH,
-          ),
-        }
-      : {}),
-  };
-}
-
 function boundCanonicalAnchor(
   anchor: AnnotationAnchor,
 ): AnnotationAnchor | undefined {
   const normalized = normalizeAnnotationAnchor(anchor);
-  if (!normalized) return undefined;
-  switch (normalized.kind) {
-    case 'event':
-      return {
-        kind: 'event',
-        event: boundCanonicalAnchorEvent(normalized.event),
-      };
-    case 'time_range':
-      return {
-        kind: 'time_range',
-        startUs: normalized.startUs,
-        endUs: normalized.endUs,
-      };
-    case 'bookmark':
-      return {
-        kind: 'bookmark',
-        timeUs: normalized.timeUs,
-      };
-    case 'view':
-      return {
-        kind: 'view',
-        startUs: normalized.startUs,
-        endUs: normalized.endUs,
-      };
-    case 'flow':
-      return {
-        kind: 'flow',
-        direction: normalized.direction,
-        fromEvent: boundCanonicalAnchorEvent(normalized.fromEvent),
-        toEvent: boundCanonicalAnchorEvent(normalized.toEvent),
-      };
-    case 'detail_field':
-      return {
-        kind: 'detail_field',
-        event: boundCanonicalAnchorEvent(normalized.event),
-        field: truncateUtf8Bytes(normalized.field, MAX_ANCHOR_LABEL_LENGTH),
-        ...(normalized.snippet !== undefined
-          ? {
-              snippet: truncateUtf8Bytes(
-                normalized.snippet,
-                MAX_DETAIL_SNIPPET_LENGTH,
-              ),
-            }
-          : {}),
-      };
-    case 'region':
-      return {
-        kind: 'region',
-        startUs: normalized.startUs,
-        endUs: normalized.endUs,
-        eventCount: normalized.eventCount,
-      };
-    case 'counter':
-      return {
-        kind: 'counter',
-        name: truncateUtf8Bytes(normalized.name, MAX_ANCHOR_LABEL_LENGTH),
-        timeUs: normalized.timeUs,
-        value: normalized.value,
-        valueFormatted: truncateUtf8Bytes(
-          normalized.valueFormatted,
-          MAX_ANCHOR_LABEL_LENGTH,
-        ),
-        ...(normalized.pid !== undefined ? {pid: normalized.pid} : {}),
-      };
-    default: {
-      const exhaustive: never = normalized;
-      return exhaustive;
-    }
-  }
+  return normalized ? boundAnnotationAnchor(normalized) : undefined;
 }
 
 function boundLegacyAnchorPayload(thread: CommentThread): {

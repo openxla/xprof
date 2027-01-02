@@ -84,10 +84,9 @@ mat-form-field {
   max-width: min(320px, 50%);
 }
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
   --mat-select-panel-background-color: var(--mat-sys-surface-container);
   --mat-option-label-text-color: var(--mat-sys-on-surface);

@@ -1051,6 +1051,7 @@ export class HloStats extends Dashboard implements AfterViewInit, OnDestroy {
     const isDark = this.isDarkTheme();
     let textColor = '';
     let surfaceColor = '';
+    let residueColor = '';
     let options: google.visualization.PieChartOptions = PIE_CHART_OPTIONS;
     if (isDark) {
       const hostEl = this.hostElementRef.nativeElement;
@@ -1062,14 +1063,18 @@ export class HloStats extends Dashboard implements AfterViewInit, OnDestroy {
       surfaceColor =
         style.getPropertyValue('--mat-sys-surface-container-low').trim() ||
         '#191c20';
+      residueColor =
+        style.getPropertyValue('--mat-sys-unit-other-chart').trim() ||
+        '#4f5357';
       options = {
         ...PIE_CHART_OPTIONS,
         legend: {textStyle: {fontSize: 10, color: textColor}},
         titleTextStyle: {color: textColor},
         pieSliceBorderColor: surfaceColor,
+        pieResidueSliceColor: residueColor,
       };
     }
-    const themeKey = `${isDark}|${textColor}|${surfaceColor}`;
+    const themeKey = `${isDark}|${textColor}|${surfaceColor}|${residueColor}`;
     if (notify && themeKey === this.lastThemeKey) {
       return;
     }

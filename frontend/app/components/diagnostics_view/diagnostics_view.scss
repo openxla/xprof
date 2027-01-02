@@ -2,12 +2,9 @@
 
 @use 'frontend/app/styles/common';
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context(html[data-theme='dark']),
-:host-context(body[data-theme='dark']),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   .callout.is-critical {
     border: 1px solid color-mix(in srgb, var(--mat-sys-error) 45%, transparent);
     background: color-mix(

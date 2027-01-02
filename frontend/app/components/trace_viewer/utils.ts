@@ -1,6 +1,7 @@
 import {
   RawEventItem,
   SelectedEventOccurrence,
+  type SelectedEvent as ContainerSelectedEvent,
 } from 'org_xprof/frontend/app/components/trace_viewer_container/trace_viewer_container';
 import {getStoredFeatureFlag} from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
 import {
@@ -840,6 +841,18 @@ export function resolveSidePanelEnabled(
   if (queryParam === 'true') return true;
   if (queryParam === 'false') return false;
   return storedEnabled;
+}
+
+/** Recognizes SparseCore operation tracks with or without a device prefix. */
+export function isSparseCoreOpTrack(trackName = ''): boolean {
+  return /(?:^| )Sparse Core Ops$/.test(trackName);
+}
+
+/** Uses time-based module matches only for links, not for graph fetches. */
+export function resolveHloLinkModule(event: ContainerSelectedEvent): string {
+  const module = resolveHloModule(event.hloModule, event.args);
+  if (!isInvalidHloModule(module)) return module;
+  return event.containingModuleName || module;
 }
 
 // Matches a trailing compilation program ID suffix, e.g.

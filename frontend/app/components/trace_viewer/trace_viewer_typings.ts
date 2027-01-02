@@ -194,6 +194,7 @@ export declare interface SelectedEvent {
   stackTraceLinkHtml?: string;
   rooflineModelLinkHtml?: string;
   hloModule?: string;
+  containingModuleName?: string;
   hloOpName?: string;
   adjacentNodes?: AdjacentNodesResponse;
   pendingGraphKey?: string;

@@ -27,19 +27,16 @@ namespace {
 // An operand or consumer that is further away on its level is not found.
 constexpr size_t kMaxDependencySearchEventsPerLevel = 10000;
 
-// Returns the time range of the event on the `XLA Modules` track of the process
-// of `group` that contains `time`, i.e. the module run of an op that starts at
-// `time`. `LookupHloModuleAtTimestamp` in data_provider.cc assigns ops to
-// modules the same way. Returns std::nullopt if there is no such event.
-std::optional<TimeRange> FindModuleRun(const FlameChartTimelineData& data,
-                                       const Group& group, Microseconds time) {
+// Finds a module event in the same process without scanning its events.
+int FindModuleEvent(const FlameChartTimelineData& data, const Group& group,
+                    Microseconds time, absl::string_view track_name) {
   if (group.parent_index < 0 ||
       group.parent_index >= static_cast<int>(data.groups.size())) {
-    return std::nullopt;
+    return -1;
   }
   for (const int index : data.groups[group.parent_index].child_indices) {
     if (index < 0 || index >= static_cast<int>(data.groups.size()) ||
-        data.groups[index].name != kXlaModules) {
+        data.groups[index].name != track_name) {
       continue;
     }
     const Group& modules = data.groups[index];
@@ -48,12 +45,22 @@ std::optional<TimeRange> FindModuleRun(const FlameChartTimelineData& data,
       // Events on a level do not overlap, so only the last one that starts at
       // or before `time` can contain it.
       const int event = data.FindEventIndexAt(level, time);
-      if (event < 0) continue;
-      const Microseconds start = data.EntryStartUs(event);
-      return TimeRange(start, start + data.EntryTotalUs(event));
+      if (event >= 0) return event;
     }
   }
-  return std::nullopt;
+  return -1;
+}
+
+// Returns the time range of the event on the `XLA Modules` track of the process
+// of `group` that contains `time`, i.e. the module run of an op that starts at
+// `time`. `LookupHloModuleAtTimestamp` in data_provider.cc assigns ops to
+// modules the same way. Returns std::nullopt if there is no such event.
+std::optional<TimeRange> FindModuleRun(const FlameChartTimelineData& data,
+                                       const Group& group, Microseconds time) {
+  const int event = FindModuleEvent(data, group, time, kXlaModules);
+  if (event < 0) return std::nullopt;
+  const Microseconds start = data.EntryStartUs(event);
+  return TimeRange(start, start + data.EntryTotalUs(event));
 }
 
 // For each of `names`, finds the event with that name in `group`'s levels
@@ -130,6 +137,21 @@ std::vector<int> FindClosestEventsByName(const FlameChartTimelineData& data,
 }
 
 }  // namespace
+
+int FlameChartTimelineData::FindContainingModule(const Group& group,
+                                                 Microseconds time) const {
+  constexpr absl::string_view kSparseModules = "Sparse Core Modules";
+  const bool sparse = group.name == "Sparse Core Ops" ||
+                      group.name.ends_with(" Sparse Core Ops");
+  if (!sparse && group.name != kXlaOps && !group.name.ends_with(" XLA Ops")) {
+    return -1;
+  }
+  const int run = FindModuleEvent(*this, group, time,
+                                  sparse ? kSparseModules : kXlaModules);
+  if (run >= 0) return run;
+  return FindModuleEvent(*this, group, time,
+                         sparse ? kXlaModules : kSparseModules);
+}
 
 EventDependencies ResolveEventDependencies(
     const FlameChartTimelineData& data, int selected_event_index,

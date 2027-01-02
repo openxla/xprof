@@ -5004,6 +5004,7 @@ void Timeline::ResetForNewDataset(TrackStateReset track_state) {
 
   // Selection and hover.
   has_reported_single_selection_ = false;
+  SetSelectionPanelState(SelectionPanelKind::kNone);
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
   selected_event_indices_.clear();
@@ -5088,6 +5089,7 @@ void Timeline::ResetForNewDataset(TrackStateReset track_state) {
   ReleaseContainer(dynamic_raw_scratch_);
   ReleaseContainer(dynamic_instant_scratch_);
   ReleaseContainer(dynamic_text_scratch_);
+  ReleaseContainer(mip_outline_scratch_);
   should_restore_scroll_ = false;
   last_scroll_y_ = 0.0f;
   sticky_offset_ = 0.0f;
@@ -6729,9 +6731,10 @@ EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
     }
   }
   const int level = timeline_data_.GetEntryLevelSafe(idx);
+  const Group* const grp = timeline_data_.FindGroupForLevel(level);
   if (level >= 0) {
     ProcessId pid = 0;
-    if (const Group* grp = timeline_data_.FindGroupForLevel(level)) {
+    if (grp != nullptr) {
       pid = grp->pid;
       event_data.try_emplace(kEventSelectedTrackName, grp->name);
     }
@@ -6746,8 +6749,18 @@ EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
     } else if (timeline_data_.HasSerial(idx)) {
       event_data.try_emplace(kEventSelectedUid, std::string("0"));
     }
-    if (const auto it = args.find(kHloModule); it != args.end()) {
-      event_data.try_emplace(kEventSelectedHloModuleName, it->second);
+    const auto mod = args.find(kHloModule);
+    if (mod != args.end()) {
+      event_data.try_emplace(kEventSelectedHloModuleName, mod->second);
+    }
+    if (!is_hover && grp != nullptr &&
+        (mod == args.end() || mod->second.empty() ||
+         mod->second == kHloModuleDefault || mod->second == "NO_MODULE")) {
+      const int run = timeline_data_.FindContainingModule(*grp, start_ts);
+      if (run >= 0) {
+        event_data.try_emplace(kEventSelectedContainingModuleName,
+                               std::string(GetEventName(run)));
+      }
     }
     if (const auto it = args.find(kHloOp); it != args.end()) {
       event_data.try_emplace(kEventSelectedHloOpName, it->second);
@@ -6822,6 +6835,7 @@ void Timeline::EmitEventSelected(int event_index) {
     PopulateEventSelectedScheduleDetails(event_index, event_data);
   }
   has_reported_single_selection_ = true;
+  SetSelectionPanelState(SelectionPanelKind::kNonTimeRange);
   event_callback_(kEventSelected, event_data);
 }
 
@@ -7160,6 +7174,7 @@ bool Timeline::ZoomToSelection() {
   const std::optional<TimeRange> selection =
       GetSelectionTimeRange(/*fallback_duration=*/0.0);
   if (!selection.has_value()) return false;
+  pending_counter_reveal_.reset();
   SetVisibleRange(
       ComputeEventNavigationRange(*selection, /*keep_span_visible=*/true),
       /*animate=*/true);
@@ -7413,6 +7428,7 @@ void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
                            FormatCounterValue(val, data.unit));
   }
   has_reported_single_selection_ = true;
+  SetSelectionPanelState(SelectionPanelKind::kNonTimeRange);
   event_callback_(kEventSelected, event_data);
 }
 
@@ -9708,7 +9724,13 @@ void Timeline::DrawSingleFlow(const FlowLine& flow, Pixel timeline_x_start,
   if (source_visible) {
     draw_list->AddCircleFilled(p0, kPointRadius, flow.color);
   }
-  if (target_visible) {
+  // Only cull the head: the curve can still cross the visible tracks. Allow
+  // for every orientation of the triangle and one pixel of antialiasing.
+  constexpr Pixel kArrowHeadMargin =
+      kFlowArrowHeadLength + kFlowArrowHeadHalfWidth + 1.0f;
+  if (target_visible &&
+      end_y >= draw_list->GetClipRectMin().y - kArrowHeadMargin &&
+      end_y <= draw_list->GetClipRectMax().y + kArrowHeadMargin) {
     // Take the direction from the unclamped source: clamping an off-screen
     // source to the timeline edge can collapse the curve to a vertical line.
     ImVec2 unclamped_cp0, unclamped_cp1;
@@ -11089,6 +11111,7 @@ void Timeline::ProcessPendingScroll() {
 
 void Timeline::EmitEventDeselected() {
   has_reported_single_selection_ = false;
+  SetSelectionPanelState(SelectionPanelKind::kNone);
   EventData event_data;
   event_data.try_emplace(kEventSelectedIndex, -1);
   event_data.try_emplace(kEventSelectedName, std::string());
@@ -11583,6 +11606,7 @@ void Timeline::HandleMouseRelease() {
     }
     if (resized_range.has_value()) {
       EmitSelectedTimeRangesChanged(resized_range);
+      SyncTimeRangeSelectionPanel(resized_range->second);
     }
 
     HandleSelectionOrTimeRangeAddition(cleared_multi_selection);
@@ -11662,20 +11686,9 @@ bool Timeline::HandleSelectionOrTimeRangeAddition(
     }
   } else if (current_selected_time_range_ &&
              current_selected_time_range_->duration() > 0) {
-    AppendSelectedTimeRange(*current_selected_time_range_);
-    if (!event_tooltip_enabled_ && event_callback_) {
-      const Microseconds start_us = current_selected_time_range_->start();
-      const Microseconds dur_us = current_selected_time_range_->duration();
-      const std::string json = absl::StrFormat(
-          R"({"selectionStartUs":%.1f,"selectionExtentUs":%.1f})", start_us,
-          dur_us);
-      EventData event_data;
-      event_data.try_emplace(kEventsSelectedData, json);
-      event_data.try_emplace(kEventsSelectedStartUs, start_us);
-      event_data.try_emplace(kEventsSelectedExtentUs, dur_us);
-      PopulateMultiSelectionScheduleDetails(start_us, dur_us, event_data);
-      event_callback_(kEventsSelected, event_data);
-    }
+    const TimeRange added_range = *current_selected_time_range_;
+    AppendSelectedTimeRange(added_range);
+    EmitEventsSelectedForTimeRange(added_range);
     return true;
   }
   return false;
@@ -11698,6 +11711,47 @@ void Timeline::RecordTimeRangeUndoState(
   time_range_redo_stack_.clear();
 }
 
+namespace {
+
+std::optional<std::pair<TimeRange, TimeRange>> FindSingleModifiedTimeRange(
+    absl::Span<const TimeRange> previous, absl::Span<const TimeRange> current) {
+  if (previous.size() != current.size()) return std::nullopt;
+  size_t diff_count = 0;
+  size_t diff_idx = 0;
+  for (size_t i = 0; i < previous.size(); ++i) {
+    if (previous[i] != current[i]) {
+      ++diff_count;
+      diff_idx = i;
+    }
+  }
+  if (diff_count != 1) return std::nullopt;
+  return std::make_pair(previous[diff_idx], current[diff_idx]);
+}
+
+std::optional<TimeRange> FindTimeRangePanelTarget(
+    absl::Span<const TimeRange> previous, absl::Span<const TimeRange> current,
+    const std::optional<std::pair<TimeRange, TimeRange>>& resized_range) {
+  if (resized_range.has_value()) {
+    return resized_range->second;
+  }
+  if (current.size() > previous.size()) {
+    absl::flat_hash_set<std::pair<Microseconds, Microseconds>> previous_ranges;
+    previous_ranges.reserve(previous.size());
+    for (const TimeRange& range : previous) {
+      previous_ranges.emplace(range.start(), range.end());
+    }
+    auto it = std::find_if(current.rbegin(), current.rend(),
+                           [&](const TimeRange& range) {
+                             return !previous_ranges.contains(
+                                 std::make_pair(range.start(), range.end()));
+                           });
+    return it != current.rend() ? *it : current.back();
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 bool Timeline::StepTimeRangeHistory(std::deque<TimeRangeUndoState>& from_stack,
                                     std::deque<TimeRangeUndoState>& to_stack) {
   if (from_stack.empty()) return false;
@@ -11709,22 +11763,11 @@ bool Timeline::StepTimeRangeHistory(std::deque<TimeRangeUndoState>& from_stack,
   TimeRangeUndoState restored = std::move(from_stack.back());
   from_stack.pop_back();
   selected_time_ranges_ = std::move(restored.ranges);
-  std::optional<std::pair<TimeRange, TimeRange>> resized_range;
   const std::vector<TimeRange>& previous = to_stack.back().ranges;
-  if (previous.size() == selected_time_ranges_.size()) {
-    size_t diff_count = 0;
-    size_t diff_idx = 0;
-    for (size_t i = 0; i < previous.size(); ++i) {
-      if (previous[i] != selected_time_ranges_[i]) {
-        ++diff_count;
-        diff_idx = i;
-      }
-    }
-    if (diff_count == 1) {
-      resized_range =
-          std::make_pair(previous[diff_idx], selected_time_ranges_[diff_idx]);
-    }
-  }
+  const auto resized_range =
+      FindSingleModifiedTimeRange(previous, selected_time_ranges_);
+  const std::optional<TimeRange> panel_target =
+      FindTimeRangePanelTarget(previous, selected_time_ranges_, resized_range);
   ReconcileTimeRangeLabels(to_stack.back(), std::move(restored.labels),
                            resized_range);
   // Finish restoring the labels before cancellation can notify listeners.
@@ -11733,6 +11776,7 @@ bool Timeline::StepTimeRangeHistory(std::deque<TimeRangeUndoState>& from_stack,
     CancelActiveMouseInteraction();
   }
   EmitSelectedTimeRangesChanged(resized_range);
+  SyncTimeRangeSelectionPanel(panel_target);
   if (redraw_callback_) redraw_callback_();
   return true;
 }
@@ -12098,6 +12142,7 @@ void Timeline::SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges) {
       (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
     CancelActiveMouseInteraction();
   }
+  std::vector<TimeRange> previous = std::move(selected_time_ranges_);
   selected_time_ranges_.clear();
   selected_time_ranges_.reserve(ranges.size());
   for (const TimeRange& r : ranges) {
@@ -12122,6 +12167,12 @@ void Timeline::SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges) {
       selected_time_range_labels_.end());
   time_range_undo_stack_.clear();
   time_range_redo_stack_.clear();
+  if (selected_time_ranges_ != previous) {
+    const auto resized_range =
+        FindSingleModifiedTimeRange(previous, selected_time_ranges_);
+    SyncTimeRangeSelectionPanel(FindTimeRangePanelTarget(
+        previous, selected_time_ranges_, resized_range));
+  }
   if (redraw_callback_) redraw_callback_();
 }
 bool Timeline::RestoreSelectedTimeRange(const TimeRange& range) {
@@ -12176,6 +12227,7 @@ bool Timeline::RemoveSelectedTimeRangeByBounds(const TimeRange& range) {
   time_range_undo_stack_.clear();
   time_range_redo_stack_.clear();
   PruneSelectedTimeRangeLabelsFor(range);
+  SyncTimeRangeSelectionPanel();
   if (redraw_callback_) redraw_callback_();
   return true;
 }
@@ -12214,6 +12266,7 @@ bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
   selected_time_ranges_.erase(it);
   PruneSelectedTimeRangeLabelsFor(range);
   EmitSelectedTimeRangesChanged();
+  SyncTimeRangeSelectionPanel();
   return true;
 }
 
@@ -12230,6 +12283,48 @@ void Timeline::ClearSelectedTimeRanges() {
   selected_time_ranges_.clear();
   selected_time_range_labels_.clear();
   EmitSelectedTimeRangesChanged();
+  SyncTimeRangeSelectionPanel();
+}
+
+void Timeline::EmitEventsSelectedForTimeRange(const TimeRange& range) {
+  if (event_tooltip_enabled_ || !event_callback_) return;
+  const Microseconds start_us = range.start();
+  const Microseconds dur_us = range.duration();
+  const std::string json = absl::StrFormat(
+      R"({"selectionStartUs":%.1f,"selectionExtentUs":%.1f})", start_us,
+      dur_us);
+  EventData event_data;
+  event_data.try_emplace(kEventsSelectedData, json);
+  event_data.try_emplace(kEventsSelectedStartUs, start_us);
+  event_data.try_emplace(kEventsSelectedExtentUs, dur_us);
+  PopulateMultiSelectionScheduleDetails(start_us, dur_us, event_data);
+  SetSelectionPanelState(SelectionPanelKind::kTimeRange, range);
+  event_callback_(kEventsSelected, event_data);
+}
+
+void Timeline::SyncTimeRangeSelectionPanel(
+    std::optional<TimeRange> target_range) {
+  if (event_tooltip_enabled_ || !event_callback_ ||
+      selection_panel_kind_ == SelectionPanelKind::kNonTimeRange ||
+      !selected_event_indices_.empty() || !selected_counter_points_.empty()) {
+    return;
+  }
+  if (target_range.has_value()) {
+    EmitEventsSelectedForTimeRange(*target_range);
+    return;
+  }
+  if (selection_panel_kind_ != SelectionPanelKind::kTimeRange) return;
+  if (emitted_time_range_selection_.has_value() &&
+      absl::c_find(selected_time_ranges_, *emitted_time_range_selection_) !=
+          selected_time_ranges_.end()) {
+    return;
+  }
+  if (!selected_time_ranges_.empty()) {
+    EmitEventsSelectedForTimeRange(selected_time_ranges_.back());
+    return;
+  }
+  SetSelectionPanelState(SelectionPanelKind::kNone);
+  event_callback_(kEventsSelected, EventData());
 }
 
 void Timeline::EmitSelectedTimeRangesChanged(
@@ -13204,6 +13299,7 @@ struct SelectionTotals {
 struct SelectionDetails {
   // Position of the `SelectionTotals` of the name.
   uint32_t totals_index = 0;
+  bool omit_quantiles = false;
   Microseconds p50_duration = 0.0;
   Microseconds p90_duration = 0.0;
   // Sum of the squared deviations from the mean duration.
@@ -13346,8 +13442,14 @@ SelectionDetailsAllocation AllocateSelectionDetails(
     remaining_instances -= details.max_instances;
     // The quantiles of equal durations are known without a list of them.
     if (totals.max_duration > totals.min_duration) {
-      details.durations_begin = alloc.total_duration_count;
-      alloc.total_duration_count += count;
+      // Reserve a complete slice or none: a partial sample would bias the
+      // percentiles. Smaller groups can still use the remaining slots.
+      if (count <= kMaxSelectionDurationSamples - alloc.total_duration_count) {
+        details.durations_begin = alloc.total_duration_count;
+        alloc.total_duration_count += count;
+      } else {
+        details.omit_quantiles = true;
+      }
     }
     alloc.all_details.push_back(std::move(details));
   }
@@ -13385,8 +13487,10 @@ void AccumulateSelectionDetails(
     const double deviation = duration - totals.wall_time / totals.count;
     details.squared_deviations += deviation * deviation;
     if (totals.max_duration > totals.min_duration) {
-      durations[details.durations_begin + details.durations_written++] =
-          duration;
+      if (!details.omit_quantiles) {
+        durations[details.durations_begin + details.durations_written++] =
+            duration;
+      }
       const double position_in_range =
           (duration - totals.min_duration) /
           (totals.max_duration - totals.min_duration);
@@ -13398,6 +13502,7 @@ void AccumulateSelectionDetails(
   });
 
   for (SelectionDetails& details : alloc.all_details) {
+    if (details.omit_quantiles) continue;
     const SelectionTotals& totals = all_totals[details.totals_index];
     if (totals.max_duration > totals.min_duration) {
       const absl::Span<Microseconds> name_durations =
@@ -13422,9 +13527,12 @@ void AppendSelectionDetailsJson(
   absl::StrAppend(
       &json, R"(,"minDurationUs":)", min_duration_json, R"(,"maxDurationUs":)",
       max_duration_json, R"(,"stdDurationUs":)",
-      JsonNumber(std::sqrt(details.squared_deviations / totals.count)),
-      R"(,"p50DurationUs":)", JsonNumber(details.p50_duration),
-      R"(,"p90DurationUs":)", JsonNumber(details.p90_duration));
+      JsonNumber(std::sqrt(details.squared_deviations / totals.count)));
+  if (!details.omit_quantiles) {
+    absl::StrAppend(&json, R"(,"p50DurationUs":)",
+                    JsonNumber(details.p50_duration), R"(,"p90DurationUs":)",
+                    JsonNumber(details.p90_duration));
+  }
   // Durations that only differ by rounding errors have no distribution.
   if (min_duration_json != max_duration_json) {
     absl::StrAppend(&json, R"(,"histogramBins":[)",
@@ -13516,6 +13624,7 @@ std::string Timeline::BuildSelectionMetricsJson() const {
 void Timeline::CalculateAndEmitMetrics(
     const std::optional<TimeRange>& selection_range) {
   if (selected_event_indices_.empty() && selected_counter_points_.empty()) {
+    SetSelectionPanelState(SelectionPanelKind::kNone);
     event_callback_(kEventsSelected, EventData());
     return;
   }
@@ -13590,6 +13699,7 @@ void Timeline::CalculateAndEmitMetrics(
                                           selection_extent_us, event_data);
   }
 
+  SetSelectionPanelState(SelectionPanelKind::kNonTimeRange);
   event_callback_(kEventsSelected, event_data);
 }
 

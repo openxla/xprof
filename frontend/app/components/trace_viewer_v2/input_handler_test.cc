@@ -490,6 +490,42 @@ TEST_F(InputHandlerTest,
   ImGui::EndFrame();
 }
 
+TEST_F(InputHandlerTest,
+       HandleMouseLeaveReconcilesMissedButtonReleaseWhenNoButtonHeld) {
+  ImGuiIO& io = ImGui::GetIO();
+  MovePointer(120, 80);
+  PressLeftButton(120, 80);
+  io.DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  ASSERT_TRUE(ImGui::IsMouseDown(ImGuiMouseButton_Left));
+  ASSERT_FLOAT_EQ(io.MousePos.x, 120.0f);
+  ImGui::EndFrame();
+
+  // Leaving while the button is still held keeps both position and button down.
+  EmscriptenMouseEvent drag_leave = {};
+  drag_leave.buttons = 1;
+  EXPECT_FALSE(HandleMouseLeave(0, &drag_leave, nullptr));
+  io.DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  EXPECT_TRUE(ImGui::IsMouseDown(ImGuiMouseButton_Left));
+  EXPECT_FLOAT_EQ(io.MousePos.x, 120.0f);
+  ImGui::EndFrame();
+
+  // Leaving with buttons == 0 after a missed mouseup invalidates the pointer
+  // position and releases the button cleanly without a MouseDelta jump.
+  EmscriptenMouseEvent released_leave = {};
+  released_leave.buttons = 0;
+  EXPECT_FALSE(HandleMouseLeave(0, &released_leave, nullptr));
+  io.DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  EXPECT_TRUE(ImGui::IsMouseReleased(ImGuiMouseButton_Left));
+  EXPECT_FALSE(ImGui::IsMouseDown(ImGuiMouseButton_Left));
+  EXPECT_FALSE(ImGui::IsMousePosValid());
+  EXPECT_FLOAT_EQ(io.MouseDelta.x, 0.0f);
+  EXPECT_FLOAT_EQ(io.MouseDelta.y, 0.0f);
+  ImGui::EndFrame();
+}
+
 // clang-format off
 EM_JS(int, IsMacPlatformForTest, (), {
   const platform =

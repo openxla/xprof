@@ -10,7 +10,8 @@
 html.dark-theme,
 body.dark-theme,
 html.dark,
-[data-theme='dark'] {
+[data-theme='dark'],
+.mat-mdc-menu-panel.dark-theme {
   @include rack-theme.dark-theme-colors;
 }
 
@@ -34,6 +35,7 @@ html.dark,
   );
   border: 1px solid var(--mat-sys-outline-variant);
   color: var(--mat-sys-on-surface);
+  color-scheme: dark;
 }
 
 trace-viewer-container.dark-theme {

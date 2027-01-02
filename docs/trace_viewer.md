@@ -159,13 +159,29 @@ shows a start time of 29.5 ms and a duration of 2.65 ms.
     navigation (`←`/`→`, `Home`/`End`, `+`/`-`, `0`).
 *   Choose what dragging does: `1` selects a box of events, `2` pans, `3` zooms
     as you drag vertically, and `4` measures time. The browser remembers your
-    last mode. In a box selection summary, click a linked name to jump to a
-    single occurrence.
+    last mode. Hold `Space` and drag to pan temporarily. Release `Space` to
+    return to the previous mode. If Timeline Player is enabled, `Space` plays
+    or pauses the trace instead.
+*   Double-click an event to select events with the same name on the same track
+    in the visible time range. Zoom in first if the overview shows only a
+    sample of events. Use `Ctrl+Click` (`Cmd+Click` on macOS) to add or remove
+    individual events. Press `F` to fit the selection in the view.
+*   In the selection table, click a linked name to jump to a single event.
+    Expand a repeated name to compare durations (Min, Max, Avg, Std, P50, P90).
+    If the selection contains only one repeated name, it expands automatically.
+    A histogram appears when durations differ. Select a listed occurrence to
+    jump to it. The viewer shows details for up to 1,000 repeated names, giving
+    priority to the longest total durations. It lists up to 100 occurrences per
+    name and 1,000 in total.
+*   For a single event, **Event details** shows `self_time` when excluding time
+    spent in child events makes it shorter than the total duration.
 *   Click an expandable label to collapse or expand its track. Right-click to
     copy its name. Drag the divider to resize the label column. Hover over a
-    top-level process to pin or hide it. Drag a handle to reorder sibling tracks
-    within their section. The browser saves track order and expansion choices,
-    but not pins or hidden processes, across reloads.
+    top-level process to pin or hide it; pinned processes stay docked at the top
+    while you scroll unless they exceed half the viewport height. Drag a handle
+    to reorder sibling tracks within their section. The browser saves track
+    order and expansion choices, but not pins or hidden processes, across
+    reloads.
 *   Press `;` for **Settings**. Use **General** for navigation speed and smooth
     motion, **Color settings** for light and dark themes, and **Feature flags**
     to toggle features such as the minimap, bookmarks, HLO dependency arrows, or

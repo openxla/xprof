@@ -124,6 +124,19 @@ TEST(TraceEventsToJsonTest, BuildStackFrameReferencesTest) {
   EXPECT_EQ(references[4], 2);
 }
 
+TEST(TraceEventsToJsonTest,
+     BuildStackFrameReferencesOrdersByNameNotFingerprint) {
+  Trace trace;
+  google::protobuf::Map<uint64_t, std::string>& name_table = *trace.mutable_name_table();
+  name_table[10] = "@@alpha";
+  name_table[5] = "@@beta";
+  absl::btree_map<uint64_t, uint64_t> references =
+      BuildStackFrameReferences(trace);
+  ASSERT_EQ(references.size(), 2);
+  EXPECT_EQ(references[10], 1);
+  EXPECT_EQ(references[5], 2);
+}
+
 TEST(TraceEventsToJsonTest, JsonEventCounterTest) {
   JsonEventCounter counter;
   EXPECT_EQ(counter.GetCounterEventCount(), 0);

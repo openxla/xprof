@@ -208,6 +208,19 @@ tensorboard flag.
 Go to `localhost:6006/#profile` of your browser, you should now see the demo
 overview page show up. Congratulations\! You're now ready to capture a profile.
 
+### Preview Features
+
+These parts of the UI are off by default. Turn them on by adding parameters to
+the XProf URL:
+
+  * **Trace Viewer v2** (`use_trace_viewer_v2=true`) renders very large traces
+    with WebGPU. It needs a browser that supports WebGPU and a page served over
+    HTTPS or from `localhost`. See
+    [Trace Viewer v2](docs/trace_viewer.md#trace-viewer-v2).
+  * **Dark mode** (`enable_gm3=true&theme=dark`) is newer than the 2.24.4
+    release, so it may need [`xprof-nightly`](#installation). See
+    [Dark mode](docs/trace_viewer.md#dark-mode-preview).
+
 ### Command-Line Arguments
 
 When launching the XProf server from the command line, you can use the following

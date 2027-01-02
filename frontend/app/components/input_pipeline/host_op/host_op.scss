@@ -2,12 +2,9 @@
 
 @use 'frontend/app/styles/common';
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context(html[data-theme='dark']),
-:host-context(body[data-theme='dark']),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   color: var(--mat-sys-on-surface);
 
   .mat-headline,
@@ -25,9 +22,11 @@
     --mat-form-field-filled-input-text-color: var(--mat-sys-on-surface);
     --mat-form-field-filled-active-indicator-color: var(--mat-sys-outline);
     --mat-form-field-filled-hover-active-indicator-color: var(--mat-sys-on-surface);
+    --mat-form-field-filled-focus-active-indicator-color: var(--mat-sys-primary);
     --mat-form-field-state-layer-color: var(--mat-sys-on-surface);
     --mat-select-enabled-trigger-text-color: var(--mat-sys-on-surface);
     --mat-select-enabled-arrow-color: var(--mat-sys-on-surface);
+    --mat-select-focused-arrow-color: var(--mat-sys-primary);
     // stylelint-enable ng-components/use-material-overrides
   }
 

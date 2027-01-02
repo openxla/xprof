@@ -636,6 +636,11 @@ declare global {
    * once a subsequent `traceViewerV2Main()` supersedes this module.
    */
   resetDataset?(): void;
+  /**
+   * Returns lightweight non-event metadata captured from the active JSON or
+   * uploaded trace, or `null` when unavailable (for example, protobuf loads).
+   */
+  getTraceMetadata?(): JsonTraceMetadata | null;
   StringVector: {
     size(): number;
     get(index: number): string;
@@ -817,6 +822,199 @@ interface ParseTraceLoadRequestResult {
 interface PreservedCachedTraceState {
   readonly url: string;
   readonly hasTimeFilter: boolean;
+}
+
+/**
+ * Lightweight non-event metadata extracted from a loaded JSON or uploaded
+ * trace without retaining the raw trace payload or event arrays.
+ */
+export interface JsonTraceMetadata {
+  readonly displayTimeUnit?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly tasks?: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  readonly fullTimespan?: readonly [number, number];
+  readonly returnedEventsSize?: number;
+  readonly filteredByVisibility?: boolean;
+  readonly useNewBackend?: boolean;
+  readonly mpmdPipelineView?: boolean;
+  readonly snapshotBaselineNs?: number;
+  readonly uploadedFileName?: string;
+  readonly uploadedFileSizeBytes?: number;
+  readonly uploadedFormat?: 'json' | 'perfetto';
+}
+
+const MAX_TRACE_METADATA_DEPTH = 3;
+const MAX_TRACE_METADATA_ENTRIES = 64;
+const MAX_TRACE_METADATA_NODES = 256;
+const MAX_TRACE_METADATA_STRING_LENGTH = 4096;
+const MAX_TRACE_METADATA_TOTAL_CHARS = 32 * 1024;
+
+interface TraceMetadataBudget {
+  nodesRemaining: number;
+  charsRemaining: number;
+}
+
+function takeBoundedString(
+  value: unknown,
+  budget: TraceMetadataBudget,
+): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (
+    value.length > MAX_TRACE_METADATA_STRING_LENGTH ||
+    value.length > budget.charsRemaining
+  ) {
+    return undefined;
+  }
+  budget.charsRemaining -= value.length;
+  return value;
+}
+
+function cloneBoundedJsonValue(
+  value: unknown,
+  depth: number,
+  budget: TraceMetadataBudget,
+): unknown {
+  if (budget.nodesRemaining <= 0) return undefined;
+  budget.nodesRemaining -= 1;
+  if (value === null || typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return takeBoundedString(value, budget);
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (depth <= 0 || typeof value !== 'object') return undefined;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    const limit = Math.min(value.length, MAX_TRACE_METADATA_ENTRIES);
+    for (let i = 0; i < limit && budget.nodesRemaining > 0; ++i) {
+      const item = cloneBoundedJsonValue(value[i], depth - 1, budget);
+      if (item !== undefined) out.push(item);
+    }
+    return value.length > 0 && out.length === 0 ? undefined : out;
+  }
+  return cloneBoundedRecord(value, depth, budget);
+}
+
+function cloneBoundedRecord(
+  value: unknown,
+  depth: number,
+  budget: TraceMetadataBudget,
+): Record<string, unknown> | undefined {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    budget.nodesRemaining <= 0
+  ) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  let inspected = 0;
+  let count = 0;
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    if (inspected >= MAX_TRACE_METADATA_ENTRIES || budget.nodesRemaining <= 0) {
+      break;
+    }
+    inspected += 1;
+    if (
+      key.length > MAX_TRACE_METADATA_STRING_LENGTH ||
+      key.length > budget.charsRemaining
+    ) {
+      continue;
+    }
+    budget.charsRemaining -= key.length;
+    const item = cloneBoundedJsonValue(record[key], depth - 1, budget);
+    if (item !== undefined) {
+      out[key] = item;
+      count += 1;
+    } else {
+      budget.charsRemaining += key.length;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Extracts bounded non-event metadata from a parsed JSON trace object without
+ * referencing `traceEvents`, `stackFrames`, or `details`.
+ */
+export function extractJsonTraceMetadata(
+  jsonData: TraceData,
+): JsonTraceMetadata | null {
+  const budget: TraceMetadataBudget = {
+    nodesRemaining: MAX_TRACE_METADATA_NODES,
+    charsRemaining: MAX_TRACE_METADATA_TOTAL_CHARS,
+  };
+  const rawDisplayTimeUnit = jsonData['displayTimeUnit'];
+  let displayTimeUnit: string | undefined;
+  if (
+    typeof rawDisplayTimeUnit === 'string' &&
+    rawDisplayTimeUnit.length > 0 &&
+    budget.nodesRemaining > 0
+  ) {
+    const taken = takeBoundedString(rawDisplayTimeUnit, budget);
+    if (taken !== undefined) {
+      budget.nodesRemaining -= 1;
+      displayTimeUnit = taken;
+    }
+  }
+  const metadata = cloneBoundedRecord(
+    jsonData['metadata'],
+    MAX_TRACE_METADATA_DEPTH,
+    budget,
+  );
+  const rawTasks = jsonData['tasks'];
+  const tasks: Array<Record<string, unknown>> = [];
+  if (Array.isArray(rawTasks)) {
+    const limit = Math.min(rawTasks.length, MAX_TRACE_METADATA_ENTRIES);
+    for (let i = 0; i < limit && budget.nodesRemaining > 0; ++i) {
+      const task = cloneBoundedRecord(
+        rawTasks[i],
+        MAX_TRACE_METADATA_DEPTH - 1,
+        budget,
+      );
+      if (task !== undefined) {
+        tasks.push(task);
+      }
+    }
+  }
+  const rawSpan = jsonData['fullTimespan'];
+  const fullTimespan: readonly [number, number] | undefined =
+    Array.isArray(rawSpan) &&
+    rawSpan.length === 2 &&
+    isFiniteNumber(rawSpan[0]) &&
+    isFiniteNumber(rawSpan[1])
+      ? [rawSpan[0], rawSpan[1]]
+      : undefined;
+  const returnedEventsSize = jsonData['returnedEventsSize'];
+  const filteredByVisibility = jsonData['filteredByVisibility'];
+  const useNewBackend = jsonData['useNewBackend'];
+  const mpmdPipelineView = jsonData['mpmdPipelineView'];
+  const snapshotBaselineNs = jsonData['snapshot_baseline_ns'];
+
+  const result: JsonTraceMetadata = {
+    ...(displayTimeUnit ? {displayTimeUnit} : {}),
+    ...(metadata ? {metadata} : {}),
+    ...(tasks.length > 0 ? {tasks} : {}),
+    ...(fullTimespan ? {fullTimespan} : {}),
+    ...(isFiniteNumber(returnedEventsSize) ? {returnedEventsSize} : {}),
+    ...(typeof filteredByVisibility === 'boolean'
+      ? {filteredByVisibility}
+      : {}),
+    ...(typeof useNewBackend === 'boolean' ? {useNewBackend} : {}),
+    ...(typeof mpmdPipelineView === 'boolean' ? {mpmdPipelineView} : {}),
+    ...(isFiniteNumber(snapshotBaselineNs) ? {snapshotBaselineNs} : {}),
+  };
+  return Object.keys(result).length > 0 ? result : null;
 }
 
 /**
@@ -1060,12 +1258,30 @@ export function monitorDeviceLost(device: GPUDeviceWithLost): void {
     .catch(() => {});
 }
 
+/**
+ * Returns an actionable error message when `navigator.gpu` is unavailable,
+ * distinguishing insecure plain-HTTP remote origins from browser support issues.
+ */
+export function getWebGpuUnavailableMessage(
+  isSecureContext = typeof window !== 'undefined'
+    ? window.isSecureContext
+    : true,
+  protocol = typeof window !== 'undefined' ? window.location.protocol : '',
+): string {
+  if (!isSecureContext && protocol === 'http:') {
+    return (
+      'WebGPU requires a secure context (HTTPS or localhost) and is unavailable ' +
+      'over plain HTTP on a remote host. Open XProf over HTTPS, forward the port ' +
+      'to localhost (e.g. `ssh -L 6006:localhost:6006 <host>`), or switch to Trace Viewer v1.'
+    );
+  }
+  return 'WebGPU is not supported on this browser. Please use a WebGPU-compatible browser (e.g. Chrome) and ensure hardware acceleration is enabled.';
+}
+
 async function getWebGpuDevice(): Promise<GPUDevice> {
   const gpu = navigator.gpu;
   if (!gpu) {
-    throw new Error(
-      'WebGPU is not supported on this browser. Please use a WebGPU-compatible browser (e.g. Chrome) and ensure hardware acceleration is enabled.',
-    );
+    throw new Error(getWebGpuUnavailableMessage());
   }
   const adapter = await gpu.requestAdapter();
   if (!adapter) {
@@ -1209,7 +1425,7 @@ interface FileUploadHooks {
    */
   readonly beginUpload?: () => FileUploadHandle;
   /** Runs after the uploaded file has been parsed and handed to WASM. */
-  readonly onFileProcessed?: () => void;
+  readonly onFileProcessed?: (metadata: JsonTraceMetadata | null) => void;
 }
 
 /**
@@ -1372,7 +1588,7 @@ function isJsonContent(data: Uint8Array, fileName: string): boolean {
 function processJsonTrace(
   data: Uint8Array,
   traceviewerModule: TraceViewerV2Module,
-): void {
+): JsonTraceMetadata | null {
   const decoder = new TextDecoder('utf-8');
   const fileContent = decoder.decode(data);
   const jsonData = JSON.parse(fileContent) as unknown;
@@ -1381,7 +1597,9 @@ function processJsonTrace(
     throw new Error('File does not contain valid trace events.');
   }
 
+  const metadata = extractJsonTraceMetadata(jsonData);
   traceviewerModule.processTraceEvents(jsonData, undefined);
+  return metadata;
 }
 
 /**
@@ -1432,11 +1650,23 @@ async function processUploadedFile(
     }
 
     traceviewerModule.application.instance().restoreSavedTrackOrder?.();
+    let uploadedMetadata: JsonTraceMetadata | null = null;
     try {
       if (isPerfettoTrace(uint8Array, file.name)) {
         processPerfettoTrace(uint8Array, traceviewerModule);
+        uploadedMetadata = {
+          uploadedFileName: file.name,
+          uploadedFileSizeBytes: file.size,
+          uploadedFormat: 'perfetto',
+        };
       } else {
-        processJsonTrace(uint8Array, traceviewerModule);
+        const jsonMetadata = processJsonTrace(uint8Array, traceviewerModule);
+        uploadedMetadata = {
+          ...(jsonMetadata ?? {}),
+          uploadedFileName: file.name,
+          uploadedFileSizeBytes: file.size,
+          uploadedFormat: 'json',
+        };
       }
     } catch (error) {
       if (uploadHandle.isCancelled()) {
@@ -1450,7 +1680,7 @@ async function processUploadedFile(
     }
 
     if (!uploadHandle.isCancelled()) {
-      hooks?.onFileProcessed?.();
+      hooks?.onFileProcessed?.(uploadedMetadata);
     }
   } catch (error) {
     if (uploadHandle.isCancelled()) {
@@ -2386,6 +2616,7 @@ async function fetchAndProcessTraceData({
   fetchData,
   createStreamWorker,
   onFullTraceLoaded,
+  onTraceMetadata,
   onBeforeTerminalStatus,
   beforeIngest,
 }: {
@@ -2401,6 +2632,7 @@ async function fetchAndProcessTraceData({
   fetchData?: TraceDataFetcher;
   createStreamWorker?: TraceStreamWorkerFactory;
   onFullTraceLoaded?: () => void;
+  onTraceMetadata?: (metadata: JsonTraceMetadata | null) => void;
   onBeforeTerminalStatus?: (options: {
     readonly preserveDataUrl: boolean;
     readonly status:
@@ -2604,7 +2836,14 @@ async function fetchAndProcessTraceData({
 
       performance.mark('traceProcessStart');
 
+      const jsonMetadata =
+        !isRefetch && onTraceMetadata
+          ? extractJsonTraceMetadata(jsonData)
+          : undefined;
       traceviewerModule.processTraceEvents(jsonData, timeRange);
+      if (!isAbortRequested() && !isRefetch && onTraceMetadata) {
+        onTraceMetadata(jsonMetadata ?? null);
+      }
     }
 
     // Parsing can synchronously notify a listener that replaces this load.
@@ -2799,6 +3038,7 @@ export async function traceViewerV2Main(
   let activeRefetchId = 0;
   let activeSearchId = 0;
   let hasLoadedDataset = false;
+  let currentTraceMetadata: JsonTraceMetadata | null = null;
 
   try {
     traceviewerModule = await initGpuAndStartWasmApp(options);
@@ -2856,6 +3096,7 @@ export async function traceViewerV2Main(
       // loadTraceData overwrites it immediately on new loads.
       currentStreamWorkerFactory = options?.createStreamWorker;
       fullTraceLoaded = false;
+      currentTraceMetadata = null;
       clearCachedFullTrace();
     }
     loadController?.abort();
@@ -2917,7 +3158,8 @@ export async function traceViewerV2Main(
           traceviewerModule !== activeWasmModule,
       };
     },
-    onFileProcessed: () => {
+    onFileProcessed: (metadata) => {
+      currentTraceMetadata = metadata;
       hasLoadedDataset = true;
       options?.onFileUploadedToXprof?.();
     },
@@ -3020,6 +3262,7 @@ export async function traceViewerV2Main(
     const resetDataset = () => {
       if (keepOldView) {
         fullTraceLoaded = false;
+        currentTraceMetadata = null;
         clearCachedFullTrace();
         currentDataUrlHadExplicitTimeFilter = false;
       }
@@ -3147,6 +3390,11 @@ export async function traceViewerV2Main(
           onFullTraceLoaded: () => {
             fullTraceLoaded = true;
           },
+          onTraceMetadata: isPb
+            ? undefined
+            : (metadata) => {
+                currentTraceMetadata = metadata;
+              },
           beforeIngest: keepOldView
             ? () => {
                 reload.beforeIngest();
@@ -3182,10 +3430,7 @@ export async function traceViewerV2Main(
         });
       } finally {
         settleActiveLoad({preserveDataUrl: completed});
-        if (
-          loadId === activeLoadId &&
-          traceviewerModule === activeWasmModule
-        ) {
+        if (loadId === activeLoadId && traceviewerModule === activeWasmModule) {
           reload.failIfIncomplete();
         }
       }
@@ -3277,6 +3522,8 @@ export async function traceViewerV2Main(
       }
     }
   };
+
+  traceviewerModule.getTraceMetadata = () => currentTraceMetadata;
 
   traceviewerModule.resetDataset = () => {
     if (!cancelAndClearLoaderState({forceCancelIncremental: true}).isActive) {

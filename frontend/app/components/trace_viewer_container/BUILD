@@ -13,6 +13,32 @@ xprof_ng_module(
 )
 
 xprof_ng_module(
+    name = "trace_metadata_snapshot",
+    srcs = ["trace_metadata_snapshot.ts"],
+    deps = [
+        ":time_utils",
+        "@org_xprof//frontend/app/common/interfaces",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:app_bundle_ts",
+    ],
+)
+
+xprof_ng_module(
+    name = "trace_metadata_dialog",
+    srcs = ["trace_metadata_dialog.ts"],
+    assets = [
+        ":trace_metadata_dialog_css",
+        "trace_metadata_dialog.ng.html",
+    ],
+    deps = [
+        ":trace_metadata_snapshot",
+        "//:node_modules/@angular/core",
+        "@org_xprof//frontend/app/common/angular:angular_material_button",
+        "@org_xprof//frontend/app/common/angular:angular_material_dialog",
+        "@org_xprof//frontend/app/common/angular:angular_material_icon",
+    ],
+)
+
+xprof_ng_module(
     name = "comments_panel",
     srcs = [
         "button_keyboard_activation.ts",
@@ -135,6 +161,13 @@ sass_binary(
 sass_binary(
     name = "right_side_panel_rail_css",
     src = "right_side_panel_rail.scss",
+    # stack = True,
+    sourcemap = False,
+)
+
+sass_binary(
+    name = "trace_metadata_dialog_css",
+    src = "trace_metadata_dialog.scss",
     # stack = True,
     sourcemap = False,
 )

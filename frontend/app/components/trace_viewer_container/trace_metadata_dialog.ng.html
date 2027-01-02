@@ -1,0 +1,65 @@
+<h2 mat-dialog-title class="metadata-dialog-title">
+  <mat-icon aria-hidden="true" class="title-icon">info</mat-icon>
+  <span>Trace Metadata</span>
+</h2>
+
+<mat-dialog-content class="metadata-dialog-content">
+  @if (data.summary.length > 0) {
+    <dl class="metadata-summary-list">
+      @for (row of data.summary; track row.label) {
+        <div class="metadata-row">
+          <dt class="metadata-label">{{row.label}}</dt>
+          <dd class="metadata-value">{{row.value}}</dd>
+        </div>
+      }
+    </dl>
+  } @else {
+    <p class="metadata-empty">No trace metadata is available yet.</p>
+  }
+
+  <div class="raw-json-section">
+    <button
+      type="button"
+      class="json-toggle-btn"
+      (click)="toggleRawJson()"
+      [attr.aria-expanded]="rawJsonExpanded()">
+      <mat-icon aria-hidden="true" class="toggle-icon">
+        {{rawJsonExpanded() ? 'expand_less' : 'expand_more'}}
+      </mat-icon>
+      <span>Raw JSON</span>
+    </button>
+
+    @if (rawJsonExpanded()) {
+      <pre class="raw-json-pre"><code>{{rawJson()}}</code></pre>
+    }
+  </div>
+</mat-dialog-content>
+
+<mat-dialog-actions align="end" class="metadata-dialog-actions">
+  <span
+    class="copy-feedback"
+    [class.copy-feedback-error]="copyStatus() === 'failed'"
+    role="status"
+    aria-live="polite">
+    @if (copyStatus() === 'copied') {
+      Copied to clipboard
+    } @else if (copyStatus() === 'failed') {
+      Copy failed
+    }
+  </span>
+  <button
+    type="button"
+    mat-stroked-button
+    class="copy-json-btn"
+    [disabled]="!canCopy"
+    (click)="copyJson()"
+    aria-label="Copy trace metadata as JSON">
+    <mat-icon aria-hidden="true" class="action-icon">
+      {{copyStatus() === 'copied' ? 'check' : 'content_copy'}}
+    </mat-icon>
+    <span>{{copyStatus() === 'copied' ? 'Copied' : 'Copy JSON'}}</span>
+  </button>
+  <button type="button" mat-flat-button color="primary" (click)="close()">
+    Close
+  </button>
+</mat-dialog-actions>

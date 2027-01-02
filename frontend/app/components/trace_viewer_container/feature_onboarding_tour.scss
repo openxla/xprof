@@ -1482,6 +1482,40 @@ $card-radius: 18px;
   }
 }
 
+// Same-named event multi-selection illustration.
+.mini-same-name-svg {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+
+  .same-name-track {
+    font-size: 10px;
+    font-weight: 600;
+    fill: var(--mat-sys-on-surface-variant);
+  }
+
+  .same-name-slice.muted {
+    fill: var(--mat-sys-surface-container);
+    stroke: var(--mat-sys-outline);
+    stroke-dasharray: 3 2;
+  }
+
+  .same-name-slice.matched {
+    fill: var(--mat-sys-primary);
+  }
+
+  .same-name-lbl {
+    font-family: 'Google Sans Mono', 'Roboto Mono', monospace;
+    font-size: 10px;
+    font-weight: 600;
+    fill: var(--mat-sys-on-surface-variant);
+
+    &.matched {
+      fill: var(--mat-sys-on-primary);
+    }
+  }
+}
+
 .onboarding-eyebrow-row {
   display: flex;
   align-items: center;

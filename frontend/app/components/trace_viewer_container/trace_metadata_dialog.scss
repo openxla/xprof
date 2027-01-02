@@ -1,0 +1,171 @@
+/**
+ * @license
+ * Copyright 2027 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:host {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface);
+}
+
+.metadata-dialog-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--mat-sys-on-surface);
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.title-icon {
+  color: var(--mat-sys-primary);
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+}
+
+.metadata-dialog-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 320px;
+  max-height: 65vh;
+  color: var(--mat-sys-on-surface);
+}
+
+.metadata-summary-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: 12px;
+  background-color: var(--mat-sys-surface-container);
+  overflow: hidden;
+}
+
+.metadata-row {
+  display: grid;
+  grid-template-columns: minmax(132px, 168px) minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--mat-sys-outline-variant);
+  font-size: 13px;
+  line-height: 1.4;
+
+  &:last-child {
+    border-bottom: none;
+  }
+}
+
+.metadata-label,
+.metadata-value,
+.metadata-empty {
+  margin: 0;
+}
+
+.metadata-label,
+.metadata-empty {
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.metadata-label {
+  font-weight: 500;
+}
+
+.metadata-value {
+  color: var(--mat-sys-on-surface);
+  overflow-wrap: anywhere;
+}
+
+.metadata-empty {
+  font-size: 13px;
+}
+
+.raw-json-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.json-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: 8px;
+  background-color: var(--mat-sys-surface-container);
+  color: var(--mat-sys-on-surface);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+
+  &:hover,
+  &:focus-visible {
+    background-color: var(--mat-sys-surface-container-highest);
+  }
+}
+
+.toggle-icon,
+.action-icon {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+
+.raw-json-pre {
+  margin: 0;
+  padding: 12px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--mat-sys-outline-variant);
+  border-radius: 10px;
+  background-color: var(--mat-sys-surface-container-lowest);
+  color: var(--mat-sys-on-surface);
+  font:
+    12px/1.45 'Google Sans Mono',
+    'Roboto Mono',
+    monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.metadata-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--mat-sys-outline-variant);
+}
+
+.copy-feedback {
+  margin-right: auto;
+  color: var(--mat-sys-primary);
+  font-size: 12px;
+  font-weight: 500;
+
+  &.copy-feedback-error {
+    color: var(--mat-sys-error);
+  }
+}
+
+.copy-json-btn {
+  color: var(--mat-sys-on-surface);
+  border-color: var(--mat-sys-outline-variant);
+}

@@ -42,6 +42,9 @@ inline constexpr absl::string_view kEventSelectedPid = "pid";
 inline constexpr absl::string_view kEventSelectedUid = "uid";
 inline constexpr absl::string_view kEventSelectedHloModuleName =
     "hloModuleName";
+// Use time-based matches for links, not for graph requests.
+inline constexpr absl::string_view kEventSelectedContainingModuleName =
+    "containingModuleName";
 inline constexpr absl::string_view kEventSelectedHloOpName = "hloOpName";
 inline constexpr absl::string_view kEventSelectedArgs = "args";
 inline constexpr absl::string_view kEventSelectedTrackName = "trackName";

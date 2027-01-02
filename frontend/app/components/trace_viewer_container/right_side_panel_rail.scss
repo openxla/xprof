@@ -87,6 +87,7 @@ button.rsp-rail-btn.mat-mdc-icon-button.active {
 }
 
 :host-context(.dark-theme),
+:host-context(html.dark),
 :host-context([data-theme='dark']) {
   .rsp-rail-badge {
     border-color: var(--mat-sys-surface-container-low);

@@ -166,14 +166,17 @@ import {
   getProcessNamesFromWasm,
   groupProcessNamesByHost,
   isInvalidHloModule,
+  isSparseCoreOpTrack,
   parseEventDetails,
   parseEventsSelectedData,
   parseProcessesListMessage,
   RawTraceEvent,
+  resolveHloLinkModule,
   resolveHloModule,
   resolveSidePanelEnabled,
   resolveUseTraceViewerV2,
   sanitizeUid,
+  stripProgramIdSuffix,
 } from './utils';
 
 interface TraceData {
@@ -1433,6 +1436,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       inboundFlows: event.inboundFlows,
       outboundFlows: event.outboundFlows,
       hloModule: hloModuleName,
+      containingModuleName: event.containingModuleName,
       hloOpName,
       isCounter: event.isCounter,
       counterValue: event.counterValue,
@@ -1469,6 +1473,9 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     }
     if (this.isSourceCodeTrack()) {
       this.createCrossToolLinks();
+    } else if (!this.selectedEvent.args && isSparseCoreOpTrack(trackName)) {
+      this.createGraphViewerLink();
+      this.createHloOpStatsLink();
     }
     this.maybeFetchAdjacentNodes();
   }
@@ -1847,19 +1854,20 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
    * Sets the Graph Viewer cross-tool link for the selected event's HLO op.
    */
   private createGraphViewerLink() {
-    if (!this.selectedEvent?.args) {
+    if (!this.selectedEvent) {
       return;
     }
-    const args = this.selectedEvent.args as Record<string, string>;
-    const hloOp =
-      args[HLO_OP] || (this.isSourceCodeTrack() ? '' : this.selectedEvent.name);
+    const op = this.selectedEvent.args?.[HLO_OP];
+    const explicitOp = typeof op === 'string' ? op : '';
+    const name = this.selectedEvent.hloOpName || this.selectedEvent.name;
+    const hloOp = explicitOp || (this.isSourceCodeTrack() ? '' : name);
     if (!hloOp) {
       return;
     }
-    const hloModule = resolveHloModule(this.selectedEvent.hloModule, args);
+    const hloModule = resolveHloLinkModule(this.selectedEvent);
     // Only generate link if hlo_op argument is present or hloModule is not
     // default or NO_MODULE.
-    if (!args[HLO_OP] && isInvalidHloModule(hloModule)) {
+    if (!explicitOp && isInvalidHloModule(hloModule)) {
       return;
     }
     const graphViewParams: {[key: string]: string} = {'node_name': hloOp};
@@ -1881,19 +1889,29 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
    * available to every user.
    */
   private createHloOpStatsLink() {
-    if (!this.selectedEvent?.args) {
+    if (!this.selectedEvent) {
       return;
     }
-    const args = this.selectedEvent.args as Record<string, string>;
-    const hloOp = args[HLO_OP];
+    const event = this.selectedEvent;
+    const module = resolveHloLinkModule(event);
+    const op = event.args?.[HLO_OP];
+    const opTrack = isSparseCoreOpTrack(event.trackName);
+    let hloOp = typeof op === 'string' ? op : '';
+    if (!hloOp && opTrack && !isInvalidHloModule(module)) {
+      hloOp = event.hloOpName || event.name;
+    }
     // Only generate the link when the event has an HLO op to filter on.
     if (!hloOp) {
       return;
     }
+    const params: Record<string, string> = {'hlo_op_name': hloOp};
+    if (stripProgramIdSuffix(module) !== module) {
+      params['program_id'] = module;
+    }
     this.selectedEvent.hloOpStatsLinkHtml = this.createCrossToolLink(
       HLO_OP_STATS_TOOL_NAME[0],
       HLO_OP_STATS_TOOL_NAME[1],
-      {'hlo_op_name': hloOp},
+      params,
       `See HLO op stats for ${hloOp}`,
     );
   }

@@ -67,6 +67,7 @@ import {
   type AnnotationAnchor,
   type BookmarkAnnotationAnchor,
   bookmarksMatch,
+  canvasAnchorsMatch,
   type CanvasSyncResult,
   type CommentAnchor,
   type CommentAnchorEvent,
@@ -95,6 +96,7 @@ import {
   truncateAnnotationSnippet,
   updateCanvasAnnotationNoteWithResult,
 } from './comments_panel';
+import {MAX_COMMENT_BODY_LENGTH} from './comments_validation';
 import {DurationHistogram} from './duration_histogram';
 import {
   type FeatureOnboardingStep,
@@ -1120,12 +1122,22 @@ export interface CanvasLabelEditorState {
   saveFailed?: boolean;
   /** Why the note was not saved, if the store that rejected it said so. */
   saveError?: string;
+  /**
+   * True when the draft collided with an unseen change and must not overwrite
+   * it on passive blur/resize without explicit confirmation.
+   */
+  hasConflict?: boolean;
 }
+
+// Bound pending edits across sessions, including saves that may still fail.
+const MAX_PENDING_CANVAS_NOTES = 16;
+const MAX_PENDING_CANVAS_TEXT_BYTES = 64 * 1024;
 
 /** A canvas note that could not be saved after its editor was closed. */
 export interface UnsavedCanvasNote {
   readonly sessionId: string;
   readonly editor: CanvasLabelEditorState;
+  readonly revision: number;
 }
 
 function isCanvasNoteEdited(editor: CanvasLabelEditorState): boolean {
@@ -1210,6 +1222,7 @@ const TUTORIALS = Object.freeze([
 
 // The interval at which to rotate the tutorials.
 const TUTORIAL_ROTATION_INTERVAL_MS = 3_000;
+const COLD_MINI_GRAPH_LOADING_DELAY_MS = 150;
 
 /**
  * Duration (ms) to keep `.pulsing` on the toolbar Tour button after the tour
@@ -1801,6 +1814,10 @@ export class TraceViewerContainer
   isHloTextCollapsed = true;
   isStackTraceCollapsed = true;
   miniGraph?: HloMiniGraph;
+  protected showColdMiniGraphLoading = false;
+  private coldMiniGraphLoadingTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  private coldMiniGraphLoadingKey?: string;
   isDarkTheme = false;
   selectedEventIndex = -1;
   private selectedEventPresentInTimeline = true;
@@ -2445,6 +2462,7 @@ export class TraceViewerContainer
           maxConsumers: this.miniGraphMaxNeighbors('consumer'),
         })
       : undefined;
+    this.syncColdMiniGraphLoading();
     const hadMiniGraphTarget =
       this.hoveredMiniGraphNode !== undefined ||
       this.focusedMiniGraphNode !== undefined;
@@ -2465,6 +2483,40 @@ export class TraceViewerContainer
     ) {
       this.highlightMiniGraphNodeEvent();
     }
+  }
+
+  private clearColdMiniGraphLoadingTimer(): void {
+    if (this.coldMiniGraphLoadingTimer !== null) {
+      clearTimeout(this.coldMiniGraphLoadingTimer);
+      this.coldMiniGraphLoadingTimer = null;
+    }
+  }
+
+  private syncColdMiniGraphLoading(): void {
+    const pendingKey = !this.miniGraph
+      ? this.selectedEvent?.pendingGraphKey
+      : undefined;
+    if (!pendingKey) {
+      this.clearColdMiniGraphLoadingTimer();
+      this.coldMiniGraphLoadingKey = undefined;
+      this.showColdMiniGraphLoading = false;
+      return;
+    }
+    if (this.coldMiniGraphLoadingKey === pendingKey) return;
+    this.clearColdMiniGraphLoadingTimer();
+    this.coldMiniGraphLoadingKey = pendingKey;
+    this.showColdMiniGraphLoading = false;
+    this.coldMiniGraphLoadingTimer = setTimeout(() => {
+      this.coldMiniGraphLoadingTimer = null;
+      if (
+        !this.isContainerDestroyed &&
+        !this.miniGraph &&
+        this.selectedEvent?.pendingGraphKey === pendingKey
+      ) {
+        this.showColdMiniGraphLoading = true;
+        this.cdRef.markForCheck();
+      }
+    }, COLD_MINI_GRAPH_LOADING_DELAY_MS);
   }
 
   getPropPreview(prop: SelectedEventProperty): string {
@@ -2837,6 +2889,41 @@ export class TraceViewerContainer
   private suppressCanvasSyncEvent = false;
   protected canvasLabelEditor: CanvasLabelEditorState | null = null;
   private unsavedCanvasNotes: readonly UnsavedCanvasNote[] = [];
+  private nextCanvasNoteRevision = 0;
+  protected canvasNoteLimitMessage = '';
+
+  private pendingCanvasNote(
+    sessionId: string,
+    anchor: CanvasLabelEditorState['anchor'],
+  ) {
+    return this.unsavedCanvasNotes.find(
+      (note) =>
+        note.sessionId === sessionId &&
+        canvasAnchorsMatch(note.editor.anchor, anchor),
+    );
+  }
+
+  /** Reserves room for a full editor before the user starts typing. */
+  private canvasNoteLimitReached(): boolean {
+    let inFlight = 0;
+    for (const queue of this.canvasNoteMutationQueues.values()) {
+      inFlight += queue.length;
+    }
+    if (inFlight + this.unsavedCanvasNotes.length >= MAX_PENDING_CANVAS_NOTES) {
+      return true;
+    }
+    // Budget two bytes per UTF-16 code unit of draft text.
+    let units = (inFlight + 1) * MAX_COMMENT_BODY_LENGTH;
+    for (const note of this.unsavedCanvasNotes) {
+      units += note.editor.text.length;
+    }
+    return 2 * units > MAX_PENDING_CANVAS_TEXT_BYTES;
+  }
+
+  protected exportUnsavedCanvasNote(note: UnsavedCanvasNote): void {
+    CommentsPanel.downloadAnnotationFile(note.editor.text, 'unsaved-note.txt');
+  }
+
   private canvasLabelEditorFocusTimer: ReturnType<typeof setTimeout> | null =
     null;
   private canvasContainerResizeObserver?: ResizeObserver;
@@ -2864,22 +2951,53 @@ export class TraceViewerContainer
 
   protected commitCanvasLabelEdit(options?: {
     readonly keepOpenOnFailure?: boolean;
+    readonly explicitConfirm?: boolean;
   }): void {
     this.clearCanvasLabelEditorFocusTimer();
     const editor = this.canvasLabelEditor;
     if (!editor) return;
+    // Keep an oversized paste editable rather than truncating the user's text.
+    if (editor.text.length > MAX_COMMENT_BODY_LENGTH) {
+      editor.saveFailed = true;
+      editor.saveError = `Copy or shorten this note to ${MAX_COMMENT_BODY_LENGTH} characters before saving.`;
+      this.cdRef.markForCheck();
+      return;
+    }
     this.canvasLabelEditor = null;
     this.cdRef.markForCheck();
-    if (!this.isAnnotationsStorageActive || !isCanvasNoteEdited(editor)) return;
-    if (!this.isCanvasAnchorActiveFn(editor.anchor)) {
+    if (editor.hasConflict && !options?.explicitConfirm) {
       this.keepUnsavedCanvasNote(
         this.commentsSessionId,
-        {...editor, saveError: 'Its mark is not on the timeline any more.'},
+        editor,
         /* reopen= */ false,
       );
       return;
     }
-    this.saveCanvasNote(editor, options?.keepOpenOnFailure ?? false);
+    if (!this.isAnnotationsStorageActive || !isCanvasNoteEdited(editor)) {
+      if (this.isAnnotationsStorageActive && options?.explicitConfirm) {
+        this.removePendingCanvasNote(this.commentsSessionId, editor.anchor);
+      }
+      return;
+    }
+    const confirmedEditor = editor.hasConflict
+      ? {...editor, hasConflict: false}
+      : editor;
+    this.removePendingCanvasNote(
+      this.commentsSessionId,
+      confirmedEditor.anchor,
+    );
+    if (!this.isCanvasAnchorActiveFn(confirmedEditor.anchor)) {
+      this.keepUnsavedCanvasNote(
+        this.commentsSessionId,
+        {
+          ...confirmedEditor,
+          saveError: 'Its mark is not on the timeline any more.',
+        },
+        /* reopen= */ false,
+      );
+      return;
+    }
+    this.saveCanvasNote(confirmedEditor, options?.keepOpenOnFailure ?? false);
   }
 
   private saveCanvasNote(
@@ -2887,16 +3005,18 @@ export class TraceViewerContainer
     reopenOnFailure: boolean,
   ): void {
     if (!this.isAnnotationsStorageActive) return;
+    const editRevision = ++this.nextCanvasNoteRevision;
     if (!this.isCanvasAnchorActiveFn(editor.anchor)) {
       this.keepUnsavedCanvasNote(
         this.commentsSessionId,
         {...editor, saveError: 'Its mark is not on the timeline any more.'},
         /* reopen= */ false,
+        editRevision,
       );
       return;
     }
     if (this.commentsStore.mode !== 'local') {
-      this.commitCanvasNoteToStore(editor, reopenOnFailure);
+      this.commitCanvasNoteToStore(editor, reopenOnFailure, editRevision);
       return;
     }
     const sessionId = this.commentsSessionId;
@@ -2906,8 +3026,14 @@ export class TraceViewerContainer
     if (conflict) {
       this.keepUnsavedCanvasNote(
         sessionId,
-        {...editor, shownThread: latest, saveError: conflict},
+        {
+          ...editor,
+          shownThread: latest,
+          saveError: conflict,
+          hasConflict: true,
+        },
         reopenOnFailure,
+        editRevision,
       );
       return;
     }
@@ -2927,8 +3053,9 @@ export class TraceViewerContainer
       }
       this.keepUnsavedCanvasNote(
         sessionId,
-        {...editor, saveError: undefined},
+        {...editor, saveError: undefined, hasConflict: false},
         reopenOnFailure,
+        editRevision,
       );
       return;
     }
@@ -2956,8 +3083,21 @@ export class TraceViewerContainer
     sessionId: string,
     editor: CanvasLabelEditorState,
     reopen: boolean,
+    revision = ++this.nextCanvasNoteRevision,
   ): void {
-    const unsaved = {...editor, saveFailed: true};
+    const existing = this.pendingCanvasNote(sessionId, editor.anchor);
+    if (existing && existing.revision > revision) {
+      return;
+    }
+    if (existing) this.discardUnsavedCanvasNote(existing);
+    // Conflict detection only needs the original note, not its replies.
+    const unsaved = {
+      ...editor,
+      saveFailed: true,
+      shownThread: editor.shownThread
+        ? {...editor.shownThread, replies: []}
+        : undefined,
+    };
     if (
       reopen &&
       !this.canvasLabelEditor &&
@@ -2968,7 +3108,7 @@ export class TraceViewerContainer
     } else {
       this.unsavedCanvasNotes = [
         ...this.unsavedCanvasNotes,
-        {sessionId, editor: unsaved},
+        {sessionId, editor: unsaved, revision},
       ];
     }
     this.cdRef.markForCheck();
@@ -2982,15 +3122,38 @@ export class TraceViewerContainer
   }
 
   protected isCanvasNoteAnchorActive(note: UnsavedCanvasNote): boolean {
-    return this.isCanvasAnchorActiveFn(note.editor.anchor);
+    return (
+      this.commentsSessionId === note.sessionId &&
+      this.canEditCanvasAnnotationLabels &&
+      this.isCanvasAnchorActiveFn(note.editor.anchor)
+    );
   }
 
   protected retryUnsavedCanvasNote(note: UnsavedCanvasNote): void {
+    if (this.isCanvasNoteAnchorActive(note) === false) return;
     this.discardUnsavedCanvasNote(note);
-    this.saveCanvasNote(note.editor, /* reopenOnFailure= */ false);
+    this.saveCanvasNote(
+      {...note.editor, hasConflict: false},
+      /* reopenOnFailure= */ false,
+    );
+  }
+
+  private removePendingCanvasNote(
+    sessionId: string,
+    anchor: CanvasLabelEditorState['anchor'],
+    maxRevision?: number,
+  ): void {
+    const pending = this.pendingCanvasNote(sessionId, anchor);
+    if (
+      pending &&
+      (maxRevision === undefined || pending.revision <= maxRevision)
+    ) {
+      this.discardUnsavedCanvasNote(pending);
+    }
   }
 
   protected discardUnsavedCanvasNote(note: UnsavedCanvasNote): void {
+    this.canvasNoteLimitMessage = '';
     this.unsavedCanvasNotes = this.unsavedCanvasNotes.filter((n) => n !== note);
   }
 
@@ -3014,6 +3177,13 @@ export class TraceViewerContainer
         if (finished) return;
         finished = true;
         queue.shift();
+        if (
+          this.canvasNoteLimitMessage &&
+          this.canvasNoteLimitReached() === false
+        ) {
+          this.canvasNoteLimitMessage = '';
+          this.cdRef.markForCheck();
+        }
         executeNext();
       };
       run(done);
@@ -3032,6 +3202,7 @@ export class TraceViewerContainer
   private commitCanvasNoteToStore(
     editor: CanvasLabelEditorState,
     reopenOnFailure: boolean,
+    editRevision: number,
   ): void {
     const sessionId = this.commentsSessionId;
     const sessionGen = this.commentsSessionGeneration;
@@ -3039,11 +3210,18 @@ export class TraceViewerContainer
       editor.anchor.kind === 'bookmark'
         ? `${sessionId}|b|${editor.anchor.timeUs}`
         : `${sessionId}|r|${editor.anchor.startUs}|${editor.anchor.endUs}`;
-    const keepNote = (saveError: string, shownThread = editor.shownThread) => {
+    const keepNote = (
+      saveError: string,
+      shownThread = editor.shownThread,
+      hasConflict = false,
+    ) => {
       this.keepUnsavedCanvasNote(
         sessionId,
-        {...editor, shownThread, saveError},
-        reopenOnFailure && this.commentsSessionGeneration === sessionGen,
+        {...editor, shownThread, saveError, hasConflict},
+        reopenOnFailure &&
+          this.commentsSessionGeneration === sessionGen &&
+          this.canvasNoteMutationQueues.get(queueKey)?.length === 1,
+        editRevision,
       );
     };
     this.enqueueCanvasNoteMutation(queueKey, (done) => {
@@ -3052,6 +3230,9 @@ export class TraceViewerContainer
         this.commentsSessionGeneration !== sessionGen ||
         this.commentsSessionId !== sessionId
       ) {
+        if (this.isContainerDestroyed === false) {
+          keepNote('The session changed before this note could be saved.');
+        }
         done();
         return;
       }
@@ -3083,7 +3264,7 @@ export class TraceViewerContainer
       const conflict = describeCanvasNoteConflict(effectiveShown, thread);
       if (conflict) {
         // From now on, `thread` is what the user knows to replace.
-        keepNote(conflict, thread);
+        keepNote(conflict, thread, /* hasConflict= */ true);
         done();
         return;
       }
@@ -3122,6 +3303,7 @@ export class TraceViewerContainer
             done();
             return;
           }
+          this.removePendingCanvasNote(sessionId, editor.anchor, editRevision);
           this.canvasNoteChainState.set(queueKey, {
             prior: editor.shownThread,
             saved,
@@ -3148,14 +3330,17 @@ export class TraceViewerContainer
             done();
             return;
           }
+          const isConflict =
+            err instanceof CommentsStoreError && err.code === 'conflict';
           keepNote(
             err instanceof CommentsStoreError
               ? err.message
               : 'Could not save note.',
+            editor.shownThread,
+            isConflict,
           );
           if (
-            err instanceof CommentsStoreError &&
-            err.code === 'conflict' &&
+            isConflict &&
             this.commentsSessionGeneration === sessionGen &&
             this.commentsSessionId === sessionId
           ) {
@@ -3192,7 +3377,10 @@ export class TraceViewerContainer
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      this.commitCanvasLabelEdit({keepOpenOnFailure: true});
+      this.commitCanvasLabelEdit({
+        keepOpenOnFailure: true,
+        explicitConfirm: true,
+      });
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -3498,14 +3686,17 @@ export class TraceViewerContainer
         this.commentsSnapshotStatus !== 'ready';
       this.invalidateCommentsLoad();
       this.clearUndoHistoryIfOutdated(event.previous);
-      this.cachedStoredThreads = event.current;
-      this.commentsSnapshotStatus = needsReload ? 'idle' : 'ready';
-      this.setOpenCommentCount(event.current.filter((c) => !c.resolved).length);
       if (needsReload) {
-        // The panel may lack threads, because the last load failed. A load that
-        // has not finished yet does not have this change.
+        // The panel may lack pre-existing threads because the last load failed
+        // or had not settled yet. Keep the previous overlay baseline intact
+        // until the reload reconciles all threads and syncs the open panel.
+        this.commentsSnapshotStatus = 'idle';
         this.loadThreadsFromStore(this.commentsSessionId);
+        return;
       }
+      this.cachedStoredThreads = event.current;
+      this.commentsSnapshotStatus = 'ready';
+      this.setOpenCommentCount(event.current.filter((c) => !c.resolved).length);
     }
     if (!this.useTraceViewerV2) return;
     if (!this.canSyncAnnotationsWithCanvas) {
@@ -3619,7 +3810,9 @@ export class TraceViewerContainer
     if (result.status === 'rolledBack') return;
     // The remaining snapshots do not have the changes of the other tab.
     const reconciledExternal =
-      changedByOtherTab || (result.status === 'saved' && result.reconciled);
+      changedByOtherTab ||
+      ((result.status === 'saved' || result.status === 'unsaved') &&
+        result.reconciled);
     if (reconciledExternal) this.traceUndoStack.clear();
     const nextThreads =
       result.status === 'saved' || result.status === 'unsaved'
@@ -3659,13 +3852,9 @@ export class TraceViewerContainer
   ):
     | {readonly status: 'unchanged' | 'rolledBack'}
     | {
-        readonly status: 'saved';
+        readonly status: 'saved' | 'unsaved';
         readonly threads: readonly CommentThread[];
         readonly reconciled: boolean;
-      }
-    | {
-        readonly status: 'unsaved';
-        readonly threads: readonly CommentThread[];
       } {
     if (
       !this.isAnnotationsStorageActive ||
@@ -3689,8 +3878,19 @@ export class TraceViewerContainer
           reconciled: result.reconciled,
         };
       }
-      if (result?.status === 'staged' || result?.status === 'merge_blocked') {
-        return {status: 'unsaved', threads: result.threads};
+      if (result?.status === 'staged') {
+        return {
+          status: 'unsaved',
+          threads: result.threads,
+          reconciled: result.reconciled,
+        };
+      }
+      if (result?.status === 'merge_blocked') {
+        return {
+          status: 'unsaved',
+          threads: result.threads,
+          reconciled: false,
+        };
       }
       this.commentsPanel.applyExternalThreads(
         this.commentsPanel.currentThreads(),
@@ -3976,6 +4176,7 @@ export class TraceViewerContainer
         this.commentsSnapshotStatus = 'ready';
         this.syncCanvasUndoRedoMode();
         if (this.commentsStore.mode === 'remote') {
+          this.commentsPanel?.syncLoadedSnapshot(sessionId, snapshot);
           this.setOpenCommentCount(
             snapshot.threads.filter((c) => !c.resolved).length,
           );
@@ -4399,6 +4600,7 @@ export class TraceViewerContainer
     this.isContainerDestroyed = true;
     this.invalidateCommentsLoad();
     clearTimeout(this.tourButtonPulseTimer);
+    this.clearColdMiniGraphLoadingTimer();
     this.clearCanvasLabelEditorFocusTimer();
     this.canvasLabelEditor = null;
     this.canvasContainerResizeObserver?.disconnect();
@@ -4633,6 +4835,7 @@ export class TraceViewerContainer
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
     ) {
       if (changes['commentsSessionId']) {
+        this.canvasNoteLimitMessage = '';
         this.commentsSessionGeneration += 1;
         // Local uploads clear the session after replacing the canvas and may
         // not send another loading status to enable canvas edits.
@@ -5465,6 +5668,18 @@ export class TraceViewerContainer
     ) {
       return;
     }
+    if (this.canvasLabelEditor) {
+      this.commitCanvasLabelEdit();
+      if (this.canvasLabelEditor) return;
+    }
+    if (this.canvasNoteLimitReached()) {
+      this.canvasNoteLimitMessage = this.unsavedCanvasNote
+        ? 'Unsaved note limit reached. Retry or discard a note before editing. Export a copy first if needed.'
+        : 'Pending note limit reached. Wait for saves or return to a session with unsaved notes to retry, export or discard them.';
+      this.cdRef.markForCheck();
+      return;
+    }
+    this.canvasNoteLimitMessage = '';
     const d = e.detail;
     const anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor =
       d.kind === 'time_range'
@@ -5483,15 +5698,23 @@ export class TraceViewerContainer
     );
     const topPx = Math.max(4, offsetTop + (d.screenY ?? 24) - 4);
     this.clearCanvasLabelEditorFocusTimer();
+    const pending = this.pendingCanvasNote(this.commentsSessionId, anchor);
+    const hasConflict = pending?.editor.hasConflict === true;
     this.canvasLabelEditor = {
       anchor,
       leftPx: Math.round(leftPx),
       topPx: Math.round(topPx),
-      text: d.label ?? '',
-      shownThread: findCanvasNoteThread(
-        this.getCurrentAnnotationThreads(),
-        anchor,
-      ),
+      text: pending?.editor.text ?? d.label ?? '',
+      shownThread: pending
+        ? pending.editor.shownThread
+        : findCanvasNoteThread(this.getCurrentAnnotationThreads(), anchor),
+      ...(hasConflict
+        ? {
+            saveFailed: true,
+            saveError: pending.editor.saveError,
+            hasConflict: true,
+          }
+        : {}),
     };
     this.cdRef.markForCheck();
     this.canvasLabelEditorFocusTimer = setTimeout(() => {
@@ -6107,9 +6330,13 @@ export class TraceViewerContainer
     // Read before blurring: `el.blur()` triggers `(blur)` -> commit (one retry)
     // and may reopen the editor with `saveFailed`, which must not be dismissed
     // by this same click.
-    const dismissFailedEditor = this.canvasLabelEditor?.saveFailed === true;
-    if (dismissFailedEditor) {
+    const failedEditor = this.canvasLabelEditor;
+    if (
+      failedEditor?.saveFailed &&
+      failedEditor.text.length <= MAX_COMMENT_BODY_LENGTH
+    ) {
       this.cancelCanvasLabelEdit();
+      this.keepUnsavedCanvasNote(this.commentsSessionId, failedEditor, false);
     }
     const el = document.activeElement;
     if (

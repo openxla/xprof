@@ -90,12 +90,17 @@ export class KernelStatsTable implements OnChanges, OnInit {
   }
 
   drawTable() {
-    if (!this.table || !this.kernelStatsData) {
+    if (!this.table) {
+      return;
+    }
+    if (!this.kernelStatsData) {
+      this.table.clearChart?.();
       return;
     }
 
     const dataView = this.getDataView();
     if (!dataView) {
+      this.table.clearChart?.();
       return;
     }
 
@@ -209,22 +214,22 @@ export class KernelStatsTable implements OnChanges, OnInit {
       return null;
     }
 
-    const filters = [];
+    const filters: google.visualization.DataTableCellFilter[] = [];
     if (this.filterKernelName.trim() && this.columns.kernelName >= 0) {
       const filter = this.filterKernelName.trim().toLowerCase();
       filters.push({
         'column': this.columns.kernelName,
-        'test': (value: string) => value.toLowerCase().indexOf(filter) >= 0,
-        // tslint:disable-next-line:no-any
-      } as any);
+        'test': (value: unknown) =>
+          value != null && String(value).toLowerCase().includes(filter),
+      });
     }
     if (this.filterOpName.trim() && this.columns.opName >= 0) {
       const filter = this.filterOpName.trim().toLowerCase();
       filters.push({
         'column': this.columns.opName,
-        'test': (value: string) => value.toLowerCase().indexOf(filter) >= 0,
-        // tslint:disable-next-line:no-any
-      } as any);
+        'test': (value: unknown) =>
+          value != null && String(value).toLowerCase().includes(filter),
+      });
     }
 
     if (filters.length > 0) {

@@ -9,6 +9,11 @@ import {ActivatedRoute, Params} from '@angular/router';
 import {Store} from '@ngrx/store';
 import {DataRequestType} from 'org_xprof/frontend/app/common/constants/enums';
 import {
+  createSessionIdResolver,
+  getSessionIdFromParams,
+  resolveHostFromParams,
+} from 'org_xprof/frontend/app/common/utils/utils';
+import {
   setCurrentToolStateAction,
   setDataRequestStateAction,
 } from 'org_xprof/frontend/app/store/actions';
@@ -36,21 +41,40 @@ export class KernelStatsAdapter implements OnDestroy {
   private readonly store: Store<{}> = inject(Store);
 
   constructor() {
+    const resolveSessionId = createSessionIdResolver();
+    let lastRouteParams: Params | undefined;
     combineLatest([this.route.params, this.route.queryParams])
       .pipe(takeUntil(this.destroyed))
       .subscribe(([params, queryParams]) => {
         if (queryParams['tag'] && queryParams['tag'] !== this.tool) {
           return;
         }
-        this.processQuery({...params, ...queryParams});
+        const prevSessionId = this.sessionId;
+        this.sessionId = resolveSessionId(params, queryParams, this.sessionId);
+        const routeParamsChanged = params !== lastRouteParams;
+        lastRouteParams = params;
+        const routeSessionId = getSessionIdFromParams(params);
+        const effectiveQueryParams: Params =
+          queryParams['host'] === undefined &&
+          routeParamsChanged &&
+          params['host'] !== undefined &&
+          (!routeSessionId || routeSessionId === this.sessionId)
+            ? {...queryParams, 'host': params['host']}
+            : queryParams;
+        this.processQuery(effectiveQueryParams, prevSessionId);
         this.update();
       });
     this.store.dispatch(setCurrentToolStateAction({currentTool: this.tool}));
   }
 
-  processQuery(params: Params) {
-    this.sessionId = params['run'] || params['sessionId'] || this.sessionId;
-    this.host = params['host'] || this.host;
+  processQuery(params: Params, prevSessionId = this.sessionId) {
+    this.sessionId = getSessionIdFromParams(undefined, params, this.sessionId);
+    this.host = resolveHostFromParams(
+      params,
+      prevSessionId,
+      this.sessionId,
+      this.host,
+    );
   }
 
   update() {

@@ -481,10 +481,13 @@ EM_BOOL HandleMouseLeave(int, const EmscriptenMouseEvent* event, void*) {
   }
   // Clear stale hover position when no mouse button is held so keyboard
   // shortcuts (such as 'B' for bookmarks) do not act on the exit coordinates
-  // after leaving the canvas, while preserving active drags off-canvas.
+  // after leaving the canvas, while preserving active drags off-canvas. Also
+  // reconcile any mouse buttons whose release was missed before leaving.
   if (event->buttons == 0) {
     Scheduler::Instance().RequestRedraw();
-    ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    ReconcileReleasedMouseButtons(event->buttons, io);
   }
   return EM_FALSE;
 }

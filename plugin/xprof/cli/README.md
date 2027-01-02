@@ -74,7 +74,3 @@ On modern accelerators, multiple execution planes (e.g., MXU compute kernels, DM
 
 Disjoint Interval Union uses a sweep-line algorithm to merge all active `[start, end]` intervals across hardware XPlanes into non-overlapping disjoint intervals, reporting the exact active hardware compute time without double-counting or idle gap padding.
 
-## LLO (Low Level Operator) Analysis
-
-For detailed instructions on extracting, loading, and querying LLO events, see the [LLO Analysis Documentation](internal/google/LLO_ANALYSIS_README.md).
-

@@ -3833,7 +3833,8 @@ Timeline::MonotonicZoomGpuResult Timeline::TryDrawMonotonicZoomMipChunksGpu(
                        /*is_dynamic=*/true));
 
   HoveredTileState hovered;
-  absl::InlinedVector<int, 16> multi_selected_overlays;
+  std::vector<int>& multi_selected_overlays = mip_outline_scratch_;
+  multi_selected_overlays.clear();
   const bool can_outline_multi_selected = CanOutlineMultiSelectedEvents(tr);
   if (row.row_hovered_y || can_outline_multi_selected) {
     for (const ZoomMipChunkSlice& s : slices) {
@@ -4016,7 +4017,8 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
     }
   }
 
-  absl::InlinedVector<int, 16> multi_selected_overlays;
+  std::vector<int>& multi_selected_overlays = mip_outline_scratch_;
+  multi_selected_overlays.clear();
   const bool can_outline_multi_selected =
       CanOutlineMultiSelectedEvents(request);
   if (first_inst != UINT32_MAX && batch_instance_count > 0) {

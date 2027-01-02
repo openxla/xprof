@@ -293,7 +293,7 @@ TEST(DeviceOpMetricsDbBuilderTest, EnterOpHandlesGPUFields) {
   EXPECT_EQ(metrics.bytes_accessed(), 400);  // 200 * 2
   EXPECT_EQ(metrics.model_flops(),
             200);  // 100 * 2 (DeviceFlops fallback/match)
-  EXPECT_EQ(metrics.dma_stall_ps(), 1000);  // 500 * 2
+  EXPECT_EQ(metrics.dma_stall_ps(), 500);
   ASSERT_EQ(metrics.memory_accessed_breakdown_size(), 1);
   EXPECT_EQ(metrics.memory_accessed_breakdown(0).bytes_accessed(),
             100);  // 50 * 2
@@ -475,6 +475,42 @@ TEST(DeviceOpMetricsDbBuilderTest, EnterOpAccumulatesVddEnergy) {
   EXPECT_FALSE(other_metrics.has_vdd_energy_j());
 }
 
+TEST(DeviceOpMetricsDbBuilderTest, EnterOpAccumulatesDmaStallPs) {
+  OpMetricsDb db;
+  DeviceOpMetricsDbBuilder builder(&db);
+  DeviceOpMetricsDbBuilder::OpIdentifier op_id = {
+      .program_id = 123,
+      .name = "op_a",
+  };
+
+  builder.EnterOp(op_id, DeviceOpMetricsDbBuilder::OpData{.occurrences = 1,
+                                                          .dma_stall_ps = 100});
+  builder.EnterOp(op_id, DeviceOpMetricsDbBuilder::OpData{.occurrences = 5,
+                                                          .dma_stall_ps = 350});
+  builder.EnterOp(op_id, DeviceOpMetricsDbBuilder::OpData{.occurrences = 4,
+                                                          .dma_stall_ps = 0});
+
+  ASSERT_EQ(db.metrics_db_size(), 1);
+  EXPECT_EQ(db.metrics_db(0).occurrences(), 10);
+  EXPECT_EQ(db.metrics_db(0).dma_stall_ps(), 450);
+}
+
+TEST(DeviceOpMetricsDbBuilderTest, EnterOpWithZeroDmaStallPsLeavesZero) {
+  OpMetricsDb db;
+  DeviceOpMetricsDbBuilder builder(&db);
+  DeviceOpMetricsDbBuilder::OpIdentifier op_id = {
+      .program_id = 123,
+      .name = "op_b",
+  };
+
+  builder.EnterOp(op_id, DeviceOpMetricsDbBuilder::OpData{.occurrences = 3,
+                                                          .dma_stall_ps = 0});
+
+  ASSERT_EQ(db.metrics_db_size(), 1);
+  EXPECT_EQ(db.metrics_db(0).occurrences(), 3);
+  EXPECT_EQ(db.metrics_db(0).dma_stall_ps(), 0);
+}
+
 TEST(DeviceFlatOpMetricsDbBuilderTest, EnterOpAccumulatesBasicMetrics) {
   FlatOpMetricsDb db;
   DeviceFlatOpMetricsDbBuilder builder(&db);
@@ -623,6 +659,42 @@ TEST(DeviceFlatOpMetricsDbBuilderTest,
 
   ASSERT_NE(resolved_mem2, nullptr);
   EXPECT_EQ(resolved_mem2->bytes_accessed(), 200);
+}
+
+TEST(DeviceFlatOpMetricsDbBuilderTest, EnterOpAccumulatesDmaStallPs) {
+  FlatOpMetricsDb db;
+  DeviceFlatOpMetricsDbBuilder builder(&db);
+  DeviceFlatOpMetricsDbBuilder::OpIdentifier op_id = {
+      .program_id = 123,
+      .name = "op_a",
+  };
+
+  builder.EnterOp(op_id, DeviceFlatOpMetricsDbBuilder::OpData{
+                             .occurrences = 1, .dma_stall_ps = 100});
+  builder.EnterOp(op_id, DeviceFlatOpMetricsDbBuilder::OpData{
+                             .occurrences = 5, .dma_stall_ps = 350});
+  builder.EnterOp(op_id, DeviceFlatOpMetricsDbBuilder::OpData{
+                             .occurrences = 4, .dma_stall_ps = 0});
+
+  ASSERT_EQ(db.op_instances_size(), 1);
+  EXPECT_EQ(db.op_instances(0).occurrences(), 10);
+  EXPECT_EQ(db.op_instances(0).dma_stall_ps(), 450);
+}
+
+TEST(DeviceFlatOpMetricsDbBuilderTest, EnterOpWithZeroDmaStallPsLeavesZero) {
+  FlatOpMetricsDb db;
+  DeviceFlatOpMetricsDbBuilder builder(&db);
+  DeviceFlatOpMetricsDbBuilder::OpIdentifier op_id = {
+      .program_id = 123,
+      .name = "op_b",
+  };
+
+  builder.EnterOp(op_id, DeviceFlatOpMetricsDbBuilder::OpData{
+                             .occurrences = 3, .dma_stall_ps = 0});
+
+  ASSERT_EQ(db.op_instances_size(), 1);
+  EXPECT_EQ(db.op_instances(0).occurrences(), 3);
+  EXPECT_EQ(db.op_instances(0).dma_stall_ps(), 0);
 }
 
 TEST(HostOpMetricsDbBuilderTest, EnterOpAccumulatesTimings) {

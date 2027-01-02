@@ -1819,14 +1819,14 @@ class Timeline {
   virtual void Zoom(float zoom_factor);
 
   void set_mouse_mode(MouseMode mode) {
-    // End an active drag whenever switching into or out of zoom mode so a pan
-    // drag never turns into a zoom drag (or vice versa) mid-gesture.
-    const bool crosses_zoom_mode =
-        (mode == MouseMode::kZoom || mouse_mode_ == MouseMode::kZoom) &&
+    // End an active drag (other than a time-range edge resize) whenever the
+    // mouse mode changes so a pan, zoom, or timing drag never turns into a
+    // different gesture mid-drag.
+    const bool has_cancelable_drag =
         is_dragging_ && !time_range_resizing_state_.has_value();
     if (mode != mouse_mode_ &&
-        (is_selecting_ || cleared_multi_selection_on_press_ ||
-         crosses_zoom_mode)) {
+        (has_cancelable_drag || is_selecting_ ||
+         cleared_multi_selection_on_press_)) {
       CancelActiveMouseInteraction();
     }
     mouse_mode_ = mode;
@@ -2235,7 +2235,7 @@ class Timeline {
   size_t dynamic_scratch_total_capacity_for_test() const {
     return dynamic_raw_scratch_.capacity() +
            dynamic_instant_scratch_.capacity() +
-           dynamic_text_scratch_.capacity();
+           dynamic_text_scratch_.capacity() + mip_outline_scratch_.capacity();
   }
   uint32_t dynamic_raw_flame_instance_color_for_test(size_t index) const {
     return dynamic_raw_scratch_.at(index).color;
@@ -4095,6 +4095,8 @@ class Timeline {
   std::vector<CachedGpuFlameInstance> dynamic_raw_scratch_;
   std::vector<int> dynamic_instant_scratch_;
   std::vector<int> dynamic_text_scratch_;
+  // One row of selected event indices, shared by zoom and regular MIP tiles.
+  std::vector<int> mip_outline_scratch_;
   std::vector<GpuFlameBatch> emitted_gpu_flame_batches_;
   size_t uploaded_gpu_flame_instances_count_ = 0;
   bool gpu_static_buffer_synced_ = false;

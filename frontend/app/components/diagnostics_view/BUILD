@@ -26,6 +26,6 @@ sass_binary(
     # stack = False,
     sourcemap = False,
     deps = [
-        "@org_xprof//frontend/app/styles:common",
+        "@org_xprof//frontend/app/styles:callout",
     ],
 )

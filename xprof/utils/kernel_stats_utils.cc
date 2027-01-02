@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -163,12 +164,12 @@ bool KernelReportLessThanComparator::operator()(const KernelReport& lhs,
   // clang-format off
   auto lhs_tuple = std::make_tuple(
       lhs.name(),
-      lhs.grid_dim(0),
-      lhs.grid_dim(1),
-      lhs.grid_dim(2),
-      lhs.block_dim(0),
-      lhs.block_dim(1),
-      lhs.block_dim(2),
+      KernelGridDim(lhs, 0),
+      KernelGridDim(lhs, 1),
+      KernelGridDim(lhs, 2),
+      KernelBlockDim(lhs, 0),
+      KernelBlockDim(lhs, 1),
+      KernelBlockDim(lhs, 2),
       lhs.registers_per_thread(),
       lhs.static_shmem_bytes(),
       lhs.dynamic_shmem_bytes(),
@@ -178,12 +179,12 @@ bool KernelReportLessThanComparator::operator()(const KernelReport& lhs,
 
   auto rhs_tuple = std::make_tuple(
       rhs.name(),
-      rhs.grid_dim(0),
-      rhs.grid_dim(1),
-      rhs.grid_dim(2),
-      rhs.block_dim(0),
-      rhs.block_dim(1),
-      rhs.block_dim(2),
+      KernelGridDim(rhs, 0),
+      KernelGridDim(rhs, 1),
+      KernelGridDim(rhs, 2),
+      KernelBlockDim(rhs, 0),
+      KernelBlockDim(rhs, 1),
+      KernelBlockDim(rhs, 2),
       rhs.registers_per_thread(),
       rhs.static_shmem_bytes(),
       rhs.dynamic_shmem_bytes(),
@@ -203,40 +204,18 @@ bool KernelReportEqualToComparator::operator()(const KernelReport& lhs,
   return (
       lhs.is_kernel_using_tensor_core() == rhs.is_kernel_using_tensor_core() &&
       lhs.is_op_tensor_core_eligible() == rhs.is_op_tensor_core_eligible() &&
-      lhs.block_dim(0) == rhs.block_dim(0) &&
-      lhs.block_dim(1) == rhs.block_dim(1) &&
-      lhs.block_dim(2) == rhs.block_dim(2) &&
-      lhs.grid_dim(0) == rhs.grid_dim(0) &&
-      lhs.grid_dim(1) == rhs.grid_dim(1) &&
-      lhs.grid_dim(2) == rhs.grid_dim(2) &&
+      KernelBlockDim(lhs, 0) == KernelBlockDim(rhs, 0) &&
+      KernelBlockDim(lhs, 1) == KernelBlockDim(rhs, 1) &&
+      KernelBlockDim(lhs, 2) == KernelBlockDim(rhs, 2) &&
+      KernelGridDim(lhs, 0) == KernelGridDim(rhs, 0) &&
+      KernelGridDim(lhs, 1) == KernelGridDim(rhs, 1) &&
+      KernelGridDim(lhs, 2) == KernelGridDim(rhs, 2) &&
       lhs.registers_per_thread() == rhs.registers_per_thread() &&
       lhs.static_shmem_bytes() == rhs.static_shmem_bytes() &&
       lhs.dynamic_shmem_bytes() == rhs.dynamic_shmem_bytes() &&
       lhs.name() == rhs.name() &&
       lhs.op_name() == rhs.op_name());
   // clang-format on
-}
-
-void SortAndKeepTopKDurationKernelReportsInDb(KernelStatsDb* kernel_stats_db) {
-  auto comp = [](const KernelReport& lhs, const KernelReport& rhs) {
-    return lhs.total_duration_ns() > rhs.total_duration_ns() ||
-           (lhs.total_duration_ns() == rhs.total_duration_ns() &&
-            KernelReportLessThanComparator()(lhs, rhs));
-  };
-
-  // Sort and keep at most <kMaxNumOfKernels> kernel reports.
-  if (kernel_stats_db->reports_size() > kMaxNumOfKernels) {
-    std::partial_sort(
-        kernel_stats_db->mutable_reports()->begin(),
-        kernel_stats_db->mutable_reports()->begin() + kMaxNumOfKernels,
-        kernel_stats_db->mutable_reports()->end(), comp);
-    kernel_stats_db->mutable_reports()->erase(
-        kernel_stats_db->mutable_reports()->begin() + kMaxNumOfKernels,
-        kernel_stats_db->mutable_reports()->end());
-  } else {
-    std::sort(kernel_stats_db->mutable_reports()->begin(),
-              kernel_stats_db->mutable_reports()->end(), comp);
-  }
 }
 
 void CopyTopKDurationKernelReportsToDb(const KernelReportMap& reports,
@@ -272,8 +251,9 @@ void CopyTopKDurationKernelReportsToDb(const KernelReportMap& reports,
     KernelReport* report = dst->add_reports();
     *report = *kernels_to_sort[i].first;
     const KernelReportValue& kernel_value = *kernels_to_sort[i].second;
-    // Set value using KernelReportValue.
-    report->set_occurrences(kernel_value.occurrences);
+    // Set value using KernelReportValue, clamping occurrences to uint32 max.
+    report->set_occurrences(static_cast<uint32_t>(std::min<uint64_t>(
+        kernel_value.occurrences, std::numeric_limits<uint32_t>::max())));
     report->set_min_duration_ns(kernel_value.min_duration_ns);
     report->set_max_duration_ns(kernel_value.max_duration_ns);
     report->set_total_duration_ns(kernel_value.total_duration_ns);

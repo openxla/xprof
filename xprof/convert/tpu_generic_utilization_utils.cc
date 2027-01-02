@@ -1,6 +1,7 @@
 #include "xprof/convert/tpu_generic_utilization_utils.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,6 +29,7 @@ constexpr absl::string_view kCycles = "cycles";
 constexpr absl::string_view kBytes = "bytes";
 constexpr absl::string_view kPercent = "percent";
 
+// Always emits a row; ICI keeps rows whenever cycles > 0, even when 0/0.
 void AddUtilization(const TpuCounterUtil& counters, uint64_t node_id,
                     absl::string_view metric, double achieved, double peak,
                     absl::string_view unit, UtilizationCounters* utilization) {
@@ -36,6 +38,15 @@ void AddUtilization(const TpuCounterUtil& counters, uint64_t node_id,
   utilization->correlation_id = counters.correlation_id();
   utilization->metrics.push_back(UtilizationMetrics{
       node_id, std::string(metric), achieved, peak, std::string(unit)});
+}
+
+// Emits a row unless peak <= 0.0 and achieved <= 0.0 (skips idle 0/0 rows).
+void AddUtilizationIfNonIdle(const TpuCounterUtil& counters, uint64_t node_id,
+                             absl::string_view metric, double achieved,
+                             double peak, absl::string_view unit,
+                             UtilizationCounters* utilization) {
+  if (peak <= 0.0 && achieved <= 0.0) return;
+  AddUtilization(counters, node_id, metric, achieved, peak, unit, utilization);
 }
 
 }  // namespace
@@ -79,12 +90,14 @@ void ComputeTpuGenericTcUnitUtilization(
       counters.GetValue(TPUV7X_PWRMGR_COUNTER_ADDR(LDIDT_DROOP_CLOCKS_SKIPPED));
 
   if (!is_tpu6e) {
-    AddUtilization(counters, core, "Clocks Skipped", clocks_skipped, cycles,
-                   kCycles, utilization);
-    AddUtilization(counters, core, "Ext Throttle Clocks Skipped",
-                   ext_throttle_clocks_skipped, cycles, kCycles, utilization);
-    AddUtilization(counters, core, "LDIDT Droop Clocks Skipped",
-                   ldidt_droop_clocks_skipped, cycles, kCycles, utilization);
+    AddUtilizationIfNonIdle(counters, core, "Clocks Skipped", clocks_skipped,
+                            cycles, kCycles, utilization);
+    AddUtilizationIfNonIdle(counters, core, "Ext Throttle Clocks Skipped",
+                            ext_throttle_clocks_skipped, cycles, kCycles,
+                            utilization);
+    AddUtilizationIfNonIdle(counters, core, "LDIDT Droop Clocks Skipped",
+                            ldidt_droop_clocks_skipped, cycles, kCycles,
+                            utilization);
   }
 
   utilization->cs_cycles += cycles;
@@ -92,7 +105,7 @@ void ComputeTpuGenericTcUnitUtilization(
   // Scalar Unit.
   // This assumes that all scalar instructions take one cycle, which may be
   // incorrect.
-  AddUtilization(
+  AddUtilizationIfNonIdle(
       counters, core, "Scalar Unit",
       COUNTER(SCALAR_ALU_INSTRUCTION_0) + COUNTER(SCALAR_ALU_INSTRUCTION_1),
       cycles * 2, kInstructions, utilization);
@@ -105,8 +118,9 @@ void ComputeTpuGenericTcUnitUtilization(
       COUNTER(VECTOR_ALU_INSTRUCTION_0) + COUNTER(VECTOR_ALU_INSTRUCTION_1) +
       COUNTER(VECTOR_ALU_INSTRUCTION_2) + COUNTER(VECTOR_ALU_INSTRUCTION_3);
   utilization->num_vpu_inst_issued += num_vpu_inst_issued;
-  AddUtilization(counters, core, "Vector ALUs", num_vpu_inst_issued,
-                 cycles * kVectorALUsPerCore, kInstructions, utilization);
+  AddUtilizationIfNonIdle(counters, core, "Vector ALUs", num_vpu_inst_issued,
+                          cycles * kVectorALUsPerCore, kInstructions,
+                          utilization);
 
   // VPU Utilization
   uint64_t vpu_ops =
@@ -120,26 +134,29 @@ void ComputeTpuGenericTcUnitUtilization(
       COUNTER(VPU_VALU_INT_OPS_2) + COUNTER(VPU_VALU_INT_OPS_3) +
       COUNTER(VPU_VALU_FMAC_OPS_0) + COUNTER(VPU_VALU_FMAC_OPS_1) +
       COUNTER(VPU_VALU_FMAC_OPS_2) + COUNTER(VPU_VALU_FMAC_OPS_3);
-  AddUtilization(counters, core, "VPU Utilization", vpu_ops,
-                 cycles * kVectorALUsPerCore, kInstructions, utilization);
+  AddUtilizationIfNonIdle(counters, core, "VPU Utilization", vpu_ops,
+                          cycles * kVectorALUsPerCore, kInstructions,
+                          utilization);
 
   // Loads and stores take one cycle.
-  AddUtilization(counters, core, "Vmem Stores", COUNTER(VST_INSTRUCTION),
-                 cycles, kInstructions, utilization);
-  AddUtilization(counters, core, "Vmem Loads",
-                 COUNTER(VLD_INSTRUCTION_0) + COUNTER(VLD_INSTRUCTION_1),
-                 cycles * 2, kInstructions, utilization);
+  AddUtilizationIfNonIdle(counters, core, "Vmem Stores",
+                          COUNTER(VST_INSTRUCTION), cycles, kInstructions,
+                          utilization);
+  AddUtilizationIfNonIdle(
+      counters, core, "Vmem Loads",
+      COUNTER(VLD_INSTRUCTION_0) + COUNTER(VLD_INSTRUCTION_1), cycles * 2,
+      kInstructions, utilization);
 
   // Multiply Unit.
-  AddUtilization(counters, core, "No MXU Busy", COUNTER(MXU_BUSY_0), cycles,
-                 kCycles, utilization);
-  AddUtilization(counters, core, "1 MXU Busy", COUNTER(MXU_BUSY_1), cycles,
-                 kCycles, utilization);
-  AddUtilization(counters, core, "2 MXU Busy", COUNTER(MXU_BUSY_2), cycles,
-                 kCycles, utilization);
-  AddUtilization(counters, core, "Avg MXU Busy",
-                 0.5 * COUNTER(MXU_BUSY_1) + COUNTER(MXU_BUSY_2), cycles,
-                 kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "No MXU Busy", COUNTER(MXU_BUSY_0),
+                          cycles, kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "1 MXU Busy", COUNTER(MXU_BUSY_1),
+                          cycles, kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "2 MXU Busy", COUNTER(MXU_BUSY_2),
+                          cycles, kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "Avg MXU Busy",
+                          0.5 * COUNTER(MXU_BUSY_1) + COUNTER(MXU_BUSY_2),
+                          cycles, kCycles, utilization);
 
   constexpr uint64_t kCpiMxuLmrI4 = 2;
   constexpr uint64_t kCpiMxuLmrI8 = 2;
@@ -184,21 +201,23 @@ void ComputeTpuGenericTcUnitUtilization(
     utilization->num_mxu_busy_cycles +=
         COMPUTE_TPUV6E_MXU_CYCLES(0) + COMPUTE_TPUV6E_MXU_CYCLES(1);
 
-    AddUtilization(counters, core, "MXU0", COMPUTE_TPUV6E_MXU_CYCLES(0), cycles,
-                   kCycles, utilization);
-    AddUtilization(counters, core, "MXU1", COMPUTE_TPUV6E_MXU_CYCLES(1), cycles,
-                   kCycles, utilization);
+    AddUtilizationIfNonIdle(counters, core, "MXU0",
+                            COMPUTE_TPUV6E_MXU_CYCLES(0), cycles, kCycles,
+                            utilization);
+    AddUtilizationIfNonIdle(counters, core, "MXU1",
+                            COMPUTE_TPUV6E_MXU_CYCLES(1), cycles, kCycles,
+                            utilization);
 
-    AddUtilization(
+    AddUtilizationIfNonIdle(
         counters, core, "MXU BF16",
         COMPUTE_TPUV6E_MXU_BF16_CYCLES(0) + COMPUTE_TPUV6E_MXU_BF16_CYCLES(1),
         cycles * kNumMxuPerTC, kCycles, utilization);
 
-    AddUtilization(
+    AddUtilizationIfNonIdle(
         counters, core, "MXU I8",
         COMPUTE_TPUV6E_MXU_I8_CYCLES(0) + COMPUTE_TPUV6E_MXU_I8_CYCLES(1),
         cycles * kNumMxuPerTC, kCycles, utilization);
-    AddUtilization(
+    AddUtilizationIfNonIdle(
         counters, core, "MXU I4",
         COMPUTE_TPUV6E_MXU_I4_CYCLES(0) + COMPUTE_TPUV6E_MXU_I4_CYCLES(1),
         cycles * kNumMxuPerTC, kCycles, utilization);
@@ -232,20 +251,22 @@ void ComputeTpuGenericTcUnitUtilization(
     utilization->num_mxu_busy_cycles +=
         COMPUTE_TPUV7X_MXU_CYCLES(0) + COMPUTE_TPUV7X_MXU_CYCLES(1);
 
-    AddUtilization(counters, core, "MXU0", COMPUTE_TPUV7X_MXU_CYCLES(0), cycles,
-                   kCycles, utilization);
-    AddUtilization(counters, core, "MXU1", COMPUTE_TPUV7X_MXU_CYCLES(1), cycles,
-                   kCycles, utilization);
+    AddUtilizationIfNonIdle(counters, core, "MXU0",
+                            COMPUTE_TPUV7X_MXU_CYCLES(0), cycles, kCycles,
+                            utilization);
+    AddUtilizationIfNonIdle(counters, core, "MXU1",
+                            COMPUTE_TPUV7X_MXU_CYCLES(1), cycles, kCycles,
+                            utilization);
 
-    AddUtilization(
+    AddUtilizationIfNonIdle(
         counters, core, "MXU BF16",
         COMPUTE_TPUV7X_MXU_BF16_CYCLES(0) + COMPUTE_TPUV7X_MXU_BF16_CYCLES(1),
         cycles * kNumMxuPerTC, kCycles, utilization);
 
-    AddUtilization(counters, core, "MXU E4M3 + E5M2",
-                   COMPUTE_TPUV7X_MXU_E5M2_E4M3_CYCLES(0) +
-                       COMPUTE_TPUV7X_MXU_E5M2_E4M3_CYCLES(1),
-                   cycles * kNumMxuPerTC, kCycles, utilization);
+    AddUtilizationIfNonIdle(counters, core, "MXU E4M3 + E5M2",
+                            COMPUTE_TPUV7X_MXU_E5M2_E4M3_CYCLES(0) +
+                                COMPUTE_TPUV7X_MXU_E5M2_E4M3_CYCLES(1),
+                            cycles * kNumMxuPerTC, kCycles, utilization);
 
 #undef GET_TPUV7X_COUNTER
 #undef COMPUTE_TPUV7X_MXU_INSTRUCTIONS
@@ -257,34 +278,37 @@ void ComputeTpuGenericTcUnitUtilization(
   const uint64_t matpush_cycles =
       COUNTER(MATPUSH_CYCLES_MXU_0) + COUNTER(MATPUSH_CYCLES_MXU_1);
   if (cycles > 0) {
-    AddUtilization(counters, core, "MXU matpush", matpush_cycles,
-                   cycles * kNumMxuPerTC, kCycles, utilization);
+    AddUtilizationIfNonIdle(counters, core, "MXU matpush", matpush_cycles,
+                            cycles * kNumMxuPerTC, kCycles, utilization);
   }
 
   // Cross Lane Unit. (XLU)
-  AddUtilization(counters, core, "No XLU Busy", COUNTER(XLU_BUSY_0), cycles,
-                 kCycles, utilization);
-  AddUtilization(counters, core, "1 XLU Busy", COUNTER(XLU_BUSY_1), cycles,
-                 kCycles, utilization);
-  AddUtilization(counters, core, "2 XLUs Busy", COUNTER(XLU_BUSY_2), cycles,
-                 kCycles, utilization);
-  AddUtilization(counters, core, "Avg XLU Busy",
-                 0.5 * COUNTER(XLU_BUSY_1) + COUNTER(XLU_BUSY_2), cycles,
-                 kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "No XLU Busy", COUNTER(XLU_BUSY_0),
+                          cycles, kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "1 XLU Busy", COUNTER(XLU_BUSY_1),
+                          cycles, kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "2 XLUs Busy", COUNTER(XLU_BUSY_2),
+                          cycles, kCycles, utilization);
+  AddUtilizationIfNonIdle(counters, core, "Avg XLU Busy",
+                          0.5 * COUNTER(XLU_BUSY_1) + COUNTER(XLU_BUSY_2),
+                          cycles, kCycles, utilization);
   const int cycles_per_xlu_instruction = options.cycles_per_xlu_instruction;
-  // TODO(b/271325351): Double check if "PACKED_XLU_N" should be included here.
-  AddUtilization(
-      counters, core, "XLU0",
-      COUNTER(PACKED_XLU_0) + COUNTER(ROTATE_PERMUTE_INSTRUCTION_XLU_0) +
-          COUNTER(ROTATE_PERMUTE_SET_INSTRUCTION_XLU_0) +
-          COUNTER(TRANSPOSE_XLU_0),
-      cycles / cycles_per_xlu_instruction, kInstructions, utilization);
-  AddUtilization(
-      counters, core, "XLU1",
-      COUNTER(PACKED_XLU_1) + COUNTER(ROTATE_PERMUTE_INSTRUCTION_XLU_1) +
-          COUNTER(ROTATE_PERMUTE_SET_INSTRUCTION_XLU_1) +
-          COUNTER(TRANSPOSE_XLU_1),
-      cycles / cycles_per_xlu_instruction, kInstructions, utilization);
+  if (cycles_per_xlu_instruction > 0) {
+    // TODO(b/271325351): Double check if "PACKED_XLU_N" should be included
+    // here.
+    AddUtilizationIfNonIdle(
+        counters, core, "XLU0",
+        COUNTER(PACKED_XLU_0) + COUNTER(ROTATE_PERMUTE_INSTRUCTION_XLU_0) +
+            COUNTER(ROTATE_PERMUTE_SET_INSTRUCTION_XLU_0) +
+            COUNTER(TRANSPOSE_XLU_0),
+        cycles / cycles_per_xlu_instruction, kInstructions, utilization);
+    AddUtilizationIfNonIdle(
+        counters, core, "XLU1",
+        COUNTER(PACKED_XLU_1) + COUNTER(ROTATE_PERMUTE_INSTRUCTION_XLU_1) +
+            COUNTER(ROTATE_PERMUTE_SET_INSTRUCTION_XLU_1) +
+            COUNTER(TRANSPOSE_XLU_1),
+        cycles / cycles_per_xlu_instruction, kInstructions, utilization);
+  }
 
 #undef COUNTER
 }
@@ -346,8 +370,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
         return sum + counters.GetValue(counter_id);
       });
 
-  AddUtilization(counters, core, "TEC Scalar Issue", sc_tec_scalar_issue_count,
-                 tec_cycle * 16, kInstructions, utilization);
+  AddUtilizationIfNonIdle(counters, core, "TEC Scalar Issue",
+                          sc_tec_scalar_issue_count, tec_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_tec_s0_issue_count =
       absl::c_accumulate(tpuv6e_sc_tec_s0_instruction, 0ull,
@@ -355,9 +380,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "TEC Scalar Issue: S0 slot",
-                 sc_tec_s0_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "TEC Scalar Issue: S0 slot",
+                          sc_tec_s0_issue_count, tec_cycle * 16, kInstructions,
+                          utilization);
 
   const uint64_t sc_tec_s1_issue_count =
       absl::c_accumulate(tpuv6e_sc_tec_s1_instruction, 0ull,
@@ -365,9 +390,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "TEC Scalar Issue: S1 slot",
-                 sc_tec_s1_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "TEC Scalar Issue: S1 slot",
+                          sc_tec_s1_issue_count, tec_cycle * 16, kInstructions,
+                          utilization);
 
   const uint64_t sc_tec_smisc_issue_count =
       absl::c_accumulate(tpuv6e_sc_tec_smisc_instruction, 0ull,
@@ -375,9 +400,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "TEC Scalar Issue: Smisc slot",
-                 sc_tec_smisc_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "TEC Scalar Issue: Smisc slot",
+                          sc_tec_smisc_issue_count, tec_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t tac_cycle =
       counters.GetValue(TPUV6E_TEC_TAC_COUNTER(core, 0, CYCLES));
@@ -414,8 +439,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue", sc_vector_issue_count,
-                 tac_cycle * 16, kInstructions, utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue",
+                          sc_vector_issue_count, tac_cycle * 16, kInstructions,
+                          utilization);
 
   const uint64_t sc_vector_v0_instruction =
       absl::c_accumulate(tpuv6e_sc_vector_v0_instruction, 0ull,
@@ -423,9 +449,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue:V0 Slot",
-                 sc_vector_v0_instruction, tac_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue:V0 Slot",
+                          sc_vector_v0_instruction, tac_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_vector_v1_instruction =
       absl::c_accumulate(tpuv6e_sc_vector_v1_instruction, 0ull,
@@ -433,9 +459,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue: V1 Slot",
-                 sc_vector_v1_instruction, tac_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue: V1 Slot",
+                          sc_vector_v1_instruction, tac_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_vector_v2_instruction =
       absl::c_accumulate(tpuv6e_sc_vector_v2_instruction, 0ull,
@@ -443,9 +469,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue: V2 Slot",
-                 sc_vector_v2_instruction, tac_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue: V2 Slot",
+                          sc_vector_v2_instruction, tac_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_vector_vld_instruction =
       absl::c_accumulate(tpuv6e_sc_vector_vld_instruction, 0ull,
@@ -453,9 +479,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue: VLD Slot",
-                 sc_vector_vld_instruction, tac_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue: VLD Slot",
+                          sc_vector_vld_instruction, tac_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_vector_vst_instruction =
       absl::c_accumulate(tpuv6e_sc_vector_vst_instruction, 0ull,
@@ -463,9 +489,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue: VST Slot",
-                 sc_vector_vst_instruction, tac_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue: VST Slot",
+                          sc_vector_vst_instruction, tac_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_vector_vex_instruction =
       absl::c_accumulate(tpuv6e_sc_vector_vex_instruction, 0ull,
@@ -473,9 +499,9 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue:VEX Slot",
-                 sc_vector_vex_instruction, tac_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue:VEX Slot",
+                          sc_vector_vex_instruction, tac_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_vector_vres_instruction =
       absl::c_accumulate(tpuv6e_sc_vector_vres_instruction, 0ull,
@@ -483,29 +509,33 @@ void ComputeTpuv6eScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, core, "SC Vector Issue:VRES Slot",
-                 sc_vector_vres_instruction, tac_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, core, "SC Vector Issue:VRES Slot",
+                          sc_vector_vres_instruction, tac_cycle * 16,
+                          kInstructions, utilization);
   // Sparse Core Sequencer Counters
-  AddUtilization(counters, core, "SCS Scalar Issue",
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, SCALAR_ISSUE)),
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)),
-                 kInstructions, utilization);
+  AddUtilizationIfNonIdle(
+      counters, core, "SCS Scalar Issue",
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, SCALAR_ISSUE)),
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)), kInstructions,
+      utilization);
 
-  AddUtilization(counters, core, "SCS: S0 Slot",
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, S0_INSTRUCTION)),
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)),
-                 kInstructions, utilization);
+  AddUtilizationIfNonIdle(
+      counters, core, "SCS: S0 Slot",
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, S0_INSTRUCTION)),
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)), kInstructions,
+      utilization);
 
-  AddUtilization(counters, core, "SCS: S1 Slot",
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, S1_INSTRUCTION)),
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)),
-                 kInstructions, utilization);
+  AddUtilizationIfNonIdle(
+      counters, core, "SCS: S1 Slot",
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, S1_INSTRUCTION)),
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)), kInstructions,
+      utilization);
 
-  AddUtilization(counters, core, "SCS: Smisc Slot",
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, SMISC_INSTRUCTION)),
-                 counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)),
-                 kInstructions, utilization);
+  AddUtilizationIfNonIdle(
+      counters, core, "SCS: Smisc Slot",
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, SMISC_INSTRUCTION)),
+      counters.GetValue(TPUV6E_SCS_COUNTER(core, CYCLES)), kInstructions,
+      utilization);
 }
 #undef TPUV6E_SCS_COUNTER
 #undef TPUV6E_TEC_TAC_COUNTER
@@ -580,9 +610,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "TEC Scalar Issue",
-                 sc_tec_scalar_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, (die << 1) + core, "TEC Scalar Issue",
+                          sc_tec_scalar_issue_count, tec_cycle * 16,
+                          kInstructions, utilization);
 
   const uint64_t sc_tec_s0_issue_count =
       absl::c_accumulate(tpuv7x_sc_tec_s0_instruction, 0ull,
@@ -590,9 +620,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "TEC Scalar Issue: S0 slot",
-                 sc_tec_s0_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, (die << 1) + core,
+                          "TEC Scalar Issue: S0 slot", sc_tec_s0_issue_count,
+                          tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_tec_s1_issue_count =
       absl::c_accumulate(tpuv7x_sc_tec_s1_instruction, 0ull,
@@ -600,9 +630,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "TEC Scalar Issue: S1 slot",
-                 sc_tec_s1_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, (die << 1) + core,
+                          "TEC Scalar Issue: S1 slot", sc_tec_s1_issue_count,
+                          tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_tec_smisc_issue_count =
       absl::c_accumulate(tpuv7x_sc_tec_smisc_instruction, 0ull,
@@ -610,9 +640,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "TEC Scalar Issue: Smisc slot",
-                 sc_tec_smisc_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(
+      counters, (die << 1) + core, "TEC Scalar Issue: Smisc slot",
+      sc_tec_smisc_issue_count, tec_cycle * 16, kInstructions, utilization);
 
   // Each sparsecore has 16 tiles where each tile has a dedicated performance
   // counter to count vector instruction issues.
@@ -646,9 +676,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue",
-                 sc_vector_issue_count, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, (die << 1) + core, "SC Vector Issue",
+                          sc_vector_issue_count, tec_cycle * 16, kInstructions,
+                          utilization);
 
   const uint64_t sc_vector_v0_instruction =
       absl::c_accumulate(tpuv7x_sc_vector_v0_instruction, 0ull,
@@ -656,9 +686,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue: V0 Slot",
-                 sc_vector_v0_instruction, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, (die << 1) + core,
+                          "SC Vector Issue: V0 Slot", sc_vector_v0_instruction,
+                          tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_vector_v1_instruction =
       absl::c_accumulate(tpuv7x_sc_vector_v1_instruction, 0ull,
@@ -666,9 +696,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue: V1 Slot",
-                 sc_vector_v1_instruction, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, (die << 1) + core,
+                          "SC Vector Issue: V1 Slot", sc_vector_v1_instruction,
+                          tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_vector_v2_instruction =
       absl::c_accumulate(tpuv7x_sc_vector_v2_instruction, 0ull,
@@ -676,9 +706,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue: V2 Slot",
-                 sc_vector_v2_instruction, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(counters, (die << 1) + core,
+                          "SC Vector Issue: V2 Slot", sc_vector_v2_instruction,
+                          tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_vector_vld_instruction =
       absl::c_accumulate(tpuv7x_sc_vector_vld_instruction, 0ull,
@@ -686,9 +716,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue: VLD Slot",
-                 sc_vector_vld_instruction, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(
+      counters, (die << 1) + core, "SC Vector Issue: VLD Slot",
+      sc_vector_vld_instruction, tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_vector_vst_instruction =
       absl::c_accumulate(tpuv7x_sc_vector_vst_instruction, 0ull,
@@ -696,9 +726,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue: VST Slot",
-                 sc_vector_vst_instruction, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(
+      counters, (die << 1) + core, "SC Vector Issue: VST Slot",
+      sc_vector_vst_instruction, tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_vector_vex_instruction =
       absl::c_accumulate(tpuv7x_sc_vector_vex_instruction, 0ull,
@@ -706,9 +736,9 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue: VEX Slot",
-                 sc_vector_vex_instruction, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(
+      counters, (die << 1) + core, "SC Vector Issue: VEX Slot",
+      sc_vector_vex_instruction, tec_cycle * 16, kInstructions, utilization);
 
   const uint64_t sc_vector_vres_instruction =
       absl::c_accumulate(tpuv7x_sc_vector_vres_instruction, 0ull,
@@ -716,28 +746,29 @@ void ComputeTpuv7xScUnitUtilization(const TpuCounterUtil& counters, int die,
                            return sum + counters.GetValue(counter_id);
                          });
 
-  AddUtilization(counters, (die << 1) + core, "SC Vector Issue: VRES Slot",
-                 sc_vector_vres_instruction, tec_cycle * 16, kInstructions,
-                 utilization);
+  AddUtilizationIfNonIdle(
+      counters, (die << 1) + core, "SC Vector Issue: VRES Slot",
+      sc_vector_vres_instruction, tec_cycle * 16, kInstructions, utilization);
 
   // SCS Counters
   const uint64_t scs_cycles =
       counters.GetValue(TPUV7X_SCS_COUNTER(die, core, CYCLES));
-  AddUtilization(counters, (die << 1) + core, "SCS Scalar Issue",
-                 counters.GetValue(TPUV7X_SCS_COUNTER(die, core, SCALAR_ISSUE)),
-                 scs_cycles, kInstructions, utilization);
+  AddUtilizationIfNonIdle(
+      counters, (die << 1) + core, "SCS Scalar Issue",
+      counters.GetValue(TPUV7X_SCS_COUNTER(die, core, SCALAR_ISSUE)),
+      scs_cycles, kInstructions, utilization);
 
-  AddUtilization(
+  AddUtilizationIfNonIdle(
       counters, (die << 1) + core, "SCS: S0 Slot",
       counters.GetValue(TPUV7X_SCS_COUNTER(die, core, S0_INSTRUCTION)),
       scs_cycles, kInstructions, utilization);
 
-  AddUtilization(
+  AddUtilizationIfNonIdle(
       counters, (die << 1) + core, "SCS: S1 Slot",
       counters.GetValue(TPUV7X_SCS_COUNTER(die, core, S1_INSTRUCTION)),
       scs_cycles, kInstructions, utilization);
 
-  AddUtilization(
+  AddUtilizationIfNonIdle(
       counters, (die << 1) + core, "SCS: Smisc Slot",
       counters.GetValue(TPUV7X_SCS_COUNTER(die, core, SMISC_INSTRUCTION)),
       scs_cycles, kInstructions, utilization);
@@ -1181,7 +1212,7 @@ void ComputeTpuGenericBandwidthUtilization(
   }
   // NOLINTEND
   const uint64_t cycles = counters.GetValue(cycle_addr);
-  if (cycles == 0) return;
+  if (cycles == 0 || options.frequency_hz <= 0.0) return;
 
   const double time_s =
       tsl::profiler::CyclesToSeconds(cycles, options.frequency_hz);
@@ -1190,16 +1221,16 @@ void ComputeTpuGenericBandwidthUtilization(
   const double peak_hbm_bw_Bps = options.peak_hbm_bw_bps;
   const double peak_bytes = peak_hbm_bw_Bps * time_s;
 
-  AddUtilization(counters, /*node_id=*/0,
-                 absl::StrCat("HBM Rd+Wr - core ", core),
-                 hbm_rd_bytes + hbm_wr_bytes, peak_bytes, kBytes, utilization);
+  AddUtilizationIfNonIdle(
+      counters, /*node_id=*/0, absl::StrCat("HBM Rd+Wr - core ", core),
+      hbm_rd_bytes + hbm_wr_bytes, peak_bytes, kBytes, utilization);
 
   const double total_hbm_bytes = hbm_rd_bytes + hbm_wr_bytes;
   if (total_hbm_bytes > 0) {
-    AddUtilization(counters, core, "HBM Read Ratio", hbm_rd_bytes,
-                   total_hbm_bytes, kPercent, utilization);
-    AddUtilization(counters, core, "HBM Write Ratio", hbm_wr_bytes,
-                   total_hbm_bytes, kPercent, utilization);
+    AddUtilizationIfNonIdle(counters, core, "HBM Read Ratio", hbm_rd_bytes,
+                            total_hbm_bytes, kPercent, utilization);
+    AddUtilizationIfNonIdle(counters, core, "HBM Write Ratio", hbm_wr_bytes,
+                            total_hbm_bytes, kPercent, utilization);
   }
 }
 
@@ -1276,16 +1307,16 @@ void ComputeTpuGenericIciBandwidthUtilization(
   const uint64_t cycles = counters.GetValue(cycle_counter_address);
   if (cycles == 0) return;
 
-  const double time_s =
-      tsl::profiler::CyclesToSeconds(cycles, 1000000000);  // Approximation
+  double peak_ici_bytes = 0.0;
+  if (options.frequency_hz > 0.0 && options.peak_ici_bw_bps > 0.0) {
+    const double time_s =
+        tsl::profiler::CyclesToSeconds(cycles, options.frequency_hz);
+    peak_ici_bytes = options.peak_ici_bw_bps * time_s;
+  }
 
-  const double kPeakIciRdBwBytesPerSecond = 294947368421.0526;
-  const double peak_ici_rd_bytes = kPeakIciRdBwBytesPerSecond * time_s;
-  const double peak_ici_wr_bytes = peak_ici_rd_bytes;
-
-  AddUtilization(counters, 0, "ICI (Read)", ici_rd_bytes, peak_ici_rd_bytes,
+  AddUtilization(counters, 0, "ICI (Read)", ici_rd_bytes, peak_ici_bytes,
                  kBytes, utilization);
-  AddUtilization(counters, 0, "ICI (Write)", ici_wr_bytes, peak_ici_wr_bytes,
+  AddUtilization(counters, 0, "ICI (Write)", ici_wr_bytes, peak_ici_bytes,
                  kBytes, utilization);
 }
 

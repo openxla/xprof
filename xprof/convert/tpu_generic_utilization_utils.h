@@ -6,12 +6,13 @@
 namespace xprof {
 
 struct TpuGenericUtilizationOptions {
-  int num_mxu_per_tensor_core;
-  int cycles_per_xlu_instruction;
-  bool is_tpu6e;
-  double frequency_hz;
-  double peak_hbm_bw_bps;
-  double pstate_normalized_frequency_hz;
+  int num_mxu_per_tensor_core = 0;
+  int cycles_per_xlu_instruction = 0;
+  bool is_tpu6e = false;
+  double frequency_hz = 0.0;
+  double peak_hbm_bw_bps = 0.0;
+  double pstate_normalized_frequency_hz = 0.0;
+  double peak_ici_bw_bps = 0.0;
 };
 
 void ComputeTpuGenericTcUnitUtilization(
@@ -22,6 +23,8 @@ void ComputeTpuGenericBandwidthUtilization(
     const TpuCounterUtil& counters, const TpuGenericUtilizationOptions& options,
     int core, UtilizationCounters* utilization);
 
+// Emits chip-level ICI read/write byte metrics whenever cycles > 0 (skipping
+// cycles == 0), leaving peak at 0.0 if frequency_hz or peak_ici_bw_bps <= 0.
 void ComputeTpuGenericIciBandwidthUtilization(
     const TpuCounterUtil& counters, const TpuGenericUtilizationOptions& options,
     UtilizationCounters* utilization);

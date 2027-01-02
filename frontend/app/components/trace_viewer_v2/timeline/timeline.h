@@ -1819,14 +1819,14 @@ class Timeline {
   virtual void Zoom(float zoom_factor);
 
   void set_mouse_mode(MouseMode mode) {
-    // End an active drag whenever switching into or out of zoom mode so a pan
-    // drag never turns into a zoom drag (or vice versa) mid-gesture.
-    const bool crosses_zoom_mode =
-        (mode == MouseMode::kZoom || mouse_mode_ == MouseMode::kZoom) &&
+    // End an active drag (other than a time-range edge resize) whenever the
+    // mouse mode changes so a pan, zoom, or timing drag never turns into a
+    // different gesture mid-drag.
+    const bool has_cancelable_drag =
         is_dragging_ && !time_range_resizing_state_.has_value();
     if (mode != mouse_mode_ &&
-        (is_selecting_ || cleared_multi_selection_on_press_ ||
-         crosses_zoom_mode)) {
+        (has_cancelable_drag || is_selecting_ ||
+         cleared_multi_selection_on_press_)) {
       CancelActiveMouseInteraction();
     }
     mouse_mode_ = mode;

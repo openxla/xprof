@@ -1,6 +1,7 @@
 // Tests for the temporary highlight in timeline_temporary_highlight.cc.
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -431,6 +433,95 @@ TEST_F(TemporaryHighlightDrawTest,
   timeline_.set_scroll_offset_for_test(500.0f);
   DrawFrame();
 
+  EXPECT_TRUE(DrewColumn());
+  EXPECT_FALSE(DrewRing());
+}
+
+FlameChartTimelineData MakeScrollableProcessesWithThreads(int process_count) {
+  FlameChartTimelineData data;
+  data.level_offsets = {0};
+  for (int i = 0; i < process_count; ++i) {
+    Group proc = MakeProcessGroup(absl::StrCat("Process ", i), /*start_level=*/i,
+                                  /*level_count=*/1, /*expanded=*/true,
+                                  /*pid=*/static_cast<ProcessId>(i + 1));
+    proc.has_children = true;
+    const int proc_idx = static_cast<int>(data.groups.size());
+    data.groups.push_back(proc);
+    data.groups.push_back(MakeThreadGroup(
+        absl::StrCat("Thread ", i), /*parent_index=*/proc_idx,
+        /*start_level=*/i, /*level_count=*/1, /*expanded=*/true,
+        /*pid=*/static_cast<ProcessId>(i + 1),
+        /*tid=*/static_cast<ThreadId>(100 + i)));
+    data.entry_levels.push_back(static_cast<uint16_t>(i));
+    data.entry_start_times.push_back(10.0);
+    data.entry_total_times.push_back(5.0);
+    data.entry_self_times.push_back(5.0);
+    data.entry_names.push_back(absl::StrCat("op_", i));
+    data.entry_event_ids.push_back(static_cast<EventId>(i + 1));
+    data.level_event_indices.push_back(i);
+    data.level_offsets.push_back(static_cast<size_t>(i + 1));
+  }
+  return data;
+}
+
+TEST_F(TemporaryHighlightDrawTest, DrawsRingOnStickyPinnedTrackWhenScrolled) {
+  ImGui::GetIO().DisplaySize = ImVec2(1000.0f, 500.0f);
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_.insert("Process 0");
+  timeline_.SetTimelineData(MakeScrollableProcessesWithThreads(25));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.SetTemporaryHighlight({EventTarget("op_0", 10.0, 5.0)});
+
+  DrawFrame();
+  ASSERT_TRUE(DrewRing());
+  ASSERT_FALSE(DrewColumn());
+
+  // Scroll well past the Pinned header so Process 0 becomes sticky.
+  const Pixel header_pinned_offset =
+      timeline_.GetGroupTop(&timeline_.header_pinned_for_test());
+  timeline_.set_scroll_offset_for_test(header_pinned_offset + 250.0f);
+  DrawFrame();
+
+  ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
+  EXPECT_TRUE(DrewRing());
+  EXPECT_FALSE(DrewColumn());
+  const std::optional<ImRect> ring = BoundsOf(kTemporaryHighlightColor);
+  ASSERT_TRUE(ring.has_value());
+  EXPECT_GE(ring->Min.y, kRulerHeight);
+  EXPECT_LT(ring->Max.y, 200.0f);
+}
+
+TEST_F(TemporaryHighlightDrawTest,
+       DrawsFallbackColumnForUnpinnedEventOccludedByStickyBand) {
+  ImGui::GetIO().DisplaySize = ImVec2(1000.0f, 500.0f);
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_.insert("Process 0");
+  timeline_.SetTimelineData(MakeScrollableProcessesWithThreads(25));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.SetTemporaryHighlight({EventTarget("op_1", 10.0, 5.0)});
+
+  DrawFrame();
+  ASSERT_TRUE(DrewRing());
+  ASSERT_FALSE(DrewColumn());
+
+  // Scroll so Process 1's thread (`level = 1`) sits midway inside the sticky
+  // Pinned band: still below the ruler (so only sticky-band occlusion hides it)
+  // and completely above `StickyBandBottom()`.
+  const Pixel header_pinned_offset =
+      timeline_.GetGroupTop(&timeline_.header_pinned_for_test());
+  const Pixel pinned_height =
+      timeline_.get_header_all_offset_for_test() - header_pinned_offset;
+  ASSERT_GT(pinned_height, kEventHeight * 2.0f);
+  ASSERT_GT(timeline_.GetVisibleLevelOffsets().size(), 1u);
+  const Pixel level_1_offset = timeline_.GetVisibleLevelOffsets()[1];
+  const Pixel target_scroll = level_1_offset - pinned_height * 0.5f;
+  ASSERT_GT(target_scroll, header_pinned_offset);
+  timeline_.set_scroll_offset_for_test(target_scroll);
+  DrawFrame();
+
+  ASSERT_GT(timeline_.get_sticky_offset_for_test(), 0.0f);
   EXPECT_TRUE(DrewColumn());
   EXPECT_FALSE(DrewRing());
 }

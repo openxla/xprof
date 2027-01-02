@@ -1060,12 +1060,30 @@ export function monitorDeviceLost(device: GPUDeviceWithLost): void {
     .catch(() => {});
 }
 
+/**
+ * Returns an actionable error message when `navigator.gpu` is unavailable,
+ * distinguishing insecure plain-HTTP remote origins from browser support issues.
+ */
+export function getWebGpuUnavailableMessage(
+  isSecureContext = typeof window !== 'undefined'
+    ? window.isSecureContext
+    : true,
+  protocol = typeof window !== 'undefined' ? window.location.protocol : '',
+): string {
+  if (!isSecureContext && protocol === 'http:') {
+    return (
+      'WebGPU requires a secure context (HTTPS or localhost) and is unavailable ' +
+      'over plain HTTP on a remote host. Open XProf over HTTPS, forward the port ' +
+      'to localhost (e.g. `ssh -L 6006:localhost:6006 <host>`), or switch to Trace Viewer v1.'
+    );
+  }
+  return 'WebGPU is not supported on this browser. Please use a WebGPU-compatible browser (e.g. Chrome) and ensure hardware acceleration is enabled.';
+}
+
 async function getWebGpuDevice(): Promise<GPUDevice> {
   const gpu = navigator.gpu;
   if (!gpu) {
-    throw new Error(
-      'WebGPU is not supported on this browser. Please use a WebGPU-compatible browser (e.g. Chrome) and ensure hardware acceleration is enabled.',
-    );
+    throw new Error(getWebGpuUnavailableMessage());
   }
   const adapter = await gpu.requestAdapter();
   if (!adapter) {

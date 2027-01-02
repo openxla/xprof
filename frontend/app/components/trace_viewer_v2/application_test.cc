@@ -960,5 +960,94 @@ TEST_F(ApplicationTest,
             1);
 }
 
+TEST_F(ApplicationTest, SetOpNameCategoriesValidatesElementTypesAndLengthCap) {
+  Application& app = Application::Instance();
+  ASSERT_TRUE(app.GetPalette().FromPreset("Default").ok());
+  auto timeline = std::make_unique<Timeline>(app.GetPalette());
+  FlameChartTimelineData data;
+  data.groups = {
+      Group{
+          .name = std::string(kXlaOps),
+          .start_level = 0,
+          .nesting_level = kThreadNestingLevel,
+          .expanded = true,
+          .level_count = 1,
+          .pid = 0,
+      },
+  };
+  data.level_offsets = {0, 5};
+  data.level_event_indices = {0, 1, 2, 3, 4};
+  data.entry_names = {"all-reduce.1", "out-of-range.1", "nan.1", "fractional.1",
+                      "mistyped-id.1"};
+  data.entry_start_times = {0.0, 10.0, 20.0, 30.0, 40.0};
+  data.entry_total_times = {5.0, 5.0, 5.0, 5.0, 5.0};
+  data.entry_levels = {0, 0, 0, 0, 0};
+  timeline->SetTimelineData(std::move(data));
+  timeline->SetOpCategoryColoringEnabled(true);
+  app.set_timeline_for_test(std::move(timeline));
+
+  const emscripten::val set_categories =
+      emscripten::val::module_property("SetOpNameCategories");
+  ASSERT_FALSE(set_categories.isUndefined());
+
+  // Valid entries alongside mistyped, null, undefined, non-finite, fractional,
+  // and sparse array entries must not throw BindingError.
+  emscripten::val names = emscripten::val::array();
+  emscripten::val ids = emscripten::val::array();
+  auto append_entry = [&](const emscripten::val& name,
+                          const emscripten::val& id) {
+    names.call<void>("push", name);
+    ids.call<void>("push", id);
+  };
+  append_entry(emscripten::val("all-reduce.1"), emscripten::val(1));
+  append_entry(emscripten::val("out-of-range.1"), emscripten::val(999));
+  append_entry(emscripten::val("nan.1"),
+               emscripten::val(std::numeric_limits<double>::quiet_NaN()));
+  append_entry(emscripten::val("fractional.1"), emscripten::val(1.5));
+  append_entry(emscripten::val("mistyped-id.1"), emscripten::val("1"));
+  append_entry(emscripten::val::null(), emscripten::val(1));
+  append_entry(emscripten::val::undefined(), emscripten::val(1));
+  append_entry(emscripten::val(123), emscripten::val(1));
+  names.set("length", 10);
+  ids.set("length", 10);
+  set_categories(names, ids);
+
+  const ColorPalette& palette = app.GetPalette();
+  const Group& xla_group = app.timeline().timeline_data().groups[0];
+  EXPECT_TRUE(app.timeline().IsOpCategoryColoringActive());
+  EXPECT_EQ(
+      app.timeline().event_color_for_test(&xla_group, 0),
+      palette.GetOpCategoryColor(OpCategory::kCollectives, "all-reduce.1"));
+  EXPECT_EQ(app.timeline().event_color_for_test(&xla_group, 1),
+            palette.GetOpCategoryColor(OpCategory::kOther, "out-of-range.1"));
+  EXPECT_EQ(app.timeline().event_color_for_test(&xla_group, 2),
+            palette.GetOpCategoryColor(OpCategory::kOther, "nan.1"));
+  EXPECT_EQ(app.timeline().event_color_for_test(&xla_group, 3),
+            palette.GetOpCategoryColor(OpCategory::kOther, "fractional.1"));
+  EXPECT_EQ(app.timeline().event_color_for_test(&xla_group, 4),
+            palette.GetOpCategoryColor(OpCategory::kOther, "mistyped-id.1"));
+
+  // Oversized sparse arrays exceeding kMaxOpNameCategories must be rejected
+  // before reserving memory and must keep the previous mapping intact.
+  const emscripten::val array_ctor = emscripten::val::global("Array");
+  set_categories(array_ctor.new_(1000001), array_ctor.new_(1000001));
+  EXPECT_TRUE(app.timeline().IsOpCategoryColoringActive());
+  EXPECT_EQ(
+      app.timeline().event_color_for_test(&xla_group, 0),
+      palette.GetOpCategoryColor(OpCategory::kCollectives, "all-reduce.1"));
+
+  // Arrays containing only invalid element types yield an empty mapping.
+  emscripten::val invalid_names = emscripten::val::array();
+  emscripten::val invalid_ids = emscripten::val::array();
+  invalid_names.call<void>("push", emscripten::val::null());
+  invalid_ids.call<void>("push", emscripten::val(1));
+  invalid_names.call<void>("push", emscripten::val(42));
+  invalid_ids.call<void>("push", emscripten::val(2));
+  invalid_names.call<void>("push", emscripten::val("bad-id"));
+  invalid_ids.call<void>("push", emscripten::val("not-a-number"));
+  set_categories(invalid_names, invalid_ids);
+  EXPECT_FALSE(app.timeline().IsOpCategoryColoringActive());
+}
+
 }  // namespace
 }  // namespace traceviewer

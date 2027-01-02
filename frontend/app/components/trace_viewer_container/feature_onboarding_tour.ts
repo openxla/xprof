@@ -77,7 +77,8 @@ export type OnboardingIllustration =
   | 'flow_isolation'
   | 'color_palette'
   | 'annotations'
-  | 'nav_speed';
+  | 'nav_speed'
+  | 'same_name_selection';
 
 /** One step of the multi-step "New in Trace Viewer" onboarding tour. */
 export interface FeatureOnboardingStep {

@@ -880,10 +880,9 @@ button:not(.checked) .settings-switch-icon {
 
 // Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
 // card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   mat-divider {
     border-color: var(--mat-sys-outline-variant);
   }

@@ -45,12 +45,9 @@ b {
   }
 }
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context(html[data-theme='dark']),
-:host-context(body[data-theme='dark']),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   border-bottom-color: var(--mat-sys-outline-variant);
   border-right-color: var(--mat-sys-outline-variant);
 

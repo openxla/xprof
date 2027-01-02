@@ -3498,14 +3498,17 @@ export class TraceViewerContainer
         this.commentsSnapshotStatus !== 'ready';
       this.invalidateCommentsLoad();
       this.clearUndoHistoryIfOutdated(event.previous);
-      this.cachedStoredThreads = event.current;
-      this.commentsSnapshotStatus = needsReload ? 'idle' : 'ready';
-      this.setOpenCommentCount(event.current.filter((c) => !c.resolved).length);
       if (needsReload) {
-        // The panel may lack threads, because the last load failed. A load that
-        // has not finished yet does not have this change.
+        // The panel may lack pre-existing threads because the last load failed
+        // or had not settled yet. Keep the previous overlay baseline intact
+        // until the reload reconciles all threads and syncs the open panel.
+        this.commentsSnapshotStatus = 'idle';
         this.loadThreadsFromStore(this.commentsSessionId);
+        return;
       }
+      this.cachedStoredThreads = event.current;
+      this.commentsSnapshotStatus = 'ready';
+      this.setOpenCommentCount(event.current.filter((c) => !c.resolved).length);
     }
     if (!this.useTraceViewerV2) return;
     if (!this.canSyncAnnotationsWithCanvas) {
@@ -3619,7 +3622,9 @@ export class TraceViewerContainer
     if (result.status === 'rolledBack') return;
     // The remaining snapshots do not have the changes of the other tab.
     const reconciledExternal =
-      changedByOtherTab || (result.status === 'saved' && result.reconciled);
+      changedByOtherTab ||
+      ((result.status === 'saved' || result.status === 'unsaved') &&
+        result.reconciled);
     if (reconciledExternal) this.traceUndoStack.clear();
     const nextThreads =
       result.status === 'saved' || result.status === 'unsaved'
@@ -3659,13 +3664,9 @@ export class TraceViewerContainer
   ):
     | {readonly status: 'unchanged' | 'rolledBack'}
     | {
-        readonly status: 'saved';
+        readonly status: 'saved' | 'unsaved';
         readonly threads: readonly CommentThread[];
         readonly reconciled: boolean;
-      }
-    | {
-        readonly status: 'unsaved';
-        readonly threads: readonly CommentThread[];
       } {
     if (
       !this.isAnnotationsStorageActive ||
@@ -3689,8 +3690,19 @@ export class TraceViewerContainer
           reconciled: result.reconciled,
         };
       }
-      if (result?.status === 'staged' || result?.status === 'merge_blocked') {
-        return {status: 'unsaved', threads: result.threads};
+      if (result?.status === 'staged') {
+        return {
+          status: 'unsaved',
+          threads: result.threads,
+          reconciled: result.reconciled,
+        };
+      }
+      if (result?.status === 'merge_blocked') {
+        return {
+          status: 'unsaved',
+          threads: result.threads,
+          reconciled: false,
+        };
       }
       this.commentsPanel.applyExternalThreads(
         this.commentsPanel.currentThreads(),
@@ -3976,6 +3988,7 @@ export class TraceViewerContainer
         this.commentsSnapshotStatus = 'ready';
         this.syncCanvasUndoRedoMode();
         if (this.commentsStore.mode === 'remote') {
+          this.commentsPanel?.syncLoadedSnapshot(sessionId, snapshot);
           this.setOpenCommentCount(
             snapshot.threads.filter((c) => !c.resolved).length,
           );

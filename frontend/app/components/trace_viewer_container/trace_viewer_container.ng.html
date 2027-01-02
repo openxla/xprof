@@ -368,12 +368,17 @@
             role="alert"
             (mousedown)="$event.stopPropagation()">
             <span class="canvas-unsaved-note-text">
+              {{canvasNoteLimitMessage}}
               Note “{{note.editor.text}}” is not saved.
               {{note.editor.saveError ?? 'Could not save note in this browser.'}}
             </span>
             <button *ngIf="isCanvasNoteAnchorActive(note)" mat-button type="button" (click)="retryUnsavedCanvasNote(note)">Save again</button>
+            <button mat-button type="button" (click)="exportUnsavedCanvasNote(note)">Export</button>
             <button mat-button type="button" (click)="discardUnsavedCanvasNote(note)">Discard</button>
           </div>
+          @if (canvasNoteLimitMessage && unsavedCanvasNote === undefined) {
+            <div class="canvas-unsaved-note" role="alert">{{canvasNoteLimitMessage}}</div>
+          }
           <!-- The host can overlay the timeline, e.g. with a tooltip. -->
           <ng-content select="[canvasOverlay]"></ng-content>
           <timeline-player *ngIf="enableTimelinePlayer" (play)="onPlay()" (pause)="onPause()" (seek)="onSeek($event)" (speedChange)="onSpeedChange($event)" style="flex-shrink: 0;"></timeline-player>
@@ -540,7 +545,7 @@
                         }
                       </div>
                     </ng-template>
-                    <ng-container *ngIf="!hasHloTextProperty() && (miniGraph || selectedEvent.pendingGraphKey)">
+                    <ng-container *ngIf="!hasHloTextProperty() && (miniGraph || showColdMiniGraphLoading)">
                       <ng-container *ngTemplateOutlet="hloMiniGraphTemplate"></ng-container>
                     </ng-container>
                     <ng-container *ngFor="let prop of rightSideProperties; trackBy: trackByProperty">
@@ -579,7 +584,7 @@
                         <span class="detail-value hlo-preview" *ngIf="isPropCollapsed(prop)">{{getPropPreview(prop)}}</span>
                         <span class="detail-value" *ngIf="!isPropCollapsed(prop)">{{prop.value}}</span>
                       </div>
-                      <ng-container *ngIf="prop.property === 'HLO Text' && (miniGraph || selectedEvent.pendingGraphKey)">
+                      <ng-container *ngIf="prop.property === 'HLO Text' && (miniGraph || showColdMiniGraphLoading)">
                         <ng-container *ngTemplateOutlet="hloMiniGraphTemplate"></ng-container>
                       </ng-container>
                     </ng-container>

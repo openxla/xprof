@@ -13,6 +13,16 @@ xprof_ng_module(
 )
 
 xprof_ng_module(
+    name = "trace_metadata_snapshot",
+    srcs = ["trace_metadata_snapshot.ts"],
+    deps = [
+        ":time_utils",
+        "@org_xprof//frontend/app/common/interfaces",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:app_bundle_ts",
+    ],
+)
+
+xprof_ng_module(
     name = "comments_panel",
     srcs = [
         "button_keyboard_activation.ts",

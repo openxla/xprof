@@ -533,6 +533,10 @@ EMSCRIPTEN_KEEPALIVE void SetOpCategoryColoringEnabled(bool enabled) {
   }
 }
 
+// Generous upper sanity cap so large LLM HLO graphs are never truncated while
+// sparse or malformed JS arrays cannot trigger unbounded WASM reservations.
+constexpr uint32_t kMaxOpNameCategories = 1'000'000;
+
 EMSCRIPTEN_KEEPALIVE void SetOpNameCategories(
     const emscripten::val& op_names, const emscripten::val& category_ids) {
   if (!op_names.isArray() || !category_ids.isArray()) {
@@ -547,6 +551,11 @@ EMSCRIPTEN_KEEPALIVE void SetOpNameCategories(
                << names_length << " vs " << ids_length << ")";
     return;
   }
+  if (names_length > kMaxOpNameCategories) {
+    LOG(ERROR) << "Failed to set op name categories: length " << names_length
+               << " exceeds max allowed (" << kMaxOpNameCategories << ")";
+    return;
+  }
   auto& app = Application::Instance();
   if (!app.IsInitialized()) {
     return;
@@ -554,12 +563,19 @@ EMSCRIPTEN_KEEPALIVE void SetOpNameCategories(
   absl::flat_hash_map<std::string, OpCategory> mapping;
   mapping.reserve(names_length);
   for (uint32_t i = 0; i < names_length; ++i) {
-    const int raw_id = category_ids[i].as<int>();
+    const emscripten::val name_val = op_names[i];
+    const emscripten::val id_val = category_ids[i];
+    if (!name_val.isString() || !id_val.isNumber()) {
+      continue;
+    }
+    const double raw_id = id_val.as<double>();
     const OpCategory category =
-        raw_id >= 0 && raw_id < static_cast<int>(kNumOpCategories)
-            ? static_cast<OpCategory>(raw_id)
+        std::isfinite(raw_id) && raw_id >= 0.0 &&
+                raw_id < static_cast<double>(kNumOpCategories) &&
+                std::trunc(raw_id) == raw_id
+            ? static_cast<OpCategory>(static_cast<int>(raw_id))
             : OpCategory::kOther;
-    mapping.insert_or_assign(op_names[i].as<std::string>(), category);
+    mapping.insert_or_assign(name_val.as<std::string>(), category);
   }
   app.timeline().SetOpNameCategories(std::move(mapping));
 }

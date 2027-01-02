@@ -39,10 +39,9 @@ code {
   font-weight: normal;
 }
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   mat-card {
     background-color: var(--mat-sys-surface-container-low);
     border-top-color: var(--mat-sys-outline-variant);

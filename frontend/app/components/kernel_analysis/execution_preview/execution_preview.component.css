@@ -121,10 +121,9 @@
   cursor: help;
 }
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   --code-output-bg: var(--mat-sys-surface-container-lowest);
   --code-output-border: 1px solid var(--mat-sys-outline-variant);
   --code-header-border: var(--mat-sys-outline-variant);

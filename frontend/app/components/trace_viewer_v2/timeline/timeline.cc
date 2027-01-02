@@ -7160,6 +7160,7 @@ bool Timeline::ZoomToSelection() {
   const std::optional<TimeRange> selection =
       GetSelectionTimeRange(/*fallback_duration=*/0.0);
   if (!selection.has_value()) return false;
+  pending_counter_reveal_.reset();
   SetVisibleRange(
       ComputeEventNavigationRange(*selection, /*keep_span_visible=*/true),
       /*animate=*/true);
@@ -13204,6 +13205,7 @@ struct SelectionTotals {
 struct SelectionDetails {
   // Position of the `SelectionTotals` of the name.
   uint32_t totals_index = 0;
+  bool omit_quantiles = false;
   Microseconds p50_duration = 0.0;
   Microseconds p90_duration = 0.0;
   // Sum of the squared deviations from the mean duration.
@@ -13346,8 +13348,14 @@ SelectionDetailsAllocation AllocateSelectionDetails(
     remaining_instances -= details.max_instances;
     // The quantiles of equal durations are known without a list of them.
     if (totals.max_duration > totals.min_duration) {
-      details.durations_begin = alloc.total_duration_count;
-      alloc.total_duration_count += count;
+      // Reserve a complete slice or none: a partial sample would bias the
+      // percentiles. Smaller groups can still use the remaining slots.
+      if (count <= kMaxSelectionDurationSamples - alloc.total_duration_count) {
+        details.durations_begin = alloc.total_duration_count;
+        alloc.total_duration_count += count;
+      } else {
+        details.omit_quantiles = true;
+      }
     }
     alloc.all_details.push_back(std::move(details));
   }
@@ -13385,8 +13393,10 @@ void AccumulateSelectionDetails(
     const double deviation = duration - totals.wall_time / totals.count;
     details.squared_deviations += deviation * deviation;
     if (totals.max_duration > totals.min_duration) {
-      durations[details.durations_begin + details.durations_written++] =
-          duration;
+      if (!details.omit_quantiles) {
+        durations[details.durations_begin + details.durations_written++] =
+            duration;
+      }
       const double position_in_range =
           (duration - totals.min_duration) /
           (totals.max_duration - totals.min_duration);
@@ -13398,6 +13408,7 @@ void AccumulateSelectionDetails(
   });
 
   for (SelectionDetails& details : alloc.all_details) {
+    if (details.omit_quantiles) continue;
     const SelectionTotals& totals = all_totals[details.totals_index];
     if (totals.max_duration > totals.min_duration) {
       const absl::Span<Microseconds> name_durations =
@@ -13422,9 +13433,12 @@ void AppendSelectionDetailsJson(
   absl::StrAppend(
       &json, R"(,"minDurationUs":)", min_duration_json, R"(,"maxDurationUs":)",
       max_duration_json, R"(,"stdDurationUs":)",
-      JsonNumber(std::sqrt(details.squared_deviations / totals.count)),
-      R"(,"p50DurationUs":)", JsonNumber(details.p50_duration),
-      R"(,"p90DurationUs":)", JsonNumber(details.p90_duration));
+      JsonNumber(std::sqrt(details.squared_deviations / totals.count)));
+  if (!details.omit_quantiles) {
+    absl::StrAppend(&json, R"(,"p50DurationUs":)",
+                    JsonNumber(details.p50_duration), R"(,"p90DurationUs":)",
+                    JsonNumber(details.p90_duration));
+  }
   // Durations that only differ by rounding errors have no distribution.
   if (min_duration_json != max_duration_json) {
     absl::StrAppend(&json, R"(,"histogramBins":[)",

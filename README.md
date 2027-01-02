@@ -208,6 +208,19 @@ tensorboard flag.
 Go to `localhost:6006/#profile` of your browser, you should now see the demo
 overview page show up. Congratulations\! You're now ready to capture a profile.
 
+### Preview Features
+
+These parts of the UI are off by default. Turn them on by adding parameters to
+the XProf URL:
+
+  * **Trace Viewer v2** (`use_trace_viewer_v2=true`) renders very large traces
+    with WebGPU. It needs a browser that supports WebGPU and a page served over
+    HTTPS or from `localhost`. See
+    [Trace Viewer v2](docs/trace_viewer.md#trace-viewer-v2).
+  * **Dark mode** (`enable_gm3=true&theme=dark`) is newer than the 2.24.4
+    release, so it may need [`xprof-nightly`](#installation). See
+    [Dark mode](docs/trace_viewer.md#dark-mode-preview).
+
 ### Command-Line Arguments
 
 When launching the XProf server from the command line, you can use the following
@@ -215,7 +228,7 @@ arguments:
 
 |Command                                |Shorthand         |Default              |Description                                                                                                                                                                                                                                                                                                                                                                          |
 |---------------------------------------|------------------|---------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-|`--logdir <path>`                      |`-l <path>`       |                     |The directory containing XProf profile data (files ending in .xplane.pb). If provided, XProf will load and display profiles from this directory. If omitted, XProf will start without loading any profiles.<sup>1</sup> |
+|`--logdir <path>`                      |`-l <path>`       |                     |The log directory root that contains `plugins/profile/<session_name>/*.xplane.pb` (see [Log Directory Structure](#log-directory-structure)). If provided, XProf will load and display the profiles in it. If omitted, XProf will start without loading any profiles.<sup>1</sup> |
 |`--port <port>`                        |`-p <port>`       |`8791`               |The port for the XProf web server.                                                                                                                                                                                                                                                                                                                                                   |
 |`--host <host>`                        |                  |`127.0.0.1`          |The host address to bind the XProf web server to (falls back to `XPROF_HOST` if set).                                                                                                                                                                                                                                                                                                |
 |`--allowed_hosts <hosts>`             |                  |                     |Comma-separated `Host` header hostnames to allow in addition to loopback (and IP literals / the bound hostname on non-loopback binds); supports `*.example.com` (matches single- or multi-level subdomains, not `example.com`) or quoted `'*'` to disable hostname filtering (falls back to `XPROF_ALLOWED_HOSTS` if set). |

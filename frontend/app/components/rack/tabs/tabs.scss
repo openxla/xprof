@@ -36,7 +36,7 @@
   overflow: hidden;
 }
 
-:host mat-tab-group {
+:host > .tabs-container > mat-tab-group {
   // stylelint-disable ng-components/use-material-overrides -- Rack tabs token bridge without ViewEncapsulation.None or Material Sass dep
   --mat-tab-active-indicator-height: 2px;
   --mat-tab-active-indicator-shape: 0;
@@ -58,7 +58,7 @@
   // stylelint-enable ng-components/use-material-overrides
 }
 
-:host mat-tab-group ::ng-deep mat-tab-header {
+:host > .tabs-container > mat-tab-group > ::ng-deep mat-tab-header {
   // stylelint-disable ng-components/use-material-overrides -- Rack tabs density height and typography override
   --mat-tab-container-height: 36px;
   --mat-tab-label-text-font: var(--mat-sys-label-large-font);
@@ -69,7 +69,11 @@
   // stylelint-enable ng-components/use-material-overrides
 }
 
-:host([density='comfortable']) mat-tab-group ::ng-deep mat-tab-header {
+:host([density='comfortable'])
+  > .tabs-container
+  > mat-tab-group
+  > ::ng-deep
+  mat-tab-header {
   // stylelint-disable ng-components/use-material-overrides -- Rack tabs density height override
   --mat-tab-container-height: 48px;
   --mat-tab-label-text-font: var(--mat-sys-title-small-font);
@@ -80,7 +84,11 @@
   // stylelint-enable ng-components/use-material-overrides
 }
 
-:host mat-tab-group ::ng-deep [class*='mat-mdc-tab-body-wrapper'] {
+:host
+  > .tabs-container
+  > mat-tab-group
+  > ::ng-deep
+  [class*='mat-mdc-tab-body-wrapper'] {
   display: none;
 }
 

@@ -25,6 +25,32 @@ The browser remembers your choice. A link with `use_trace_viewer_v2=true` or
 has a Find Events box. For the minimap and Search events box, see
 [Trace Viewer v2](#trace-viewer-v2).*
 
+### Dark mode (preview)
+
+Dark mode is part of the Material 3 preview, which is off by default. To turn on
+both, add `enable_gm3=true&theme=dark` to any XProf URL:
+
+```
+http://localhost:8791/?enable_gm3=true&theme=dark
+```
+
+*   Use the sun or moon button in the top toolbar to switch between light and
+    dark mode. The browser remembers your choice.
+*   `theme=dark` has no effect without the Material 3 preview. To keep the
+    preview on without the URL parameter, open [Trace Viewer v2](#trace-viewer-v2)
+    and press `;` for **Settings**. Under **Feature flags**, turn on **Enable
+    Google Material 3 (GM3) Update** and save.
+*   The timeline has its own colors. To match a dark page in v2, choose a dark
+    theme such as **Dracula** under **Settings** > **Color settings**.
+
+Dark mode is newer than the 2.24.4 release. If you don't see the button, install
+a nightly build:
+
+```
+$ pip uninstall xprof tensorboard-plugin-profile
+$ pip install xprof-nightly
+```
+
 ### Supported Platforms
 
 Both TPU and GPU are supported.
@@ -108,6 +134,18 @@ WebGPU/Canvas for high-performance rendering.
 [Switch to v2](#which-viewer-am-i-using) or set `use_trace_viewer_v2=true` in
 the URL. Once the trace loads, click **Take the tour** for tips or press `?` for
 keyboard shortcuts.
+
+Trace Viewer v2 needs:
+
+*   A browser that supports WebGPU, such as a recent version of Chrome, with
+    hardware acceleration turned on.
+*   A page served over HTTPS or from `localhost`. Browsers don't offer WebGPU on
+    plain HTTP pages from other hosts, such as `http://my-server:8791`.
+
+If XProf runs on a remote machine,
+[forward its port over SSH](capturing_profiles.md#profiling-on-a-remote-machine)
+and open it at `http://localhost:8791`, or serve it through an HTTPS proxy. If
+v2 still can't start, set `use_trace_viewer_v2=false` to return to v1.
 
 The following screenshots use a synthetic training trace. In this example,
 select **Step 3** on the **Training steps** track and press `F`. The minimap

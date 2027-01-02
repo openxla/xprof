@@ -28,10 +28,9 @@ mat-progress-bar {
 
 // Keep `.dark-theme` root-scoped to html/body to avoid colliding with legacy
 // card-level `.dark-theme` classes; `[data-theme='dark']` supports scoped hosts.
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   display: block;
   min-height: 100%;
   background-color: var(--mat-sys-surface);

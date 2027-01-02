@@ -622,10 +622,9 @@
 // When the host page is in dark mode and the canvas still reports the default
 // light Catapult palette, style the minimap chrome with dark --mat-sys-* tokens
 // without overriding explicit dark canvas palettes such as Dracula.
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   .minimap-bar[data-palette='Catapult'] {
     background: var(--mat-sys-surface-container-low);
     border-bottom-color: var(--mat-sys-outline-variant);

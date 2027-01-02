@@ -1665,6 +1665,55 @@ class MakeWsgiAppTest(parameterized.TestCase):
         (['403 Forbidden'], b'Forbidden'),
     )
 
+  @parameterized.named_parameters(
+      ('dns_name', 'xprof.example.com:8791', 'xprof.example.com'),
+      ('mixed_case_dns_name', 'XProf.Example.com', 'xprof.example.com'),
+      ('lan_ipv4_on_loopback_bind', '192.168.1.5:8791', '192.168.1.5'),
+      ('lan_ipv6_on_loopback_bind', '[fd00::5]:8791', 'fd00::5'),
+  )
+  def test_rejected_host_logs_flag_that_allows_it(
+      self, http_host, expected_flag_value
+  ):
+    environ = {'HTTP_HOST': http_host}
+
+    with self.assertLogs(server.logger, level='WARNING') as logs:
+      rejected = self._get('/', extra_environ=environ)
+    allowed = self._get(
+        '/', extra_environ=environ, allowed_hosts=expected_flag_value
+    )
+
+    self.assertEqual(rejected, (['403 Forbidden'], b'Forbidden'))
+    self.assertLen(logs.output, 1)
+    self.assertEndsWith(
+        logs.output[0], f'--allowed_hosts={expected_flag_value}'
+    )
+    self.assertEqual(allowed, (['200 OK'], b'index'))
+
+  @parameterized.named_parameters(
+      ('empty', ''),
+      ('non_dns_chars', '<script>:8791'),
+      ('newline', 'a.example\nWARNING forged'),
+      ('unspecified_ip', '0.0.0.0:8791'),
+  )
+  def test_malformed_host_is_not_logged(self, http_host):
+    with self.assertNoLogs(server.logger, level='WARNING'):
+      statuses, _ = self._get('/', extra_environ={'HTTP_HOST': http_host})
+
+    self.assertEqual(statuses, ['403 Forbidden'])
+
+  def test_rejected_host_warnings_are_deduplicated_and_capped(self):
+    plugin = mock.Mock()
+    plugin.get_plugin_apps.return_value = {}
+    app = server.make_wsgi_app(plugin)
+    distinct_hosts = [f'host{i}.example.com' for i in range(25)]
+
+    with self.assertLogs(server.logger, level='WARNING') as logs:
+      for http_host in ['host0.example.com'] + distinct_hosts:
+        app({'PATH_INFO': '/', 'HTTP_HOST': http_host}, mock.Mock())
+
+    self.assertLen(logs.output, 20)
+    self.assertLen(set(logs.output), 20)
+
   _WSGI_RUN_ROUTES = (
       ('/data/plugin/profile/run_tools', {}),
       ('/data/plugin/profile/hosts', {'tag': 'overview_page'}),

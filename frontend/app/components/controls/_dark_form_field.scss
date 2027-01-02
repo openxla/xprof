@@ -21,10 +21,9 @@
   // Root-scoped dark theme styles so shared filter controls remain legible even
   // when `.xprof-gm3` is disabled, while leaving legacy card-level `.dark-theme`
   // and Light mode untouched.
-  :host-context(html.dark-theme),
-  :host-context(body.dark-theme),
-  :host-context(html.dark),
-  :host-context([data-theme='dark']) {
+  :host-context(
+    :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+  ) {
     // stylelint-disable ng-components/use-material-overrides -- Component-scoped dark mode Material tokens without importing Material Sass.
     --mat-form-field-outlined-label-text-color: var(
       --mat-sys-on-surface-variant

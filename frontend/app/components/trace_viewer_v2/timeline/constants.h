@@ -112,6 +112,8 @@ inline constexpr absl::string_view kOtherSelectionNames = "(other events)";
 // The most event names with several selected events, by total duration, that
 // get duration statistics and occurrences in the selection metrics.
 inline constexpr int kMaxDetailedSelectionNames = 1000;
+// Limit scratch space for exact percentiles to 1 MiB across all names.
+inline constexpr int kMaxSelectionDurationSamples = 128 * 1024;
 // The most occurrences that the selection metrics list per event name and in
 // total.
 inline constexpr int kMaxSelectionInstances = 1000;

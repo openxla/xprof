@@ -23,10 +23,9 @@ mat-slider {
   color: common.$content-secondary-color;
 }
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   background-color: var(--mat-sys-surface);
   color: var(--mat-sys-on-surface);
   min-height: 100%;

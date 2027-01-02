@@ -13,10 +13,9 @@ mat-spinner {
   @include common.border-black;
 }
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   button[mat-raised-button]:not(:disabled) {
     // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode button tokens without @angular/material sass import
     --mat-button-protected-state-layer-color: var(--mat-sys-on-surface);

@@ -32,9 +32,8 @@ GPU/TPU).
     -   **Missing deallocations**: If memory grows continuously across steps,
         deallocations may not be happening.
     -   **Fragmentation spikes**: High fragmentation can indicate inefficient
-        memory management. Check
-        [Diagnosing Fragmentation](./diagnosing_fragmentation.md) for more
-        information.
+        memory management. See [Memory Profile](./memory_profile.md) for how to
+        read the fragmentation metric.
 
 2.  **Check the Memory Profile Summary**: The total number of allocations vs.
     deallocations should be roughly balanced. If the number of allocations is

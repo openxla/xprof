@@ -1,0 +1,90 @@
+// Copyright 2026 The OpenXLA Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Rules for elements that Angular's emulated view encapsulation cannot scope,
+// such as CDK overlays and Google Charts DOM. Load this file only from the
+// application stylesheet: in a component stylesheet these rules match nothing
+// and only add size.
+
+.goog-tooltip {
+  z-index: 10;
+}
+
+.mat-mdc-tooltip {
+  font-size: 12px;
+}
+
+.google-visualization-table-type-number {
+  text-align: center;
+}
+
+.hidden-content trace-viewer {
+  display: none;
+}
+
+//TODO(jonahweaver): Remove tool specific styles from this file to tool specific stylesheet.
+op-profile .ops-control .mat-mdc-form-field {
+  /* stylelint-disable-next-line declaration-no-important -- legacy code */
+  text-align: center !important;
+}
+
+// Styles for overlay components needs to be global.
+//
+// Reference: https://material.angular.io/guide/customizing-component-styles#styling-overlay-components
+// Some OS hides scrollbars while not in use. Always show scrollbar if the
+// overlay has a scroll feature.
+.panel-override::-webkit-scrollbar {
+  -webkit-appearance: none;
+  width: 7px;
+}
+
+.panel-override::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background-color: rgba(0, 0, 0, 0.5);
+  box-shadow: 0 0 1px rgba(255, 255, 255, 0.5);
+}
+
+// CDK select overlays render outside component view encapsulation. Stretching
+// Material's inner mat-option > span wrapper (width: 100%; min-width: 0) lets
+// .option-label ellipsize without clipping .option-secondary-label.
+.searchable-dropdown-panel {
+  max-width: min(640px, calc(100vw - 32px));
+
+  mat-option > span:has(> .option-content) {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+.google-chart-table-header-cell {
+  word-wrap: break-word;
+  background-color: #fff;
+  /* stylelint-disable-next-line declaration-no-important -- legacy code */
+  border-top: none !important;
+  /* stylelint-disable-next-line declaration-no-important -- legacy code */
+  border-left: none !important;
+  /* stylelint-disable-next-line declaration-no-important -- legacy code */
+  border-right: none !important;
+}
+
+.google-chart-table-table-cell {
+  word-break: break-all;
+  color: black;
+  /* stylelint-disable-next-line declaration-no-important -- legacy code */
+  border-top: none !important;
+  /* stylelint-disable-next-line declaration-no-important -- legacy code */
+  border-left: none !important;
+  /* stylelint-disable-next-line declaration-no-important -- legacy code */
+  border-right: none !important;
+}

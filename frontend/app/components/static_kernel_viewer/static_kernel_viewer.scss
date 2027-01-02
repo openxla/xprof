@@ -1608,10 +1608,10 @@ trace-viewer-container.trace-loaded {
   }
 }
 
-:host-context(html.dark-theme) .kernel-card,
-:host-context(body.dark-theme) .kernel-card,
-:host-context(html.dark) .kernel-card,
-:host-context([data-theme='dark']) .kernel-card {
+:host-context(
+    :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+  )
+  .kernel-card {
   @include kernel_unit_palette.kernel-unit-tokens-dark;
 }
 
@@ -2053,10 +2053,9 @@ trace-viewer-container.trace-loaded {
 }
 
 // stylelint-disable ng-components/use-material-overrides -- Scoped dark-mode tokens without @angular/material sass import
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   .kernel-bar button.bar-action.source-action {
     border-color: var(--mat-sys-outline);
     color: var(--mat-sys-on-surface);

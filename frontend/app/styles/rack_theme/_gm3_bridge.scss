@@ -149,9 +149,21 @@ $gm3-toolbar-theme: _gm3-theme(0);
     );
   }
 
-  .xprof-gm3 .mat-mdc-tab-group,
+  // Exclude `<rack-tabs>`'s own `<mat-tab-group>` and `<mat-tab-header>` with
+  // zero specificity delta so `<rack-tabs>` keeps its color, divider, and
+  // 36px/48px density tokens while any `<mat-tab-group>` projected inside
+  // `.tabs-content` still receives Material 3 tokens.
+  .xprof-gm3
+    .mat-mdc-tab-group:where(
+      :not(rack-tabs > .tabs-container > .mat-mdc-tab-group)
+    ),
   .xprof-gm3 .mat-mdc-tab-nav-bar,
-  .xprof-gm3 .mat-mdc-tab-header {
+  .xprof-gm3
+    .mat-mdc-tab-header:where(
+      :not(
+        rack-tabs > .tabs-container > .mat-mdc-tab-group > .mat-mdc-tab-header
+      )
+    ) {
     @include mat.tabs-theme($gm3-theme);
   }
 

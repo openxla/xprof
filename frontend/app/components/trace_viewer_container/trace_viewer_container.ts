@@ -3619,7 +3619,9 @@ export class TraceViewerContainer
     if (result.status === 'rolledBack') return;
     // The remaining snapshots do not have the changes of the other tab.
     const reconciledExternal =
-      changedByOtherTab || (result.status === 'saved' && result.reconciled);
+      changedByOtherTab ||
+      ((result.status === 'saved' || result.status === 'unsaved') &&
+        result.reconciled);
     if (reconciledExternal) this.traceUndoStack.clear();
     const nextThreads =
       result.status === 'saved' || result.status === 'unsaved'
@@ -3659,13 +3661,9 @@ export class TraceViewerContainer
   ):
     | {readonly status: 'unchanged' | 'rolledBack'}
     | {
-        readonly status: 'saved';
+        readonly status: 'saved' | 'unsaved';
         readonly threads: readonly CommentThread[];
         readonly reconciled: boolean;
-      }
-    | {
-        readonly status: 'unsaved';
-        readonly threads: readonly CommentThread[];
       } {
     if (
       !this.isAnnotationsStorageActive ||
@@ -3689,8 +3687,19 @@ export class TraceViewerContainer
           reconciled: result.reconciled,
         };
       }
-      if (result?.status === 'staged' || result?.status === 'merge_blocked') {
-        return {status: 'unsaved', threads: result.threads};
+      if (result?.status === 'staged') {
+        return {
+          status: 'unsaved',
+          threads: result.threads,
+          reconciled: result.reconciled,
+        };
+      }
+      if (result?.status === 'merge_blocked') {
+        return {
+          status: 'unsaved',
+          threads: result.threads,
+          reconciled: false,
+        };
       }
       this.commentsPanel.applyExternalThreads(
         this.commentsPanel.currentThreads(),

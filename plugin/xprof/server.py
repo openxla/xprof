@@ -59,6 +59,13 @@ _INVALID_REQUEST_HOST_RE = re.compile(
     r"(?:\.\.|%|:(?:0+)$|^[^\[\]]*:.*:|^\d+(?:\.\d+){3}\.(?::|$))"
 )
 _VALID_DNS_HOSTNAME_RE = re.compile(r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$")
+# The captured root is greedy, to use the innermost plugins/profile, and never
+# ends in a slash, so that a GCS bucket named "plugins" does not match.
+_INSIDE_PROFILE_DIR_RE = re.compile(
+    r"(.*[^/\\]|)[/\\]plugins(?:[/\\]profile(?:[/\\].*)?)?"
+)
+# Clients choose the Host header, so cap how many distinct ones reach the log.
+_MAX_REJECTED_HOST_WARNINGS = 20
 
 
 def get_default_host() -> str:
@@ -362,6 +369,33 @@ def make_wsgi_app(
       "/roofline_model/",
       "/stack_trace_page/",
   )
+  warned_hosts: set[str] = set()
+
+  def _warn_rejected_host(raw_http_host: Any) -> None:
+    """Logs once per well-formed host how to allow it.
+
+    The 403 body stays opaque because any web page can trigger it through DNS
+    rebinding. Whoever can restart the server can also read its log.
+
+    Args:
+      raw_http_host: The rejected HTTP_HOST value.
+    """
+    hostname = _extract_request_host_name(raw_http_host)
+    if (
+        not hostname
+        or hostname in warned_hosts
+        or len(warned_hosts) >= _MAX_REJECTED_HOST_WARNINGS
+    ):
+      return
+    warned_hosts.add(hostname)
+    logger.warning(
+        "Rejected a request for host '%s' with 403 Forbidden. If you trust this"
+        " host, add it to --allowed_hosts (or %s) and restart XProf, e.g."
+        " --allowed_hosts=%s",
+        hostname,
+        _ALLOWED_HOSTS_ENV_VAR,
+        hostname,
+    )
 
   def _is_allowed_host(raw_http_host: Any) -> bool:
     """Returns True if HTTP_HOST is permitted for this server configuration."""
@@ -393,6 +427,7 @@ def make_wsgi_app(
   ) -> Iterable[bytes]:
     if "HTTP_HOST" in environ:
       if not _is_allowed_host(environ.get("HTTP_HOST")):
+        _warn_rejected_host(environ.get("HTTP_HOST"))
         return _plain_response(
             environ, start_response, "403 Forbidden", b"Forbidden"
         )
@@ -581,6 +616,9 @@ def start_server(
         " must be different."
     )
 
+  if resolved_logdir:
+    _warn_if_inside_profile_dir(resolved_logdir)
+
   _launch_server(config)
 
 
@@ -603,6 +641,27 @@ def get_abs_path(logdir: str) -> str:
     return logdir
 
   return str(epath.Path(logdir).expanduser().resolve())
+
+
+def _warn_if_inside_profile_dir(logdir: str) -> None:
+  """Warns if `logdir` is at or below `plugins/` rather than its parent.
+
+  Runs are only found at `<logdir>/**/plugins/profile/<run>/`, so a `logdir`
+  that already points into that layout usually lists no runs.
+
+  Args:
+    logdir: The resolved log directory.
+  """
+  match = _INSIDE_PROFILE_DIR_RE.fullmatch(logdir.rstrip("/\\"))
+  if match is None:
+    return
+  logger.warning(
+      "--logdir=%s is too deep: XProf looks for"
+      " <logdir>/plugins/profile/<run>/*.xplane.pb. If no profiles show up,"
+      " restart XProf with --logdir=%s",
+      logdir,
+      match.group(1) or "/",
+  )
 
 
 # CLI subcommands introduced in xprof 2.24.0. Older xprof wheels
@@ -706,7 +765,9 @@ def main(argv: Optional[list[str]] = None) -> int:
       prog="xprof", description="Start the standalone XProf web server."
   )
   parser.add_argument(
-      "--logdir", default=None, help="Directory containing profile data."
+      "--logdir",
+      default=None,
+      help="Log directory root that contains plugins/profile/<run>/.",
   )
   parser.add_argument(
       "--port", type=int, default=8791, help="Port for the web server."

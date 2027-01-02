@@ -505,6 +505,37 @@ class ServerTest(parameterized.TestCase):
     self.mock_launch_server.assert_not_called()
 
   @parameterized.named_parameters(
+      (
+          'gcs_with_trailing_slash',
+          'gs://bucket/exp/plugins/profile/run1/',
+          'gs://bucket/exp',
+      ),
+      ('filesystem_root', '/plugins/profile/run1', '/'),
+      (
+          'innermost_profile_dir',
+          '/a/plugins/profile/b/plugins/profile/run1',
+          '/a/plugins/profile/b',
+      ),
+  )
+  def test_start_server_suggests_logdir_root(self, logdir, expected_root):
+    with self.assertLogs(server.logger, level='WARNING') as logs:
+      server.start_server(logdir=logdir)
+
+    self.assertLen(logs.output, 1)
+    self.assertEndsWith(logs.output[0], f' --logdir={expected_root}')
+
+  @parameterized.named_parameters(
+      ('no_logdir', None),
+      ('gcs_root', 'gs://bucket/exp'),
+      ('gcs_bucket_named_plugins', 'gs://plugins/profile/run1'),
+      ('similar_dir_names', '/data/my_plugins/profile'),
+      ('other_dir_under_plugins', '/data/plugins/profiles/run1'),
+  )
+  def test_start_server_accepts_logdir_without_warning(self, logdir):
+    with self.assertNoLogs(server.logger, level='WARNING'):
+      server.start_server(logdir=logdir)
+
+  @parameterized.named_parameters(
       ('empty', '', 'non-empty host string'),
       ('whitespace', '   ', 'non-empty host string'),
       ('bool', True, '--allowed_hosts'),
@@ -640,6 +671,45 @@ class ServerTest(parameterized.TestCase):
         " Please run 'pip install -U xprof'. For TensorBoard server usage, run"
         " 'xprof --help'.",
     )
+
+
+class LogdirInsideProfileDirTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(
+        mock.patch.object(server, '_launch_server', autospec=True)
+    )
+    self.root = os.path.realpath(self.create_tempdir().full_path)
+    run_dir = os.path.join(self.root, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    with open(os.path.join(run_dir, 'host0.xplane.pb'), 'wb') as f:
+      f.write(b'xplane')
+
+  def _list_runs(self, logdir):
+    """Returns the runs that the standalone server lists for `logdir`."""
+    context = server.TBContext(
+        logdir, server.DataProvider(logdir), server.TBContext.Flags(False)
+    )
+    return server.ProfilePluginLoader().load(context).runs_imp()
+
+  @parameterized.named_parameters(
+      ('plugins_dir', 'plugins'),
+      ('profile_dir', 'plugins/profile'),
+      ('run_dir', 'plugins/profile/run1'),
+      ('trace_file', 'plugins/profile/run1/host0.xplane.pb'),
+  )
+  def test_warns_with_root_that_lists_the_run(self, subdir):
+    with self.assertLogs(server.logger, level='WARNING') as logs:
+      server.start_server(logdir=os.path.join(self.root, subdir))
+
+    self.assertLen(logs.output, 1)
+    self.assertEndsWith(logs.output[0], f'--logdir={self.root}')
+    self.assertEqual(self._list_runs(self.root), ['run1'])
+
+  def test_does_not_warn_for_root(self):
+    with self.assertNoLogs(server.logger, level='WARNING'):
+      server.start_server(logdir=self.root)
 
 
 class LaunchServerTest(absltest.TestCase):
@@ -1664,6 +1734,55 @@ class MakeWsgiAppTest(parameterized.TestCase):
         ),
         (['403 Forbidden'], b'Forbidden'),
     )
+
+  @parameterized.named_parameters(
+      ('dns_name', 'xprof.example.com:8791', 'xprof.example.com'),
+      ('mixed_case_dns_name', 'XProf.Example.com', 'xprof.example.com'),
+      ('lan_ipv4_on_loopback_bind', '192.168.1.5:8791', '192.168.1.5'),
+      ('lan_ipv6_on_loopback_bind', '[fd00::5]:8791', 'fd00::5'),
+  )
+  def test_rejected_host_logs_flag_that_allows_it(
+      self, http_host, expected_flag_value
+  ):
+    environ = {'HTTP_HOST': http_host}
+
+    with self.assertLogs(server.logger, level='WARNING') as logs:
+      rejected = self._get('/', extra_environ=environ)
+    allowed = self._get(
+        '/', extra_environ=environ, allowed_hosts=expected_flag_value
+    )
+
+    self.assertEqual(rejected, (['403 Forbidden'], b'Forbidden'))
+    self.assertLen(logs.output, 1)
+    self.assertEndsWith(
+        logs.output[0], f'--allowed_hosts={expected_flag_value}'
+    )
+    self.assertEqual(allowed, (['200 OK'], b'index'))
+
+  @parameterized.named_parameters(
+      ('empty', ''),
+      ('non_dns_chars', '<script>:8791'),
+      ('newline', 'a.example\nWARNING forged'),
+      ('unspecified_ip', '0.0.0.0:8791'),
+  )
+  def test_malformed_host_is_not_logged(self, http_host):
+    with self.assertNoLogs(server.logger, level='WARNING'):
+      statuses, _ = self._get('/', extra_environ={'HTTP_HOST': http_host})
+
+    self.assertEqual(statuses, ['403 Forbidden'])
+
+  def test_rejected_host_warnings_are_deduplicated_and_capped(self):
+    plugin = mock.Mock()
+    plugin.get_plugin_apps.return_value = {}
+    app = server.make_wsgi_app(plugin)
+    distinct_hosts = [f'host{i}.example.com' for i in range(25)]
+
+    with self.assertLogs(server.logger, level='WARNING') as logs:
+      for http_host in ['host0.example.com'] + distinct_hosts:
+        app({'PATH_INFO': '/', 'HTTP_HOST': http_host}, mock.Mock())
+
+    self.assertLen(logs.output, 20)
+    self.assertLen(set(logs.output), 20)
 
   _WSGI_RUN_ROUTES = (
       ('/data/plugin/profile/run_tools', {}),

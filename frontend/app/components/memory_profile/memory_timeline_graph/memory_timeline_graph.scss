@@ -75,10 +75,9 @@ mat-form-field {
   margin: 0 8px;
 }
 
-:host-context(html.dark-theme),
-:host-context(body.dark-theme),
-:host-context(html.dark),
-:host-context([data-theme='dark']) {
+:host-context(
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+) {
   border-bottom-color: var(--mat-sys-outline-variant);
   border-right-color: var(--mat-sys-outline-variant);
 

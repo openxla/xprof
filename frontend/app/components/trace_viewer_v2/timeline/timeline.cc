@@ -7160,6 +7160,7 @@ bool Timeline::ZoomToSelection() {
   const std::optional<TimeRange> selection =
       GetSelectionTimeRange(/*fallback_duration=*/0.0);
   if (!selection.has_value()) return false;
+  pending_counter_reveal_.reset();
   SetVisibleRange(
       ComputeEventNavigationRange(*selection, /*keep_span_visible=*/true),
       /*animate=*/true);

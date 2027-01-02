@@ -11997,6 +11997,41 @@ TEST_F(ZoomToSelectionTest, DoesNothingWithoutSelection) {
   EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1e7);
 }
 
+TEST_F(ZoomToSelectionTest, MultiSelectionCancelsPendingCounterReveal) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_fetched_data_time_range({0.0, 2000.0});
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 50000.0));
+  SetSelectedEventIndices(timeline_, {0, 1});
+
+  ASSERT_TRUE(timeline_.ZoomToSelection());
+
+  FlameChartTimelineData data = CreateTimelineData({
+      {.name = "a", .start_time = 1000.0, .total_time = 50.0, .level = 0},
+      {.name = "b", .start_time = 1100.0, .total_time = 100.0, .level = 1},
+  });
+  const int counter_group_index = static_cast<int>(data.groups.size());
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Usage",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true});
+  CounterData counter;
+  counter.timestamps = {50000.0};
+  counter.values = {9.0};
+  data.counter_data_by_group_index[counter_group_index] = std::move(counter);
+  timeline_.UpdateTimelineData([&] { return std::move(data); });
+  timeline_.InitializeLastFetchRequestRange({0.0, 1e7});
+  timeline_.set_full_trace_loaded(true);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.set_is_incremental_loading(false);
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 850.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1350.0);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
 TEST_F(RealTimelineImGuiFixture, ZoomEventInvalidIndexReturnsEarly) {
   FlameChartTimelineData data;  // timeline_ is RealTimelineImGuiFixture
   data.entry_start_times.push_back(100.0);
@@ -17655,6 +17690,90 @@ TEST_F(TimelineClickOrDragTest, UpwardClickJitterDoesNotZoomIn) {
 
   EXPECT_EQ(timeline_.visible_range_target(), before);
   EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(TimelineClickOrDragTest, SwitchingModeMidPanDragCancelsDrag) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 400.0});
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 start_pos(GetTimelineStartX() + 200.0f, kRulerHeight + 40.0f);
+  io.AddMousePosEvent(start_pos.x, start_pos.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(start_pos.x + 40.0f, start_pos.y);
+  SimulateFrame();
+  ASSERT_NE(timeline_.visible_range_target(), TimeRange(200.0, 400.0));
+
+  // Switching to Zoom mode mid-drag cancels the active pan drag so continuing
+  // to move the pointer while holding the button neither zooms nor pans.
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  const TimeRange range_after_switch = timeline_.visible_range_target();
+  io.AddMousePosEvent(start_pos.x + 90.0f, start_pos.y - 50.0f);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+}
+
+TEST_F(TimelineClickOrDragTest, SwitchingModeMidZoomDragCancelsDrag) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 400.0});
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 start_pos(GetTimelineStartX() + 200.0f, kRulerHeight + 80.0f);
+  io.AddMousePosEvent(start_pos.x, start_pos.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(start_pos.x, start_pos.y - 40.0f);
+  SimulateFrame();
+  ASSERT_LT(timeline_.visible_range_target().duration(), 200.0);
+
+  // Switching to Pan mode mid-drag cancels the active zoom drag so continuing
+  // to move the pointer horizontally while holding the button does not pan.
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  const TimeRange range_after_switch = timeline_.visible_range_target();
+  io.AddMousePosEvent(start_pos.x + 60.0f, start_pos.y - 40.0f);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+}
+
+TEST_F(TimelineClickOrDragTest, SettingSameMouseModeMidPanDragKeepsDragActive) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 400.0});
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 start_pos(GetTimelineStartX() + 200.0f, kRulerHeight + 40.0f);
+  io.AddMousePosEvent(start_pos.x, start_pos.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(start_pos.x + 40.0f, start_pos.y);
+  SimulateFrame();
+  const TimeRange range_mid_drag = timeline_.visible_range_target();
+  ASSERT_NE(range_mid_drag, TimeRange(200.0, 400.0));
+
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  io.AddMousePosEvent(start_pos.x + 80.0f, start_pos.y);
+  SimulateFrame();
+  EXPECT_NE(timeline_.visible_range_target(), range_mid_drag);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
 }
 
 class TimelineSelectionReloadTest : public TimelineClickOrDragTest {

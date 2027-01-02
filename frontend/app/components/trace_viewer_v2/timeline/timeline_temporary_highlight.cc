@@ -170,7 +170,7 @@ void Timeline::DrawTemporaryHighlight(Pixel timeline_width,
       if (level >= 0 &&
           static_cast<size_t>(level) < visible_level_offsets_.size() &&
           IsGroupDrawn(group_index)) {
-        const Pixel row_y = timeline_y_start + visible_level_offsets_[level];
+        const Pixel row_y = LevelScreenY(level, timeline_y_start);
         const Pixel ring_half_width =
             std::max(right - left, kMinRingWidth) * 0.5f;
         const Pixel center_x = (left + right) * 0.5f;
@@ -178,10 +178,23 @@ void Timeline::DrawTemporaryHighlight(Pixel timeline_width,
                               row_y - kEventHeight * 0.5f - kRingOutset);
         const ImVec2 ring_max(center_x + ring_half_width + kRingOutset,
                               row_y + kEventHeight * 0.5f + kRingOutset);
+        // While the Pinned section is sticky, `All`-section rings clip below
+        // the sticky band so occluded unpinned rows fall back to the column
+        // indicator instead of drawing over pinned tracks.
+        const Pixel band_top =
+            (sticky_offset_ > 0.0f && !IsLevelPinned(level) &&
+             visible_level_offsets_[level] >= header_all_offset_)
+                ? std::max(top, StickyBandBottom())
+                : top;
+        const std::optional<Pixel> accordion_clip_top =
+            AccordionClipTop(group_index);
         // A row that slides in or out is drawn only below a moving edge, so its
         // ring is cut there as well.
         const Pixel ring_top =
-            std::max(top, AccordionClipTop(group_index).value_or(top));
+            accordion_clip_top.has_value()
+                ? std::max(band_top,
+                           *accordion_clip_top + GroupStickyOffset(group_index))
+                : band_top;
         if (ring_max.y > ring_top && ring_min.y <= area.Max.y) {
           draw_list->PushClipRect(ImVec2(area.Min.x, ring_top), area.Max,
                                   /*intersect_with_current_clip_rect=*/true);

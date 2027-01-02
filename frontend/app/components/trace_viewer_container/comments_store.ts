@@ -211,7 +211,8 @@ export interface UpdateThreadInput {
  * - `saved`: Persisted `threads` (which may include reconciled external edits,
  *   conflict copies, or renamed IDs when `reconciled` is true).
  * - `staged`: Could not be written to storage yet (e.g. quota), so the store
- *   keeps `threads` in memory and retries on the next write.
+ *   keeps `threads` in memory and retries on the next write (`reconciled` is
+ *   true when `threads` merged external edits from another tab).
  * - `merge_blocked`: Another tab's changes could not be merged within the
  *   thread cap, so the store keeps `threads` in memory without overwriting
  *   storage.
@@ -220,12 +221,12 @@ export interface UpdateThreadInput {
  */
 export type ReplaceAllResult =
   | {
-      readonly status: 'saved';
+      readonly status: 'saved' | 'staged';
       readonly threads: readonly CommentThread[];
       readonly reconciled: boolean;
     }
   | {
-      readonly status: 'staged' | 'merge_blocked';
+      readonly status: 'merge_blocked';
       readonly threads: readonly CommentThread[];
     }
   | {readonly status: 'rejected'};

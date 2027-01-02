@@ -8399,6 +8399,56 @@ TEST_F(RealTimelineImGuiFixture, FlowArrowHeadHiddenForOffscreenTarget) {
   EXPECT_FALSE(DrawFlowAndFindArrowHead(timeline_, 30.0, 0, 100.0, 1));
 }
 
+TEST_F(RealTimelineImGuiFixture, ClipsOnlyFlowHeadBelowVisibleTracks) {
+  const std::optional<std::array<ImVec2, 3>> head =
+      DrawFlowAndFindArrowHead(timeline_, 30.0, 0, 60.0, 1);
+  ASSERT_TRUE(head.has_value());
+  const ImVec2 tip = (*head)[0];
+
+  ImGui::NewFrame();
+  ImDrawList* draw_list = ImGui::GetForegroundDrawList();
+  draw_list->PushClipRect(ImVec2(0, 0),
+                          ImVec2(ImGui::GetIO().DisplaySize.x, tip.y - 14.0f));
+  timeline_.Draw();
+  draw_list->PopClipRect();
+  EXPECT_FALSE(FindFlowArrowHead(*draw_list, 0xFFFF0000).has_value());
+  // The curve still reaches the target, not just the source dot.
+  EXPECT_TRUE(absl::c_any_of(draw_list->VtxBuffer, [tip](const ImDrawVert& v) {
+    return v.col == 0xFFFF0000 && std::abs(v.pos.x - tip.x) < 2.0f;
+  }));
+  ImGui::EndFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture, ClipsFlowHeadAboveVisibleTracks) {
+  const std::optional<std::array<ImVec2, 3>> head =
+      DrawFlowAndFindArrowHead(timeline_, 30.0, 1, 60.0, 0);
+  ASSERT_TRUE(head.has_value());
+
+  ImGui::NewFrame();
+  ImDrawList* draw_list = ImGui::GetForegroundDrawList();
+  draw_list->PushClipRect(ImVec2(0, (*head)[0].y + 14.0f),
+                          ImGui::GetIO().DisplaySize);
+  timeline_.Draw();
+  draw_list->PopClipRect();
+  EXPECT_FALSE(FindFlowArrowHead(*draw_list, 0xFFFF0000).has_value());
+  ImGui::EndFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture, KeepsFlowHeadStraddlingVerticalClip) {
+  const std::optional<std::array<ImVec2, 3>> head =
+      DrawFlowAndFindArrowHead(timeline_, 30.0, 0, 60.0, 1);
+  ASSERT_TRUE(head.has_value());
+
+  ImGui::NewFrame();
+  ImDrawList* draw_list = ImGui::GetForegroundDrawList();
+  draw_list->PushClipRect(
+      ImVec2(0, 0), ImVec2(ImGui::GetIO().DisplaySize.x, (*head)[0].y - 1.0f));
+  timeline_.Draw();
+  draw_list->PopClipRect();
+  EXPECT_TRUE(FindFlowArrowHead(*draw_list, 0xFFFF0000).has_value());
+  ImGui::EndFrame();
+}
+
 TEST_F(RealTimelineImGuiFixture, DrawFlowsForSelectedEvent) {
   timeline_.SetTimelineData(GetTestFlowData());
   timeline_.SetVisibleRange({0.0, 100.0});
@@ -11995,6 +12045,41 @@ TEST_F(ZoomToSelectionTest, DoesNothingWithoutSelection) {
 
   EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 0.0);
   EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1e7);
+}
+
+TEST_F(ZoomToSelectionTest, MultiSelectionCancelsPendingCounterReveal) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_fetched_data_time_range({0.0, 2000.0});
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 50000.0));
+  SetSelectedEventIndices(timeline_, {0, 1});
+
+  ASSERT_TRUE(timeline_.ZoomToSelection());
+
+  FlameChartTimelineData data = CreateTimelineData({
+      {.name = "a", .start_time = 1000.0, .total_time = 50.0, .level = 0},
+      {.name = "b", .start_time = 1100.0, .total_time = 100.0, .level = 1},
+  });
+  const int counter_group_index = static_cast<int>(data.groups.size());
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Usage",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true});
+  CounterData counter;
+  counter.timestamps = {50000.0};
+  counter.values = {9.0};
+  data.counter_data_by_group_index[counter_group_index] = std::move(counter);
+  timeline_.UpdateTimelineData([&] { return std::move(data); });
+  timeline_.InitializeLastFetchRequestRange({0.0, 1e7});
+  timeline_.set_full_trace_loaded(true);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.set_is_incremental_loading(false);
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 850.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1350.0);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
 }
 
 TEST_F(RealTimelineImGuiFixture, ZoomEventInvalidIndexReturnsEarly) {
@@ -16705,6 +16790,48 @@ TEST_F(TimelineMultiSelectClickTest,
   EXPECT_DOUBLE_EQ(metrics_range->duration(), 30.0);
 }
 
+TEST_F(TimelineMultiSelectClickTest, ReusesDenseMipOutlineStorageUntilReset) {
+  // Force coarse tiles and select more wide events than fit in a small row.
+  constexpr int kTinyCount = 256;
+  constexpr int kWideCount = 20;
+  std::vector<EventDef> events;
+  // Pack the tiny events into one bin so the tile count stays below half
+  // the visible event count and the renderer does not fall back to raw events.
+  for (int i = 0; i < kTinyCount; ++i) {
+    events.push_back({.name = "tiny",
+                      .start_time = i * 0.01,
+                      .total_time = 0.005,
+                      .level = 0});
+  }
+  for (int i = 0; i < kWideCount; ++i) {
+    events.push_back({.name = "wide",
+                      .start_time = 600.0 + i * 400.0,
+                      .total_time = 100.0,
+                      .level = 0});
+  }
+  ImGui::GetIO().AddMousePosEvent(-100.0f, -100.0f);
+  timeline_.SetTimelineData(CreateTimelineData(events, {MakeOneLevelThread()}));
+  timeline_.SetVisibleRange({0.0, 10000.0});
+  timeline_.ensure_level_mip_pyramid_for_test(0);
+  SetSelectedEventIndices(timeline_, {});
+  EXPECT_EQ(CountOutlineVertices(), 0);
+  const size_t initial = timeline_.dynamic_scratch_total_capacity_for_test();
+
+  for (int i = 0; i < kWideCount; ++i) {
+    timeline_.selected_event_indices_for_test().insert(kTinyCount + i);
+  }
+  const int vertices = CountOutlineVertices();
+  EXPECT_GT(vertices, 0);
+  const size_t capacity = timeline_.dynamic_scratch_total_capacity_for_test();
+  EXPECT_GE(capacity, initial + kWideCount);
+
+  SetSelectedEventIndices(timeline_, {kTinyCount});
+  EXPECT_EQ(CountOutlineVertices() * kWideCount, vertices);
+  EXPECT_EQ(timeline_.dynamic_scratch_total_capacity_for_test(), capacity);
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(timeline_.dynamic_scratch_total_capacity_for_test(), 0u);
+}
+
 TEST_F(TimelineMultiSelectClickTest, SelectedEventsAreOutlinedOnDenseMipLevel) {
   // Exceed kMinVisibleEventsForMipDraw (128) with events that share bins, so
   // that rendering takes a MIP tile path (both GPU batch and CPU fallback),
@@ -16779,6 +16906,9 @@ TEST_F(TimelineMultiSelectClickTest, SelectedEventsAreOutlinedOnDenseMipLevel) {
         EXPECT_EQ(batches[0].instance_count,
                   unselected_batches[0].instance_count);
       }
+      // A smaller selection must not inherit the previous frame's outlines.
+      SetSelectedEventIndices(timeline_, {wide_b});
+      EXPECT_EQ(CountOutlineVertices(), vertices_per_event);
     }
   }
 }
@@ -17246,6 +17376,60 @@ TEST_F(SelectionMetricsTest, CapsInstancesPerName) {
   }
 }
 
+TEST_F(SelectionMetricsTest, SharesPercentileBudgetAcrossNames) {
+  std::vector<std::pair<std::string, Microseconds>> events;
+  for (int i = 0; i < kMaxSelectionDurationSamples - 2; ++i) {
+    events.push_back({"longest", 1.0 + i % 2});
+  }
+  // Only two slots remain. Skip the entire next group, not just its tail.
+  events.insert(events.end(), {{"skip", 1},
+                               {"skip", 3},
+                               {"skip", 1},
+                               {"skip", 3},
+                               {"fits", 1},
+                               {"fits", 2},
+                               {"equal", 1},
+                               {"equal", 1}});
+  SelectEvents(events);
+
+  const nlohmann::json metrics = GetMetrics();
+
+  ASSERT_EQ(metrics.size(), 4);
+  EXPECT_EQ(metrics[0]["p50DurationUs"], 1.5);
+  const nlohmann::json& skipped = metrics[1];
+  EXPECT_EQ(skipped["name"], "skip");
+  EXPECT_FALSE(skipped.contains("p50DurationUs"));
+  EXPECT_FALSE(skipped.contains("p90DurationUs"));
+  EXPECT_EQ(skipped["count"], 4);
+  EXPECT_EQ(skipped["wallTimeUs"], 8);
+  EXPECT_EQ(skipped["selfTimeUs"], 4);
+  EXPECT_EQ(skipped["minDurationUs"], 1);
+  EXPECT_EQ(skipped["maxDurationUs"], 3);
+  EXPECT_EQ(skipped["stdDurationUs"], 1);
+  std::vector<int> bins(kSelectionHistogramBinCount, 0);
+  bins.front() = bins.back() = 2;
+  EXPECT_EQ(skipped["histogramBins"], bins);
+  EXPECT_EQ(metrics[2]["p50DurationUs"], 1.5);
+  EXPECT_EQ(metrics[2]["p90DurationUs"], 1.9);
+  EXPECT_EQ(metrics[3]["p90DurationUs"], 1);
+}
+
+TEST_F(SelectionMetricsTest, OversizedNameLeavesBudgetForOtherNames) {
+  std::vector<std::pair<std::string, Microseconds>> events(
+      kMaxSelectionDurationSamples, {"large", 1.0});
+  events.insert(events.end(), {{"large", 2}, {"small", 2}, {"small", 4}});
+  SelectEvents(events);
+
+  const nlohmann::json metrics = GetMetrics();
+
+  ASSERT_EQ(metrics.size(), 2);
+  EXPECT_FALSE(metrics[0].contains("p50DurationUs"));
+  EXPECT_FALSE(metrics[0].contains("p90DurationUs"));
+  EXPECT_EQ(metrics[0]["instances"].size(), kMaxSelectionInstancesPerName);
+  EXPECT_EQ(metrics[1]["p50DurationUs"], 3);
+  EXPECT_EQ(metrics[1]["p90DurationUs"], 3.8);
+}
+
 TEST_F(SelectionMetricsTest, SpendsInstanceBudgetOnLongestNames) {
   constexpr int kNames = 12;
   constexpr int kEventsPerName = 95;
@@ -17655,6 +17839,90 @@ TEST_F(TimelineClickOrDragTest, UpwardClickJitterDoesNotZoomIn) {
 
   EXPECT_EQ(timeline_.visible_range_target(), before);
   EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(TimelineClickOrDragTest, SwitchingModeMidPanDragCancelsDrag) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 400.0});
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 start_pos(GetTimelineStartX() + 200.0f, kRulerHeight + 40.0f);
+  io.AddMousePosEvent(start_pos.x, start_pos.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(start_pos.x + 40.0f, start_pos.y);
+  SimulateFrame();
+  ASSERT_NE(timeline_.visible_range_target(), TimeRange(200.0, 400.0));
+
+  // Switching to Zoom mode mid-drag cancels the active pan drag so continuing
+  // to move the pointer while holding the button neither zooms nor pans.
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  const TimeRange range_after_switch = timeline_.visible_range_target();
+  io.AddMousePosEvent(start_pos.x + 90.0f, start_pos.y - 50.0f);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+}
+
+TEST_F(TimelineClickOrDragTest, SwitchingModeMidZoomDragCancelsDrag) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 400.0});
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 start_pos(GetTimelineStartX() + 200.0f, kRulerHeight + 80.0f);
+  io.AddMousePosEvent(start_pos.x, start_pos.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(start_pos.x, start_pos.y - 40.0f);
+  SimulateFrame();
+  ASSERT_LT(timeline_.visible_range_target().duration(), 200.0);
+
+  // Switching to Pan mode mid-drag cancels the active zoom drag so continuing
+  // to move the pointer horizontally while holding the button does not pan.
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  const TimeRange range_after_switch = timeline_.visible_range_target();
+  io.AddMousePosEvent(start_pos.x + 60.0f, start_pos.y - 40.0f);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.visible_range_target(), range_after_switch);
+}
+
+TEST_F(TimelineClickOrDragTest, SettingSameMouseModeMidPanDragKeepsDragActive) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({200.0, 400.0});
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 start_pos(GetTimelineStartX() + 200.0f, kRulerHeight + 40.0f);
+  io.AddMousePosEvent(start_pos.x, start_pos.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(start_pos.x + 40.0f, start_pos.y);
+  SimulateFrame();
+  const TimeRange range_mid_drag = timeline_.visible_range_target();
+  ASSERT_NE(range_mid_drag, TimeRange(200.0, 400.0));
+
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  io.AddMousePosEvent(start_pos.x + 80.0f, start_pos.y);
+  SimulateFrame();
+  EXPECT_NE(timeline_.visible_range_target(), range_mid_drag);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
 }
 
 class TimelineSelectionReloadTest : public TimelineClickOrDragTest {
